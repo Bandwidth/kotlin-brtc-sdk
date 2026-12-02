@@ -3,7 +3,6 @@ package com.bandwidth.rtc.webrtc
 import android.content.Context
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.Logger
-import com.bandwidth.rtc.util.ProbeLog
 import com.bandwidth.rtc.util.extractCandidateType
 import com.bandwidth.rtc.util.hasIceLite
 import kotlinx.coroutines.delay
@@ -59,11 +58,14 @@ class PeerConnectionManager(
 
     override var onStreamAvailable: ((MediaStream, List<MediaType>, TrackMetadata?) -> Unit)? = null
     override var onStreamUnavailable: ((String) -> Unit)? = null
+    override var onPublishingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
     override var onSubscribingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
     override var onDtmfSent: ((DtmfSentEvent) -> Unit)? = null
 
     @Volatile
     private var publishIceConnected = false
+    @Volatile
+    private var publishIceFailedOrClosed = false
 
     @Volatile
     private var publishIceDisconnectedAtMs: Long? = null
@@ -156,10 +158,12 @@ class PeerConnectionManager(
         config.enableImplicitRollback = true
         config.iceTransportsType = options?.iceTransportPolicy ?: PeerConnection.IceTransportsType.ALL
         val resilience = options?.resilience
-        if (resilience?.continualGathering == true) {
-            config.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+        if (resilience?.enabled == true) {
+            if (resilience.continualGathering) {
+                config.continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
+            }
+            resilience.backupPingIntervalMs?.also { config.iceBackupCandidatePairPingInterval = it }
         }
-        resilience?.backupPingIntervalMs?.also { config.iceBackupCandidatePairPingInterval = it }
         return config
     }
 
@@ -182,13 +186,9 @@ class PeerConnectionManager(
         log.info("Gateway SDP a=ice-lite present=${hasIceLite(sdpOffer)}")
     }
 
-    private fun logProbeSdp(label: String, sdp: String) {
-        if (options?.resilience?.logFullSdp == true) {
-            ProbeLog.sdp(label, sdp)
-        }
-    }
-
     override fun setupPublishingPeerConnection(): PeerConnection = useNative {
+        publishIceConnected = false
+        publishIceFailedOrClosed = false
         val config = createRtcConfiguration()
 
         val pc = factory.createPeerConnection(
@@ -224,6 +224,9 @@ class PeerConnectionManager(
             if (disposed) {
                 throw BandwidthRTCError.PublishFailed("Peer connection manager was cleaned up while waiting for publish ICE")
             }
+            if (publishIceFailedOrClosed) {
+                throw BandwidthRTCError.PublishFailed("Publish peer connection ICE failed or closed")
+            }
             if (System.currentTimeMillis() >= deadline) {
                 throw BandwidthRTCError.PublishFailed(
                     "Publish peer connection did not reach connected within ${PUBLISH_ICE_CONNECT_TIMEOUT_MS}ms"
@@ -253,7 +256,6 @@ class PeerConnectionManager(
         } ?: throw BandwidthRTCError.SdpNegotiationFailed("$pcType peer connection not available")
 
         logIceLiteOnce(sdpOffer)
-        logProbeSdp("initialOffer:$pcType", sdpOffer)
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
         suspendCoroutine { continuation ->
@@ -295,7 +297,6 @@ class PeerConnectionManager(
             }
         }
 
-        logProbeSdp("initialAnswer:$pcType", answerSdp)
         return answerSdp
     }
 
@@ -399,7 +400,6 @@ class PeerConnectionManager(
             }
         }
 
-        logProbeSdp("publishOffer", offerSdp)
         log.debug("Publish SDP offer created")
         return offerSdp
     }
@@ -409,7 +409,6 @@ class PeerConnectionManager(
         val pc = publishingPC
             ?: throw BandwidthRTCError.PublishFailed("Publishing peer connection not available")
 
-        logProbeSdp("publishAnswer", remoteAnswer)
         val offer = SessionDescription(SessionDescription.Type.OFFER, localOffer)
         val answer = SessionDescription(SessionDescription.Type.ANSWER, remoteAnswer)
 
@@ -491,7 +490,6 @@ class PeerConnectionManager(
         metadata?.let { subscribedTrackMetadata.putAll(it) }
 
         logIceLiteOnce(sdpOffer)
-        logProbeSdp("subscribeOffer:rev=$effectiveRevision", sdpOffer)
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
         log.debug("[subscribe] setRemoteDescription...")
@@ -552,7 +550,6 @@ class PeerConnectionManager(
         }
 
         subscribeSdpRevision = effectiveRevision
-        logProbeSdp("subscribeAnswer:rev=$effectiveRevision", answerSdp)
         log.debug("[subscribe] Complete (revision=$effectiveRevision)")
         return answerSdp
     }
@@ -579,7 +576,6 @@ class PeerConnectionManager(
         log.debug("[publish] Handling gateway-initiated offer (revision=$effectiveRevision)")
 
         logIceLiteOnce(sdpOffer)
-        logProbeSdp("publishGatewayOffer:rev=$effectiveRevision", sdpOffer)
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
         suspendCoroutine { continuation ->
@@ -622,7 +618,6 @@ class PeerConnectionManager(
         }
 
         publishSdpRevision = effectiveRevision
-        logProbeSdp("publishGatewayAnswer:rev=$effectiveRevision", answerSdp)
         log.debug("[publish] Complete (revision=$effectiveRevision)")
         return answerSdp
     }
@@ -915,6 +910,7 @@ class PeerConnectionManager(
         subscribeSdpRevision = 0
         publishSdpRevision = 0
         publishIceConnected = false
+        publishIceFailedOrClosed = false
         publishIceDisconnectedAtMs = null
         subscribeIceDisconnectedAtMs = null
         loggedIceLite = false
@@ -943,11 +939,23 @@ class PeerConnectionManager(
             }
 
             if (pcType == PeerConnectionType.PUBLISH) {
-                if (state == PeerConnection.IceConnectionState.CONNECTED ||
-                    state == PeerConnection.IceConnectionState.COMPLETED
-                ) {
-                    publishIceConnected = true
+                when (state) {
+                    PeerConnection.IceConnectionState.CONNECTED,
+                    PeerConnection.IceConnectionState.COMPLETED -> {
+                        publishIceConnected = true
+                        publishIceFailedOrClosed = false
+                    }
+                    PeerConnection.IceConnectionState.DISCONNECTED -> {
+                        publishIceConnected = false
+                    }
+                    PeerConnection.IceConnectionState.FAILED,
+                    PeerConnection.IceConnectionState.CLOSED -> {
+                        publishIceConnected = false
+                        publishIceFailedOrClosed = true
+                    }
+                    else -> Unit
                 }
+                state?.also { onPublishingIceConnectionStateChange?.invoke(it) }
             } else if (pcType == PeerConnectionType.SUBSCRIBE) {
                 state?.also { onSubscribingIceConnectionStateChange?.invoke(it) }
             }
@@ -972,9 +980,6 @@ class PeerConnectionManager(
         override fun onIceCandidate(candidate: IceCandidate?) {
             if (candidate == null) return
             log.debug("ICE candidate [$pcType]: adapter=${candidate.adapterType}, type=${extractCandidateType(candidate.sdp)}")
-            if (options?.resilience?.logFullSdp == true) {
-                ProbeLog.candidate(pcType, candidate.sdp)
-            }
         }
 
         override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {
@@ -1087,8 +1092,9 @@ class PeerConnectionManager(
                     subscribeLastHeartbeatPingMs.also { subscribeLastHeartbeatPingMs = nowMs }
                 }
                 val gapMs = if (prevMs > 0L) nowMs - prevMs else null
-                if (gapMs != null && gapMs > 2_000L) {
-                    log.warn("Heartbeat PING [$pcType] at=${nowMs}ms, gap=${gapMs}ms (>2s)")
+                // Normal gateway heartbeat interval is ~3s; warn only when at least one ping is missed.
+                if (gapMs != null && gapMs > 5_000L) {
+                    log.warn("Heartbeat PING [$pcType] at=${nowMs}ms, gap=${gapMs}ms (>5s)")
                 } else {
                     log.debug("Heartbeat PING [$pcType] at=${nowMs}ms, gap=${gapMs ?: 0}ms")
                 }

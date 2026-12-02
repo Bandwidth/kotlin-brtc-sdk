@@ -9,7 +9,6 @@ import com.bandwidth.rtc.signaling.rpc.SDPOfferNotification
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.LogLevel
 import com.bandwidth.rtc.util.Logger
-import com.bandwidth.rtc.util.compareSdpOffers
 import com.bandwidth.rtc.util.extractIceUfrag
 import com.bandwidth.rtc.util.parseEndpointTokenTiming
 import com.bandwidth.rtc.webrtc.PeerConnectionManager
@@ -57,8 +56,10 @@ private const val CALL_STATS_READ_TIMEOUT_MS = 2_000L
 // including ones this SDK doesn't recognize yet - means retrying cannot succeed.
 private const val RETRYABLE_CLOSE_CODE = 1001
 private const val CLOSE_CODE_ABNORMAL = 1006
-private const val PROBE_RECONNECT_INITIAL_DELAY_MS = 500L
-private const val PROBE_RECONNECT_MAX_DELAY_MS = 5_000L
+
+// How long disconnect() waits for the server's close-1000 acknowledgement under resilience after
+// local media has already been released.
+private const val LEAVE_ACK_TIMEOUT_MS = 2_000L
 
 /**
  * Main entry point for the Bandwidth BRTC SDK.
@@ -117,7 +118,6 @@ class BandwidthRTC(
     private var injectedPeerConnectionManager: PeerConnectionManagerInterface? = null
     internal var signalingFactory: (() -> SignalingClientInterface)? = null
     internal var mediaFactory: ((RtcOptions?) -> PeerConnectionManagerInterface)? = null
-    private val probeStaleSignaling = CopyOnWriteArrayList<SignalingClientInterface>()
     private var options: RtcOptions? = null
     private var authParams: RtcAuthParams? = null
 
@@ -200,6 +200,37 @@ class BandwidthRTC(
     var hasActiveCall: Boolean = false
         internal set
 
+    /**
+     * True if the most recent [disconnect] under `RtcOptions.resilience.enabled == true` sent
+     * `"leave"` and received the server's WebSocket close-1000 acknowledgement within the timeout.
+     * Always false when resilience is disabled, when `"leave"` could not be sent (for example
+     * after a suppressed abnormal close `1006`), or when the close handshake failed or timed out.
+     */
+    @Volatile
+    var lastDisconnectDeliveredLeave: Boolean = false
+        private set
+
+    // Set once media is wired for an established session and cleared in releaseMedia(). Checked by
+    // connect() instead of peerConnectionManager != null so the internal test constructor's
+    // pre-injected mock is not torn down on the first connect().
+    @Volatile
+    private var hasLiveMedia: Boolean = false
+
+    // Guards session epoch, single-entry terminal teardown, and bounded per-PC media recovery.
+    private val sessionStateLock = Any()
+    private var sessionEpoch: Long = 0L
+    private var terminalTeardownClaimedEpoch: Long = -1L
+    private var publishIceDeadlineMs: Long? = null
+    private var subscribeIceDeadlineMs: Long? = null
+    private var scheduledMediaDeadlineMs: Long? = null
+    private var mediaRecoveryJob: Job? = null
+
+    /** Overridable monotonic clock seam for deterministic virtual-time unit tests. */
+    internal var monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    private val isResilienceEnabled: Boolean
+        get() = options?.resilience?.enabled == true
+
     private val json = Json { ignoreUnknownKeys = true }
     // SupervisorJob so one child coroutine throwing (an application callback, a reconnect
     // attempt) cannot cancel every other coroutine running on this scope - without it, an
@@ -249,9 +280,16 @@ class BandwidthRTC(
         // call was waiting for it. That session was never asked for by this call and may not
         // even use the credentials the caller just passed in, so tear it down rather than
         // walking into a live session that isn't the one being requested.
-        if (isConnected) {
-            Logger.info("connect() found a session the reconnect loop finished while waiting - tearing it down")
-            cleanupSession()
+        // Also tear down media kept alive after a suppressed 1006 in resilience mode so a fresh
+        // connect() never reuses the old peer connections or MixingAudioDevice.
+        if (isConnected || hasLiveMedia) {
+            Logger.info("connect() found a prior live session or media - tearing it down")
+            cleanupSession(waitForLeaveAck = false)
+        }
+
+        synchronized(sessionStateLock) {
+            sessionEpoch++
+            clearMediaRecoveryLocked()
         }
 
         this.authParams = authParams
@@ -290,12 +328,13 @@ class BandwidthRTC(
     private suspend fun establishSession(isReconnectAttempt: Boolean = false) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
         val options = this.options
+        val epoch = synchronized(sessionStateLock) { sessionEpoch }
 
         val sig: SignalingClientInterface = signaling
             ?: injectedSignaling?.also { signaling = it }
             ?: createSignalingClient().also { signaling = it }
 
-        registerEventHandlers(sig)
+        registerEventHandlers(sig, epoch)
 
         Logger.info("Connecting signaling...")
         sig.connect(authParams = authParams, options = options)
@@ -309,7 +348,8 @@ class BandwidthRTC(
         val existingPCMgr = peerConnectionManager ?: injectedPeerConnectionManager?.also { peerConnectionManager = it }
         val pcMgr: PeerConnectionManagerInterface = existingPCMgr ?: createMedia(options)
 
-        wireMediaCallbacks(pcMgr)
+        wireMediaCallbacks(pcMgr, epoch)
+        hasLiveMedia = true
 
         Logger.info("Sending setMediaPreferences...")
         val autoAccept = options?.autoAccept ?: true
@@ -372,7 +412,13 @@ class BandwidthRTC(
     /** Disconnect from the BRTC platform. */
     suspend fun disconnect() {
         Logger.info("BandwidthRTC disconnect() called")
+        lastDisconnectDeliveredLeave = false
         userInitiatedDisconnect = true
+        val waitForAck = isResilienceEnabled
+        synchronized(sessionStateLock) {
+            sessionEpoch++
+            clearMediaRecoveryLocked()
+        }
         // cancel() alone only marks the job cancelled - establishSession()'s RPCs suspend on
         // plain suspendCoroutine, which isn't cancellable, so a reconnect already in flight
         // would otherwise keep running and could finish (setting isConnected = true again)
@@ -382,22 +428,48 @@ class BandwidthRTC(
         reconnectJob?.cancelAndJoin()
         reconnectJob = null
         publishRecords.clear()
-        cleanupSession()
+        cleanupSession(waitForLeaveAck = waitForAck)
         Logger.info("Disconnected from BRTC")
     }
 
-    private suspend fun cleanupSession() {
+    private suspend fun cleanupSession(waitForLeaveAck: Boolean = false) {
         Logger.info("Cleaning up session...")
+        synchronized(sessionStateLock) {
+            clearMediaRecoveryLocked()
+        }
+
+        if (waitForLeaveAck) {
+            hasActiveCall = false
+            isConnected = false
+            endCallStatsTraces("session cleanup")
+
+            val sig = signaling
+            signaling = null
+            val leaveAck = sig?.beginDisconnect()
+            diagnosticsBatcher.stop()
+
+            // Release mic and audio mode immediately before awaiting the server close-frame ack.
+            releaseMedia()
+
+            if (sig != null && leaveAck != null) {
+                val acked = withTimeoutOrNull(LEAVE_ACK_TIMEOUT_MS) { leaveAck.await() }
+                if (acked == null) {
+                    Logger.warn("Timed out waiting ${LEAVE_ACK_TIMEOUT_MS}ms for close-frame ack; cancelling socket")
+                    runCatching { sig.abort(emitCloseCode = null) }
+                    lastDisconnectDeliveredLeave = false
+                } else {
+                    lastDisconnectDeliveredLeave = acked
+                }
+            }
+            return
+        }
+
         endCallStatsTraces("session cleanup")
 
         // 1. Disconnect signaling first to stop incoming SDP offers during teardown. It sends the
         // final diagnostics batch before closing the socket.
         signaling?.disconnect()
         signaling = null
-        for (stale in probeStaleSignaling) {
-            runCatching { stale.abort(emitCloseCode = null) }
-        }
-        probeStaleSignaling.clear()
         diagnosticsBatcher.stop()
 
         // 2. Clean up peer connections and the audio device they use
@@ -604,6 +676,7 @@ class BandwidthRTC(
         val pcMgrToRelease: PeerConnectionManagerInterface?
         val mixingToRelease: MixingAudioDevice?
         synchronized(mediaLock) {
+            hasLiveMedia = false
             pcMgrToRelease = peerConnectionManager
             peerConnectionManager = null
             mixingToRelease = mixingDevice
@@ -821,7 +894,7 @@ class BandwidthRTC(
         return newPCMgr
     }
 
-    private fun wireMediaCallbacks(pcMgr: PeerConnectionManagerInterface) {
+    private fun wireMediaCallbacks(pcMgr: PeerConnectionManagerInterface, epoch: Long) {
         pcMgr.onStreamAvailable = { stream, mediaTypes, metadata ->
             val rtcStream = RtcStream(
                 mediaStream = stream,
@@ -841,27 +914,218 @@ class BandwidthRTC(
             safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
         }
         pcMgr.onDtmfSent = { event -> safeCallback("onDtmfSent") { onDtmfSent?.invoke(event) } }
+        pcMgr.onPublishingIceConnectionStateChange = { state ->
+            Logger.info("Publish ICE state changed: $state")
+            if (isResilienceEnabled) {
+                handleResilientIceStateChange(PeerConnectionType.PUBLISH, state, epoch)
+            }
+        }
         pcMgr.onSubscribingIceConnectionStateChange = { state ->
             Logger.info("Subscribe ICE state changed: $state")
-            val keepActive = options?.resilience?.keepActiveCallOnIceDisconnect == true
-            if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
-                if (keepActive) {
-                    Logger.info("Subscribe ICE disconnected - keeping active call (keepActiveCallOnIceDisconnect)")
-                } else {
-                    Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
-                    hasActiveCall = false
-                    safeCallback("onRemoteDisconnected") { onRemoteDisconnected?.invoke() }
-                }
-            } else if (state == PeerConnection.IceConnectionState.FAILED) {
-                if (keepActive) {
-                    Logger.info("Subscribe ICE failed - keeping active call for restart offers, notifying onRemoteDisconnected")
-                } else {
-                    Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
-                    hasActiveCall = false
-                }
+            if (isResilienceEnabled) {
+                handleResilientIceStateChange(PeerConnectionType.SUBSCRIBE, state, epoch)
+            } else if (state == PeerConnection.IceConnectionState.DISCONNECTED ||
+                state == PeerConnection.IceConnectionState.FAILED
+            ) {
+                Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
+                hasActiveCall = false
                 safeCallback("onRemoteDisconnected") { onRemoteDisconnected?.invoke() }
             }
         }
+    }
+
+    /**
+     * Bounded per-PC ICE recovery when [ResilienceOptions.enabled] is true:
+     * - Ignores `CLOSED` (produced synchronously by our own `PeerConnection.close()`).
+     * - Preserves `hasActiveCall` and suppresses immediate `onRemoteDisconnected` on
+     *   `DISCONNECTED`/`FAILED`, arming a per-PC deadline once (not restarted across
+     *   `DISCONNECTED`/`FAILED`/`CHECKING` transitions).
+     * - Clears only that PC's deadline on `CONNECTED`/`COMPLETED`, so one recovered PC cannot mask
+     *   one-way audio on the other.
+     * - Runs single-entry terminal teardown when either PC's deadline expires.
+     */
+    private fun handleResilientIceStateChange(
+        pcType: PeerConnectionType,
+        state: PeerConnection.IceConnectionState,
+        epoch: Long,
+    ) {
+        if (state == PeerConnection.IceConnectionState.CLOSED) {
+            Logger.debug("Ignoring ICE CLOSED on $pcType PC in resilience mode")
+            return
+        }
+
+        val budgetMs = options?.resilience?.mediaRecoveryBudgetMs
+            ?: ResilienceOptions.DEFAULT_MEDIA_RECOVERY_BUDGET_MS
+
+        synchronized(sessionStateLock) {
+            if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                return
+            }
+
+            when (state) {
+                PeerConnection.IceConnectionState.CONNECTED,
+                PeerConnection.IceConnectionState.COMPLETED -> {
+                    val hadDeadline = if (pcType == PeerConnectionType.PUBLISH) {
+                        (publishIceDeadlineMs != null).also { publishIceDeadlineMs = null }
+                    } else {
+                        (subscribeIceDeadlineMs != null).also { subscribeIceDeadlineMs = null }
+                    }
+                    if (hadDeadline) {
+                        Logger.info("ICE recovered on $pcType PC ($state)")
+                        rescheduleMediaRecoveryLocked(epoch)
+                    }
+                }
+
+                PeerConnection.IceConnectionState.DISCONNECTED,
+                PeerConnection.IceConnectionState.FAILED -> {
+                    val existing = if (pcType == PeerConnectionType.PUBLISH) {
+                        publishIceDeadlineMs
+                    } else {
+                        subscribeIceDeadlineMs
+                    }
+                    if (existing == null) {
+                        val deadline = monotonicClockMs() + budgetMs
+                        if (pcType == PeerConnectionType.PUBLISH) {
+                            publishIceDeadlineMs = deadline
+                        } else {
+                            subscribeIceDeadlineMs = deadline
+                        }
+                        Logger.warn("ICE $state on $pcType PC — armed ${budgetMs}ms recovery deadline")
+                        rescheduleMediaRecoveryLocked(epoch)
+                    } else {
+                        Logger.info("ICE $state on $pcType PC — keeping existing recovery deadline")
+                    }
+                }
+
+                else -> Unit
+            }
+        }
+    }
+
+    /** Must be called holding [sessionStateLock]. */
+    private fun clearMediaRecoveryLocked() {
+        publishIceDeadlineMs = null
+        subscribeIceDeadlineMs = null
+        scheduledMediaDeadlineMs = null
+        mediaRecoveryJob?.cancel()
+        mediaRecoveryJob = null
+    }
+
+    /** Must be called holding [sessionStateLock]. */
+    private fun rescheduleMediaRecoveryLocked(epoch: Long) {
+        val nextDeadline = listOfNotNull(publishIceDeadlineMs, subscribeIceDeadlineMs).minOrNull()
+        if (nextDeadline == null || epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+            scheduledMediaDeadlineMs = null
+            mediaRecoveryJob?.cancel()
+            mediaRecoveryJob = null
+            return
+        }
+        if (nextDeadline == scheduledMediaDeadlineMs && mediaRecoveryJob?.isActive == true) {
+            return
+        }
+        mediaRecoveryJob?.cancel()
+        scheduledMediaDeadlineMs = nextDeadline
+        val delayMs = (nextDeadline - monotonicClockMs()).coerceAtLeast(0L)
+        mediaRecoveryJob = scope.launch {
+            if (delayMs > 0L) {
+                delay(delayMs)
+            }
+            val budgetMs = options?.resilience?.mediaRecoveryBudgetMs
+                ?: ResilienceOptions.DEFAULT_MEDIA_RECOVERY_BUDGET_MS
+            val expiredPc: PeerConnectionType?
+            synchronized(sessionStateLock) {
+                if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                    return@launch
+                }
+                val now = monotonicClockMs()
+                expiredPc = when {
+                    publishIceDeadlineMs != null && now >= publishIceDeadlineMs!! -> PeerConnectionType.PUBLISH
+                    subscribeIceDeadlineMs != null && now >= subscribeIceDeadlineMs!! -> PeerConnectionType.SUBSCRIBE
+                    else -> null
+                }
+                if (expiredPc == null) {
+                    // Timer woke up slightly early or the earliest deadline was cleared; reschedule if needed.
+                    scheduledMediaDeadlineMs = null
+                    rescheduleMediaRecoveryLocked(epoch)
+                    return@launch
+                }
+            }
+            Logger.error("Media recovery budget (${budgetMs}ms) expired on $expiredPc PC — running terminal teardown")
+            triggerTerminalTeardown(
+                epoch = epoch,
+                reason = "media recovery expired ($expiredPc)",
+                error = BandwidthRTCError.ConnectionFailed(
+                    "ICE media recovery timed out on $expiredPc after ${budgetMs}ms"
+                ),
+                deadSignaling = null,
+            )
+        }
+    }
+
+    /**
+     * Single-entry terminal teardown for an unrecoverable failure in resilience mode.
+     * Atomically claims teardown for [epoch] so racing close events and media deadlines cannot
+     * release resources or fire [onError] more than once, and is a no-op after [disconnect].
+     */
+    private fun triggerTerminalTeardown(
+        epoch: Long,
+        reason: String,
+        error: Throwable,
+        deadSignaling: SignalingClientInterface? = null,
+    ) {
+        val jobToCancel: Job?
+        val claimed = synchronized(sessionStateLock) {
+            if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                jobToCancel = null
+                false
+            } else {
+                terminalTeardownClaimedEpoch = epoch
+                publishIceDeadlineMs = null
+                subscribeIceDeadlineMs = null
+                scheduledMediaDeadlineMs = null
+                jobToCancel = mediaRecoveryJob
+                mediaRecoveryJob = null
+                true
+            }
+        }
+        if (!claimed) {
+            Logger.debug("Ignoring duplicate or stale terminal teardown ($reason, epoch=$epoch)")
+            return
+        }
+
+        val wasConnected = isConnected
+        isConnected = false
+        hasActiveCall = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        // Register stats reads before signaling closes (disconnect flushes diagnostics) and before
+        // releaseMedia() disposes the peer connections.
+        endCallStatsTraces(reason)
+
+        val sig = signaling ?: deadSignaling
+        signaling = null
+
+        // Launched on scope rather than running inside jobToCancel so cancelling jobToCancel
+        // cannot interrupt teardown.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (sig != null) {
+                if (deadSignaling == null && wasConnected) {
+                    runCatching { sig.disconnect() }
+                } else {
+                    runCatching { sig.abort(emitCloseCode = null) }
+                }
+            }
+            releaseMedia()
+            diagnosticsBatcher.stop()
+            if (!userInitiatedDisconnect) {
+                scope.launch {
+                    safeCallback("onError") { onError?.invoke(error) }
+                }
+            }
+        }
+
+        jobToCancel?.cancel()
     }
 
     /** Set the SDK log level. */
@@ -869,168 +1133,7 @@ class BandwidthRTC(
         Logger.level = level
     }
 
-    /**
-     * Probe-only: drop signaling locally without sending "leave" or emitting a "close" event.
-     * Remove before cutting the release AAR.
-     */
-    fun debugAbortSignaling() {
-        Logger.warn("[PROBE] debugAbortSignaling() called (signalingPresent=${signaling != null})")
-        signaling?.abort(emitCloseCode = null)
-    }
-
-    /**
-     * Probe-only: send one JSON-RPC `call("ping")` to verify whether the gateway replies for
-     * `client=android`, logging elapsed time or failure. Remove before cutting the release AAR.
-     */
-    suspend fun debugPingRpc(timeoutMs: Long = 5_000L): Boolean {
-        val sig = signaling
-        if (sig == null) {
-            Logger.warn("[PROBE] debugPingRpc() failed: no signaling client")
-            return false
-        }
-        val startMs = System.currentTimeMillis()
-        return try {
-            sig.pingRpc(timeoutMs)
-            val elapsedMs = System.currentTimeMillis() - startMs
-            Logger.info("[PROBE] debugPingRpc() succeeded in ${elapsedMs}ms")
-            true
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            val elapsedMs = System.currentTimeMillis() - startMs
-            Logger.warn("[PROBE] debugPingRpc() failed after ${elapsedMs}ms: ${e.message}")
-            false
-        }
-    }
-
-    /**
-     * Probe-only: open a replacement signaling connection using the same [uniqueId], optionally
-     * retrying with backoff up to [retryForMs], comparing `setMediaPreferences` offers, or
-     * rebuilding peer connections using upstream's releaseMedia + setup path.
-     * Remove before cutting the release AAR.
-     */
-    suspend fun debugProbeReconnect(
-        skipSetMediaPreferences: Boolean = false,
-        applyRebuild: Boolean = false,
-        retryForMs: Long = 0L,
-    ): Boolean {
-        val params = this.authParams
-        if (params == null) {
-            Logger.warn("[PROBE] debugProbeReconnect() failed: no authParams")
-            return false
-        }
-        val currentOptions = this.options
-        val oldSig = this.signaling
-        val startMs = System.currentTimeMillis()
-        val deadlineMs = startMs + maxOf(0L, retryForMs)
-        var backoffMs = PROBE_RECONNECT_INITIAL_DELAY_MS
-        var attempt = 0
-        var newSig: SignalingClientInterface? = null
-
-        Logger.info(
-            "[PROBE] debugProbeReconnect(skipSetMediaPreferences=$skipSetMediaPreferences, " +
-                "applyRebuild=$applyRebuild, retryForMs=$retryForMs, oldSigPresent=${oldSig != null})"
-        )
-
-        while (true) {
-            attempt++
-            val candidate = createSignalingClient()
-            this.signaling = candidate
-            registerEventHandlers(candidate)
-            try {
-                candidate.connect(authParams = params, options = currentOptions)
-                newSig = candidate
-                isConnected = true
-                if (oldSig != null && oldSig !== candidate) {
-                    probeStaleSignaling.add(oldSig)
-                }
-                val elapsedMs = System.currentTimeMillis() - startMs
-                Logger.info("[PROBE] debugProbeReconnect: upgrade 101 succeeded on attempt=$attempt in ${elapsedMs}ms")
-                break
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                if (this.signaling === candidate) this.signaling = oldSig
-                runCatching { candidate.abort(emitCloseCode = null) }
-                throw e
-            } catch (e: Exception) {
-                val statusLabel = when (e) {
-                    is BandwidthRTCError.RpcError -> e.code.toString()
-                    is BandwidthRTCError.InvalidToken -> "403"
-                    else -> e.javaClass.simpleName
-                }
-                if (this.signaling === candidate) this.signaling = oldSig
-                runCatching { candidate.abort(emitCloseCode = null) }
-                Logger.warn("[PROBE] debugProbeReconnect: attempt=$attempt failed (status=$statusLabel): ${e.message}")
-
-                val remainingMs = deadlineMs - System.currentTimeMillis()
-                if (remainingMs <= 0L) {
-                    Logger.error("[PROBE] debugProbeReconnect: exhausted retry window after $attempt attempt(s)")
-                    return false
-                }
-                delay(minOf(backoffMs, remainingMs))
-                backoffMs = minOf(backoffMs * 2, PROBE_RECONNECT_MAX_DELAY_MS)
-            }
-        }
-
-        val activeSig = newSig ?: return false
-        if (skipSetMediaPreferences) {
-            Logger.info("[PROBE] debugProbeReconnect: skipSetMediaPreferences=true, done")
-            return true
-        }
-
-        return try {
-            val oldPubSdp = peerConnectionManager?.remoteDescription(PeerConnectionType.PUBLISH)
-            val oldSubSdp = peerConnectionManager?.remoteDescription(PeerConnectionType.SUBSCRIBE)
-
-            if (!applyRebuild) {
-                val mediaResult = activeSig.setMediaPreferences(autoAccept = currentOptions?.autoAccept ?: true)
-                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.PUBLISH, oldPubSdp, mediaResult.publishSdpOffer?.sdpOffer)}")
-                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.SUBSCRIBE, oldSubSdp, mediaResult.subscribeSdpOffer?.sdpOffer)}")
-                return true
-            }
-
-            // Detach old PCM callbacks before releaseMedia() so closing old PCs cannot fire
-            // onStreamUnavailable and hang up the probe call.
-            peerConnectionManager?.also { oldPcMgr ->
-                oldPcMgr.onStreamUnavailable = null
-                oldPcMgr.onSubscribingIceConnectionStateChange = null
-                oldPcMgr.onStreamAvailable = null
-            }
-
-            subscribeMutex.withLock {
-                endInCallStatsTrace("probe reconnect rebuild")
-                releaseMedia()
-                val pcMgr = createMedia(currentOptions)
-                wireMediaCallbacks(pcMgr)
-
-                val mediaResult = activeSig.setMediaPreferences(autoAccept = currentOptions?.autoAccept ?: true)
-                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.PUBLISH, oldPubSdp, mediaResult.publishSdpOffer?.sdpOffer)}")
-                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.SUBSCRIBE, oldSubSdp, mediaResult.subscribeSdpOffer?.sdpOffer)}")
-
-                mediaResult.publishSdpOffer?.sdpOffer?.also { publishOffer ->
-                    publishMutex.withLock {
-                        val publishAnswer = pcMgr.answerInitialOffer(sdpOffer = publishOffer, pcType = PeerConnectionType.PUBLISH)
-                        activeSig.answerSdp(sdpAnswer = publishAnswer, peerType = "publish")
-                    }
-                }
-
-                mediaResult.subscribeSdpOffer?.sdpOffer?.also { subscribeOffer ->
-                    val subscribeAnswer = pcMgr.answerInitialOffer(sdpOffer = subscribeOffer, pcType = PeerConnectionType.SUBSCRIBE)
-                    activeSig.answerSdp(sdpAnswer = subscribeAnswer, peerType = "subscribe")
-                }
-            }
-
-            republishStreams()
-            Logger.info("[PROBE] debugProbeReconnect(applyRebuild=true) complete")
-            true
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Logger.error("[PROBE] debugProbeReconnect post-connect failed: ${e.message}")
-            false
-        }
-    }
-
-    private fun registerEventHandlers(signaling: SignalingClientInterface) {
+    private fun registerEventHandlers(signaling: SignalingClientInterface, epoch: Long) {
         val ownerSig = signaling
         signaling.onEvent("sdpOffer") { data ->
             if (this.signaling !== ownerSig) {
@@ -1076,10 +1179,22 @@ class BandwidthRTC(
 
             val closeCode = data.toIntOrNull()
             Logger.info("Signaling event: close (code=$closeCode, at=${System.currentTimeMillis()}ms)")
-            if (closeCode == CLOSE_CODE_ABNORMAL && options?.resilience?.keepMediaOnSignalingLoss == true) {
-                Logger.warn("WebSocket closed with 1006 - keeping media alive (keepMediaOnSignalingLoss)")
-                isConnected = false
-                this.signaling = null
+            if (isResilienceEnabled) {
+                if (closeCode == CLOSE_CODE_ABNORMAL) {
+                    Logger.warn("WebSocket closed with 1006 - keeping media alive (resilience mode)")
+                    isConnected = false
+                    this.signaling = null
+                    return@onEvent
+                }
+                // In ICE-only resilience mode, every other close code (including 1001) runs
+                // single-entry terminal teardown rather than upstream's silent media-dropping reconnect.
+                Logger.error("WebSocket closed with code $closeCode in resilience mode - running terminal teardown")
+                triggerTerminalTeardown(
+                    epoch = epoch,
+                    reason = "socket closed ($closeCode)",
+                    error = BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                    deadSignaling = deadSignaling,
+                )
                 return@onEvent
             }
 

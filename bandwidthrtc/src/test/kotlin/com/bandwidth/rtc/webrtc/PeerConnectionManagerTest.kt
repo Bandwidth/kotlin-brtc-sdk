@@ -110,6 +110,46 @@ class PeerConnectionManagerTest {
         manager.waitForPublishIceConnected()
     }
 
+    @Test
+    fun `publish ICE state resets publishIceConnected on DISCONNECTED, fails fast on FAILED and CLOSED, and notifies callback`() = runTest {
+        val observerSlot = slot<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observerSlot))
+        } returns mockPublishPc
+
+        val observedStates = mutableListOf<PeerConnection.IceConnectionState>()
+        manager.onPublishingIceConnectionStateChange = { observedStates.add(it) }
+        manager.setupPublishingPeerConnection()
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+        manager.waitForPublishIceConnected() // returns immediately
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.DISCONNECTED)
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.FAILED)
+
+        val failedErr = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        assertTrue("Expected PublishFailed on FAILED, got $failedErr", failedErr is BandwidthRTCError.PublishFailed)
+
+        // Recovering clears failed flag
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.COMPLETED)
+        manager.waitForPublishIceConnected()
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+        val closedErr = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        assertTrue("Expected PublishFailed on CLOSED, got $closedErr", closedErr is BandwidthRTCError.PublishFailed)
+
+        assertEquals(
+            listOf(
+                PeerConnection.IceConnectionState.CONNECTED,
+                PeerConnection.IceConnectionState.DISCONNECTED,
+                PeerConnection.IceConnectionState.FAILED,
+                PeerConnection.IceConnectionState.COMPLETED,
+                PeerConnection.IceConnectionState.CLOSED,
+            ),
+            observedStates
+        )
+    }
+
     // -------------------------------------------------------------------------
     // answerInitialOffer()
     // -------------------------------------------------------------------------

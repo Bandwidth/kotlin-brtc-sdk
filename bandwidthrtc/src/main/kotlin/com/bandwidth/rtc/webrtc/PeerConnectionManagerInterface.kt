@@ -11,6 +11,7 @@ import org.webrtc.PeerConnection
 interface PeerConnectionManagerInterface {
     var onStreamAvailable: ((MediaStream, List<MediaType>, TrackMetadata?) -> Unit)?
     var onStreamUnavailable: ((String) -> Unit)?
+    var onPublishingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)?
     var onSubscribingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)?
     var onDtmfSent: ((DtmfSentEvent) -> Unit)?
 

@@ -36,10 +36,18 @@ private const val DIAGNOSTICS_FLUSH_INTERVAL_MS = 5 * 60 * 1_000L
 // OkHttp's onFailure gives no close code (no close frame was ever received), so this synthesizes
 // the code browsers/rpc-websockets use for the same case, keeping this SDK's "close" event
 // consistent for callers regardless of which failure path produced it.
+private const val CLOSE_CODE_NORMAL = 1000
 private const val CLOSE_CODE_ABNORMAL = 1006
 
 internal class SignalingClient(
-    private val webSocketFactory: (RtcOptions?) -> WebSocketInterface = { OkHttpWebSocket() },
+    private val webSocketFactory: (RtcOptions?) -> WebSocketInterface = { options ->
+        val pingSeconds = if (options?.resilience?.enabled == true) {
+            options.resilience.wsPingIntervalSeconds
+        } else {
+            DEFAULT_OKHTTP_PING_INTERVAL_SECONDS
+        }
+        OkHttpWebSocket(OkHttpWebSocket.createClient(pingSeconds))
+    },
     // Owned by the caller so buffered logs survive this client being replaced on a reconnect
     private val diagnostics: DiagnosticsBatcher? = null,
     // Sent as the `uniqueId` query param on every connect(). It identifies this SDK instance to the
@@ -60,6 +68,7 @@ internal class SignalingClient(
     /** One connect() attempt. [settled] is claimed by whichever of open, failure or teardown ends the handshake first. */
     private class Handshake(val ws: WebSocketInterface, val continuation: CancellableContinuation<Unit>) {
         val settled = AtomicBoolean(false)
+        val closeAck = CompletableDeferred<Boolean>()
         @Volatile
         var openedAtMs = 0L
     }
@@ -68,6 +77,7 @@ internal class SignalingClient(
     private val stateLock = Any()
     private var state = State.IDLE
     private var handshake: Handshake? = null
+    private var closingHandshake: Handshake? = null
 
     @Volatile
     private var webSocket: WebSocketInterface? = null
@@ -186,13 +196,21 @@ internal class SignalingClient(
         }
 
         override fun onClosed(code: Int, reason: String) {
-            // Log before the stale-socket guard: disconnect() nulls webSocket before the ack arrives.
+            // Log and complete closeAck before the stale-socket guard: disconnect() nulls webSocket before the ack arrives.
             log.info("WebSocket closed: code=$code, reason=$reason, uptimeMs=${uptimeMs()}")
+            attempt.closeAck.complete(code == CLOSE_CODE_NORMAL)
+            synchronized(stateLock) {
+                if (closingHandshake === attempt) closingHandshake = null
+            }
             handleDisconnect(ws, code)
         }
 
         override fun onFailure(throwable: Throwable, httpStatusCode: Int?) {
             log.error("WebSocket failure: ${throwable.message} (httpStatus=$httpStatusCode, uptimeMs=${uptimeMs()})")
+            attempt.closeAck.complete(false)
+            synchronized(stateLock) {
+                if (closingHandshake === attempt) closingHandshake = null
+            }
             val handshakeFailed = synchronized(stateLock) {
                 webSocket === ws && attempt.settled.compareAndSet(false, true)
             }
@@ -251,14 +269,16 @@ internal class SignalingClient(
         }
     }
 
-    override suspend fun disconnect() {
+    override suspend fun beginDisconnect(): Deferred<Boolean>? {
         log.info("SignalingClient.disconnect() called")
 
-        try {
-            sendNotification("leave", json.encodeToJsonElement(EmptyParams()))
-            log.debug("Leave notification sent")
+        val leaveSent = try {
+            sendNotification("leave", json.encodeToJsonElement(EmptyParams())).also { sent ->
+                if (sent) log.debug("Leave notification sent")
+            }
         } catch (e: Exception) {
             log.warn("Failed to send leave notification: ${e.message}")
+            false
         }
 
         // The final batch goes out while the socket is still open
@@ -267,10 +287,15 @@ internal class SignalingClient(
         }
 
         var pendingHandshake: CancellableContinuation<Unit>? = null
+        var currentAttempt: Handshake? = null
         val ws = synchronized(stateLock) {
+            currentAttempt = handshake
             pendingHandshake = claimPendingHandshake()
             state = State.CLOSED
             isConnected = false
+            if (leaveSent && currentAttempt != null) {
+                closingHandshake = currentAttempt
+            }
             webSocket.also { webSocket = null }
         }
         stopLoops()
@@ -281,25 +306,38 @@ internal class SignalingClient(
         eventHandlers.clear()
         nextRequestId = 1
         log.info("SignalingClient disconnected")
+        return if (leaveSent) currentAttempt?.closeAck else null
+    }
+
+    override suspend fun disconnect() {
+        beginDisconnect()
     }
 
     /**
      * Tears down this client locally without sending "leave", flushing diagnostics, or performing a
      * WebSocket close handshake. Suppresses the "close" event when [emitCloseCode] is null.
+     * Also cancels any closing socket left waiting for a server close-frame acknowledgement.
      */
     override fun abort(emitCloseCode: Int?) {
         log.info("SignalingClient.abort(emitCloseCode=$emitCloseCode)")
         var pendingHandshake: CancellableContinuation<Unit>? = null
         var wasConnected = false
+        var closingToCancel: Handshake? = null
         val ws = synchronized(stateLock) {
             wasConnected = isConnected
             pendingHandshake = claimPendingHandshake()
+            closingToCancel = closingHandshake
+            closingHandshake = null
             state = State.CLOSED
             isConnected = false
             webSocket.also { webSocket = null }
         }
         stopLoops()
         ws?.cancel()
+        closingToCancel?.also { closing ->
+            closing.closeAck.complete(false)
+            if (closing.ws !== ws) closing.ws.cancel()
+        }
         pendingHandshake?.takeIf { it.isActive }?.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
         failAllPendingRequests("abort")
         if (emitCloseCode != null && wasConnected) {
