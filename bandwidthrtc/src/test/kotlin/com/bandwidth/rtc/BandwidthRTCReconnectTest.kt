@@ -121,7 +121,7 @@ class BandwidthRTCReconnectTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `R-01 server initiated close reconnects`() = runTest {
+    fun `R-01 R-42 a server initiated close starts a recovery, and one not recovered gets the fresh connection`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -132,11 +132,17 @@ class BandwidthRTCReconnectTest {
         advanceUntilIdle()
 
         assertTrue(brtc.isConnected)
+        // This suite's gateway answers "not recovered": REC(1), then the one fresh connection
+        coVerifyOrder {
+            mockSignaling.connect(authParams, null, 1)
+            mockSignaling.recoverSession(any())
+            mockSignaling.connect(authParams, null, null)
+        }
         coVerify(exactly = 2) { mockSignaling.connect(authParams, null) }
     }
 
     @Test
-    fun `R-03 close code 1001 reconnects`() = runTest {
+    fun `R-03 R-42 close code 1001 starts a recovery before the fresh connection`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -144,6 +150,7 @@ class BandwidthRTCReconnectTest {
         handlers["close"]?.invoke("1001")
         advanceUntilIdle()
 
+        coVerify(exactly = 1) { mockSignaling.connect(authParams, null, 1) }
         coVerify(exactly = 2) { mockSignaling.connect(authParams, null) }
     }
 

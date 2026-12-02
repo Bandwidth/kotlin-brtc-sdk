@@ -153,6 +153,24 @@ internal class RemoteStreamRegistry {
     @Synchronized
     fun streamIds(): Set<String> = entries.keys.toSet()
 
+    /**
+     * Forgets every stream without disposing it: the remote tracks come out of the containers, and
+     * the containers are returned for the caller to dispose once the application has been told the
+     * streams ended. Dispose them while the media factory is still alive.
+     */
+    @Synchronized
+    fun takeAll(): List<MediaStream> {
+        val containers = entries.values.map { entry ->
+            for (track in entry.attached) {
+                entry.container.removeTrack(track)
+            }
+            entry.attached.clear()
+            entry.container
+        }
+        entries.clear()
+        return containers
+    }
+
     /** Disposes every container. Must run while the media factory is still alive. */
     @Synchronized
     fun clear() {

@@ -106,8 +106,13 @@ internal class SignalingClient(
                 ws.close()
             }
             log.debug("Connecting WebSocket...")
+            // Whether this socket's handshake finished. Only before that may a failure resume the
+            // connect() call: afterwards it was resumed already, and resuming it again throws on
+            // OkHttp's thread and takes the app down.
+            var opened = false
             ws.connect(url, object : WebSocketEventListener {
                 override fun onOpen() {
+                    opened = true
                     isConnected = true
                     log.info("WebSocket connection opened successfully")
                     continuation.resume(Unit)
@@ -129,15 +134,25 @@ internal class SignalingClient(
 
                 override fun onClosed(code: Int, reason: String) {
                     log.info("WebSocket closed: code=$code, reason=$reason")
+                    if (webSocket !== ws) {
+                        log.debug("Ignoring the close of a socket that was already closed")
+                        return
+                    }
                     handleDisconnect(code)
                 }
 
                 override fun onFailure(throwable: Throwable, httpStatusCode: Int?) {
                     log.error("WebSocket failure: ${throwable.message} (httpStatus=$httpStatusCode)")
-                    if (!isConnected) {
-                        continuation.resumeWithException(handshakeError(throwable, httpStatusCode))
-                    } else {
-                        handleDisconnect(CLOSE_CODE_ABNORMAL)
+                    when {
+                        !opened -> {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(handshakeError(throwable, httpStatusCode))
+                            }
+                        }
+                        // A socket this client already let go (disconnect(), closeWithoutLeave(),
+                        // or replaced by a later connect): its failure is no news to anyone
+                        webSocket !== ws -> log.debug("Ignoring a failure of a socket that was already closed")
+                        else -> handleDisconnect(CLOSE_CODE_ABNORMAL)
                     }
                 }
             })

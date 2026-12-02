@@ -297,6 +297,13 @@ class BandwidthRTC(
      */
     internal var clock: () -> Long = { SystemClock.elapsedRealtime() }
 
+    /**
+     * Test hook, called on the recovery's coroutine right before the session is marked up again
+     * (after a recovery attempt completed, and after the fresh connection). Lets a test lose the
+     * connection at exactly that moment, which no suspension point exposes otherwise.
+     */
+    internal var beforeSessionUp: (() -> Unit)? = null
+
     private var callStatsTraceJob: Job? = null
 
     // Overridable so tests need not wait five minutes. Zero or less turns the trace off: under a
@@ -1248,6 +1255,12 @@ class BandwidthRTC(
                 Logger.info("Recovery attempt $attempt")
                 try {
                     recoverOnce(r, attempt)
+                    beforeSessionUp?.invoke()
+                    if (!markSessionUpAfterAttempt(r)) {
+                        // Lost between the attempt completing and the session being marked up: the
+                        // close was ignored as part of the recovery, so it fails the attempt here
+                        throw AttemptLostException("the connection was lost as the attempt completed")
+                    }
                     window.cancel()
                     onRecovered(r)
                     return
@@ -1291,6 +1304,22 @@ class BandwidthRTC(
             window.cancel()
         }
         onNotRecovered(r)
+    }
+
+    /**
+     * Marks the session up after a completed attempt, unless the attempt's connection was lost in
+     * the meantime. Decided under [lifecycleLock], against a loss that [onConnectionLost] only sees
+     * once the state is CONNECTED, so a loss is either a failed attempt here or a new loss there,
+     * never neither. Left as it is when the application has asked to leave.
+     */
+    private fun markSessionUpAfterAttempt(r: Recovery): Boolean = synchronized(lifecycleLock) {
+        if (r.attemptLost.isCompleted) {
+            return@synchronized false
+        }
+        if (!r.leaveRequested.isCompleted) {
+            sessionState.value = SessionState.CONNECTED
+        }
+        true
     }
 
     /**
@@ -1424,7 +1453,9 @@ class BandwidthRTC(
         // During a recovery attempt, a stream the application holds that this attempt has not yet
         // brought back is always rewired: its tracks come from the new peer connection even when
         // the gateway repeats the old track id, so matching ids are not a duplicate here.
-        val r = recovery
+        // Only while the session is down: once it is marked up again, even before the recovery has
+        // finished, what arrives belongs to the live session
+        val r = recoveryInProgress()
         val fromNewPeer = r != null && !r.freshConnecting && native.id !in r.returnedStreams
         val result = remoteStreams.onRemoteStream(native, mediaTypes, metadata, rewireEvenIfSameIds = fromNewPeer) { streamId ->
             peerConnectionManager?.createStreamContainer(streamId)
@@ -1433,7 +1464,6 @@ class BandwidthRTC(
             null -> Logger.warn("Remote stream ${native.id} arrived after the media was released - ignored")
             is RemoteStreamRegistry.Result.New -> {
                 val stream = result.stream
-                val r = recovery
                 if (r != null && !r.freshConnecting) {
                     // A stream the gateway presents after recovery that the application never had:
                     // announced once the recovery has succeeded, not by an attempt that may yet fail
@@ -1449,7 +1479,6 @@ class BandwidthRTC(
             }
             is RemoteStreamRegistry.Result.Rewired -> {
                 val stream = result.stream
-                val r = recovery
                 Logger.info("Remote stream rewired onto new tracks: ${stream.streamId}")
                 if (r != null) {
                     // Reported once the recovery has succeeded, not by an attempt that may yet fail.
@@ -1468,7 +1497,7 @@ class BandwidthRTC(
                 }
             }
             is RemoteStreamRegistry.Result.Duplicate -> {
-                recovery?.returnedStreams?.add(result.stream.streamId)
+                r?.returnedStreams?.add(result.stream.streamId)
                 Logger.debug("Remote stream reported again, nothing changed: ${result.stream.streamId}")
             }
         }
@@ -1542,10 +1571,7 @@ class BandwidthRTC(
             return
         }
 
-        synchronized(lifecycleLock) {
-            sessionState.value = SessionState.CONNECTED
-        }
-        // As on a connect: the session is up and offers from the gateway are processed again
+        // Already marked up by markSessionUpAfterAttempt(). As on a connect: the session is up and offers from the gateway are processed again
         hasActiveCall = true
         Logger.info("Session recovered")
         startCallStatsTrace()
@@ -1566,7 +1592,13 @@ class BandwidthRTC(
         r.pendingDtmf.clear()
 
         reportStreamsEnded(ended)
-        val events = synchronized(r.recoveredEvents) { r.recoveredEvents.values.toList() }
+        // The map runs to the tracks each stream holds now: a renegotiation since the attempt
+        // completed may already have moved it on
+        val held = remoteStreams.attachedTrackIds()
+        val events = synchronized(r.recoveredEvents) { r.recoveredEvents.values.toList() }.map { event ->
+            val now = held[event.streamId] ?: return@map event
+            event.copy(trackIds = (r.trackIdsAtLoss[event.streamId] ?: emptyList()).zip(now).toMap())
+        }
         for (event in events) {
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
         }
@@ -1608,6 +1640,8 @@ class BandwidthRTC(
         // A new session: its recovery connects count from 1 again
         recoverAttemptCount = 0
         val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
+        // The fresh connection's own: a loss of its socket or peers completes it
+        r.attemptLost = CompletableDeferred()
         try {
             establishSession(isReconnectAttempt = true, openWithinMs = windowMs)
         } catch (e: CancellationException) {
@@ -1625,15 +1659,22 @@ class BandwidthRTC(
             return
         }
 
+        beforeSessionUp?.invoke()
         if (r.leaveRequested.isCompleted) {
             finishRecovery(r, RecoveryOutcome.FAILED)
             cleanupSession()
             return
         }
-        synchronized(lifecycleLock) {
+        val lostAsItOpened = synchronized(lifecycleLock) {
             sessionState.value = SessionState.CONNECTED
+            r.attemptLost.isCompleted
         }
         Logger.info("Fresh connection established")
+        if (lostAsItOpened) {
+            // The new session was set up, then lost before it was marked up, when the loss could
+            // only be ignored: it is a loss of the new session like any other
+            onConnectionLost("the connection was lost as the fresh connection was established")
+        }
         val republishError = republishAfterSessionBack()
         finishRecovery(r, RecoveryOutcome.FRESH)
         republishError?.let { error -> safeCallback("onError") { onError?.invoke(error) } }
@@ -1693,19 +1734,27 @@ class BandwidthRTC(
      * from a handler returns at once during a recovery, so nothing here can wait on itself.
      */
     private fun reportStreamsEnded(streamIds: Set<String>) {
+        val held = remoteStreams.streamIds()
         for (streamId in streamIds) {
-            if (remoteStreams.remove(streamId) == null) {
+            if (streamId !in held) {
                 continue
             }
             Logger.info("Remote stream ended during the outage: $streamId")
             onCallStreamUnavailable(streamId)
             safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+            // Disposed only now: the stream object stays valid until the callback has returned
+            // (facade contract point 13)
+            remoteStreams.remove(streamId)
         }
     }
 
     /**
      * Ends the session for good after a failure, and tells the application once: each call stream
-     * it still holds is reported ended first, then [error], marked terminal with [code].
+     * it still held is reported ended, then [error], marked terminal with [code].
+     *
+     * The teardown finishes before any of those callbacks runs, so a handler that starts a new
+     * session at once (connect() from onStreamUnavailable or onError) builds it on a clean slate
+     * that nothing of the old session touches afterwards.
      */
     private fun endSession(error: BandwidthRTCError, code: BandwidthRTCErrorCode) {
         synchronized(lifecycleLock) {
@@ -1716,15 +1765,41 @@ class BandwidthRTC(
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
         diagnosticsBatcher.stop()
-        reportStreamsEnded(remoteStreams.streamIds())
-        remoteStreams.clear()
+        val ended = remoteStreams.streamIds()
+        for (streamId in ended) {
+            onCallStreamUnavailable(streamId)
+        }
         endCallStatsTraces("session ended")
-        releaseMedia()
+        // The session's state is torn down now; the native objects behind the application's stream
+        // objects (their containers, and the media factory that made them) are released only after
+        // the callbacks, so each stream object stays valid until its onStreamUnavailable returns
+        // (facade contract point 13). Taken out of the fields first, so a new session started from a
+        // callback builds its own and nothing below touches it.
+        val containers = remoteStreams.takeAll()
+        val pcMgrToRelease: PeerConnectionManagerInterface?
+        val mixingToRelease: MixingAudioDevice?
+        synchronized(mediaLock) {
+            pcMgrToRelease = peerConnectionManager
+            peerConnectionManager = null
+            mixingToRelease = mixingDevice
+            mixingDevice = null
+        }
+        pcMgrToRelease?.closePeerConnections()
+        pcMgrToRelease?.closeRetiredSubscribing()
         hasActiveCall = false
-        // Inline, after the stream-ended callbacks above, so it is always the last thing the
-        // application hears. The session is already closed and the recovery finished, so a
-        // handler answering with disconnect() or connect() does not wait on this call.
+
+        // Inline and in order, after the teardown: every stream ended, then the one terminal error
+        for (streamId in ended) {
+            Logger.info("Remote stream ended with the session: $streamId")
+            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+        }
         safeCallback("onError") { onError?.invoke(error) }
+
+        for (container in containers) {
+            container.dispose()
+        }
+        pcMgrToRelease?.cleanup()
+        mixingToRelease?.release()
     }
 
     /**

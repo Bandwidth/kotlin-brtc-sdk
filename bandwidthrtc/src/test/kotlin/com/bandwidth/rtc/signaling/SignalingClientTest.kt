@@ -841,6 +841,33 @@ class SignalingClientTest {
     }
 
     @Test
+    fun `R-07 a late failure of a socket the SDK already closed without a leave is ignored`() = runTest {
+        client.connect(authParams, defaultOptions)
+        val listener = capturedListener.get()!!
+        var closeEvents = 0
+        client.onEvent("close") { closeEvents++ }
+
+        client.closeWithoutLeave()
+        // The TCP connection behind it then fails, as after a network change
+        listener.onFailure(RuntimeException("connection reset"))
+        listener.onClosed(1006, "")
+
+        assertEquals(0, closeEvents)
+        assertFalse(client.isConnected)
+    }
+
+    @Test
+    fun `R-13 a late failure of a socket the application disconnected is ignored`() = runTest {
+        client.connect(authParams, defaultOptions)
+        val listener = capturedListener.get()!!
+
+        client.disconnect()
+        listener.onFailure(RuntimeException("connection reset"), null)
+
+        assertFalse(client.isConnected)
+    }
+
+    @Test
     fun `R-35 a request in flight when the socket is closed without a leave fails and is not sent again`() = runTest {
         val sent = mutableListOf<String>()
         every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
