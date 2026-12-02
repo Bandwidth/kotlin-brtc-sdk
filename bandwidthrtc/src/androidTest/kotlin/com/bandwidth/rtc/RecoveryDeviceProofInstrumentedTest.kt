@@ -128,7 +128,7 @@ class RecoveryDeviceProofInstrumentedTest {
         assertEquals(CALL_STREAM_ID, callStream.streamId)
 
         val beforeRise = bytesReceivedRise(sdk, "before loss")
-        assertTrue("bytesReceived rises before the loss: $beforeRise", beforeRise.second > beforeRise.first)
+        assertTrue("bytesReceived rises before the loss: $beforeRise", beforeRise.received1 > beforeRise.received0)
         // Logged only, as the baseline for the post-recovery check in P-d
         sampleTrack(callMediaStream.audioTracks.single(), "before loss")
 
@@ -202,8 +202,10 @@ class RecoveryDeviceProofInstrumentedTest {
 
         // ---- P-d: media flows again and decoded audio reaches the track the facade holds ----
         val afterRise = bytesReceivedRise(sdk, "after recovery")
-        Log.i(TAG, "P-d bytesReceived ${afterRise.first} -> ${afterRise.second}")
-        assertTrue("bytesReceived rises after recovery: $afterRise", afterRise.second > afterRise.first)
+        Log.i(TAG, "P-d bytesReceived ${afterRise.received0} -> ${afterRise.received1}, bytesSent ${afterRise.sent0} -> ${afterRise.sent1}")
+        assertTrue("bytesReceived rises after recovery: $afterRise", afterRise.received1 > afterRise.received0)
+        // The republished local track reaches the new pod: the SDK sends again after the recovery
+        assertTrue("bytesSent rises after recovery: $afterRise", afterRise.sent1 > afterRise.sent0)
         Log.i(TAG, "P-d bytes PASS")
         // onRemoteAudioLevel has no playout tap (MixingAudioDevice never invokes it), so a test-only
         // sink on the facade's new track is the evidence that decoded audio reaches it. The emulator's
@@ -245,7 +247,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val callStream = available.single()
         Log.i(TAG, "2L call: published=${published.streamId} stream=${callStream.streamId} track=${callStream.mediaStream.audioTracks.single().id()}")
         val beforeRise = bytesReceivedRise(sdk, "2L before loss 1")
-        assertTrue("bytesReceived rises before the first loss: $beforeRise", beforeRise.second > beforeRise.first)
+        assertTrue("bytesReceived rises before the first loss: $beforeRise", beforeRise.received1 > beforeRise.received0)
 
         // ---- Loss 1 and its recovery ----
         loseConnection("2L loss 1")
@@ -287,8 +289,8 @@ class RecoveryDeviceProofInstrumentedTest {
         assertEquals("onStreamAvailable stays at 1", 1, available.size)
         assertEquals("no onStreamUnavailable", 0, unavailable.size)
         Log.i(TAG, "2L events PASS")
-        assertTrue("bytesReceived rises after recovery 1: $rise1", rise1.second > rise1.first)
-        assertTrue("bytesReceived rises after recovery 2: $rise2", rise2.second > rise2.first)
+        assertTrue("bytesReceived rises after recovery 1: $rise1", rise1.received1 > rise1.received0)
+        assertTrue("bytesReceived rises after recovery 2: $rise2", rise2.received1 > rise2.received0)
         Log.i(TAG, "2L bytes PASS")
     }
 
@@ -332,8 +334,11 @@ class RecoveryDeviceProofInstrumentedTest {
         return true
     }
 
-    /** Two getCallStats reads ~2 s apart; returns their bytesReceived. */
-    private fun bytesReceivedRise(sdk: BandwidthRTC, label: String): kotlin.Pair<Int, Int> {
+    /** Byte counters from two getCallStats reads ~2 s apart. */
+    private data class Rise(val received0: Int, val received1: Int, val sent0: Int, val sent1: Int)
+
+    /** Two getCallStats reads ~2 s apart; returns their byte counters. */
+    private fun bytesReceivedRise(sdk: BandwidthRTC, label: String): Rise {
         Thread.sleep(1_000)
         val first = readStats(sdk, null)
         Thread.sleep(2_000)
@@ -344,7 +349,7 @@ class RecoveryDeviceProofInstrumentedTest {
                 "packetsReceived ${first.packetsReceived} -> ${second.packetsReceived}, " +
                 "bytesSent ${first.bytesSent} -> ${second.bytesSent}, codec=${second.codec}"
         )
-        return kotlin.Pair(first.bytesReceived, second.bytesReceived)
+        return Rise(first.bytesReceived, second.bytesReceived, first.bytesSent, second.bytesSent)
     }
 
     private fun readStats(sdk: BandwidthRTC, previous: CallStatsSnapshot?): CallStatsSnapshot {
