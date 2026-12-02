@@ -212,6 +212,104 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "P-d sink PASS")
     }
 
+    /**
+     * The attempt count belongs to the session, not to one recovery (G6 O-4, R-50/R-92): a second
+     * loss after a successful recovery connects with recover=2 and presents attempt=2.
+     */
+    @Test
+    fun aSecondLossInTheSameSessionKeepsCountingRecoverN() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val sdk = BandwidthRTC(context, LogLevel.DEBUG, signaling = gateway, peerConnectionManager = null)
+        brtc = sdk
+
+        val available = Collections.synchronizedList(mutableListOf<RtcStream>())
+        val unavailable = Collections.synchronizedList(mutableListOf<String>())
+        val recovered = Collections.synchronizedList(mutableListOf<StreamRecoveredEvent>())
+        sdk.onStreamAvailable = { stream ->
+            available.add(stream)
+        }
+        sdk.onStreamUnavailable = { id ->
+            unavailable.add(id)
+        }
+        sdk.onStreamRecovered = { event ->
+            recovered.add(event)
+        }
+
+        // ---- The call ----
+        val published = runBlocking {
+            sdk.connect(RtcAuthParams(endpointToken = "device-proof-token"), RtcOptions())
+            sdk.publish(audio = true)
+        }
+        assertTrue("onStreamAvailable for $CALL_STREAM_ID", awaitSize(available, 1, 20))
+        val callStream = available.single()
+        Log.i(TAG, "2L call: published=${published.streamId} stream=${callStream.streamId} track=${callStream.mediaStream.audioTracks.single().id()}")
+        val beforeRise = bytesReceivedRise(sdk, "2L before loss 1")
+        assertTrue("bytesReceived rises before the first loss: $beforeRise", beforeRise.second > beforeRise.first)
+
+        // ---- Loss 1 and its recovery ----
+        loseConnection("2L loss 1")
+        assertTrue("first onStreamRecovered within 30s", awaitSize(recovered, 1, 30))
+        val calls1 = gateway.callsSinceLoss()
+        val params1 = gateway.recoverParams.getOrNull(0)
+        Log.i(TAG, "2L loss 1 rpc log: $calls1")
+        Log.i(TAG, "2L loss 1 recoverSession: $params1 track=${callStream.mediaStream.audioTracks.map { it.id() }}")
+        val rise1 = bytesReceivedRise(sdk, "2L after recovery 1")
+
+        // ---- Loss 2, in the same session, and its recovery ----
+        loseConnection("2L loss 2")
+        assertTrue("second onStreamRecovered within 30s", awaitSize(recovered, 2, 30))
+        // Lets any late onStreamAvailable/onStreamUnavailable land before they are counted
+        Thread.sleep(500)
+        val calls2 = gateway.callsSinceLoss()
+        val params2 = gateway.recoverParams.getOrNull(1)
+        val rise2 = bytesReceivedRise(sdk, "2L after recovery 2")
+        val connect2 = calls2.firstOrNull { it.startsWith("connect") }
+        Log.i(TAG, "2L loss 2 rpc log: $calls2")
+        Log.i(TAG, "2L loss 2 connect=$connect2 recoverSession=$params2")
+        Log.i(
+            TAG,
+            "2L events: onStreamAvailable=${available.size} onStreamUnavailable=${unavailable.size} " +
+                "onStreamRecovered=${recovered.size} sameFacade=${recovered.map { it.stream === callStream }} " +
+                "trackIds=${recovered.map { it.trackIds }} tracksNow=${callStream.mediaStream.audioTracks.map { "${it.id()}:${it.state()}" }}"
+        )
+
+        // Everything is logged above, so a failure here still leaves the full evidence
+        assertEquals("loss 1 connects with recover=1", "connect(recover=1)", calls1.firstOrNull { it.startsWith("connect") })
+        assertEquals("loss 1 recoverSession attempt", 1, params1?.attempt)
+        assertEquals("loss 2 connects with recover=2", "connect(recover=2)", connect2)
+        assertEquals("loss 2 recoverSession attempt", 2, params2?.attempt)
+        Log.i(TAG, "2L recover=N PASS")
+        assertEquals("onStreamRecovered fires twice", 2, recovered.size)
+        assertTrue("the same facade both times", recovered.all { it.stream === callStream })
+        assertEquals("onStreamAvailable stays at 1", 1, available.size)
+        assertEquals("no onStreamUnavailable", 0, unavailable.size)
+        Log.i(TAG, "2L events PASS")
+        assertTrue("bytesReceived rises after recovery 1: $rise1", rise1.second > rise1.first)
+        assertTrue("bytesReceived rises after recovery 2: $rise2", rise2.second > rise2.first)
+        Log.i(TAG, "2L bytes PASS")
+    }
+
+    /** Closes the socket with 1006 and disposes the gateway's current peer pair (that pod is gone). */
+    private fun loseConnection(label: String) {
+        val oldPeers = gateway.currentPeers()
+        val oldTrack = gateway.currentSubscribeTrackId
+        gateway.markLoss()
+        gateway.fire("close", "1006")
+        oldPeers.forEach { it.dispose() }
+        Log.i(TAG, "$label: fired close 1006, disposed ${oldPeers.size} gateway peers (gwTrack=$oldTrack)")
+    }
+
+    private fun <T> awaitSize(list: List<T>, size: Int, seconds: Long): Boolean {
+        val deadline = System.currentTimeMillis() + seconds * 1_000
+        while (list.size < size) {
+            if (System.currentTimeMillis() >= deadline) {
+                return false
+            }
+            Thread.sleep(50)
+        }
+        return true
+    }
+
     /** Two getCallStats reads ~2 s apart; returns their bytesReceived. */
     private fun bytesReceivedRise(sdk: BandwidthRTC, label: String): kotlin.Pair<Int, Int> {
         Thread.sleep(1_000)
