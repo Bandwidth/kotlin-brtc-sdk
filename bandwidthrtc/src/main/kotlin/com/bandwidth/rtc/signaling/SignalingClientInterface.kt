@@ -11,6 +11,8 @@ import com.bandwidth.rtc.types.RtcOptions
 interface SignalingClientInterface {
     suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?)
     suspend fun disconnect()
+    fun abort(emitCloseCode: Int? = null)
+    suspend fun pingRpc(timeoutMs: Long = 5_000L)
     fun onEvent(method: String, handler: (String) -> Unit)
     fun removeEventHandler(method: String)
     suspend fun setMediaPreferences(autoAccept: Boolean = true): SetMediaPreferencesResult

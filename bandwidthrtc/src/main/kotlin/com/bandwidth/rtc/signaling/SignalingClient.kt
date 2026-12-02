@@ -11,10 +11,9 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import kotlin.coroutines.Continuation
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 private const val DEFAULT_GATEWAY_URL =
     "wss://gateway.pv.prod.global.aws.bandwidth.com/prod/gateway-service/api/v1/endpoints"
@@ -22,6 +21,9 @@ private const val DEFAULT_GATEWAY_URL =
 private const val SDK_VERSION = "0.1.0"
 
 private const val PING_INTERVAL_MS = 60_000L
+
+// Bounds the WebSocket upgrade only. OkHttp's callTimeout would apply to the socket's whole lifetime.
+private const val HANDSHAKE_TIMEOUT_MS = 10_000L
 
 private const val DIAGNOSTICS_FLUSH_INTERVAL_MS = 5 * 60 * 1_000L
 
@@ -44,11 +46,29 @@ internal class SignalingClient(
     private val log = Logger
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
+    private enum class State { IDLE, CONNECTING, OPEN, CLOSED }
+
+    /** Boxed RPC reply so a valid null JSON-RPC result is distinguishable from a timeout. */
+    private class RpcReply(val value: JsonElement?)
+
+    /** One connect() attempt. [settled] is claimed by whichever of open, failure or teardown ends the handshake first. */
+    private class Handshake(val ws: WebSocketInterface, val continuation: CancellableContinuation<Unit>) {
+        val settled = AtomicBoolean(false)
+        @Volatile
+        var openedAtMs = 0L
+    }
+
+    // Guards state, webSocket, scope and handshake against the socket's callback thread
+    private val stateLock = Any()
+    private var state = State.IDLE
+    private var handshake: Handshake? = null
+
+    @Volatile
     private var webSocket: WebSocketInterface? = null
     private var pingJob: Job? = null
     private var scope: CoroutineScope? = null
 
-    private val pendingRequests = ConcurrentHashMap<String, Continuation<JsonElement?>>()
+    private val pendingRequests = ConcurrentHashMap<String, CancellableContinuation<RpcReply>>()
     private var nextRequestId = 1
 
     private val eventHandlers = ConcurrentHashMap<String, (String) -> Unit>()
@@ -56,12 +76,17 @@ internal class SignalingClient(
     // Overridable so tests need not wait five minutes
     internal var diagnosticsFlushIntervalMs: Long = DIAGNOSTICS_FLUSH_INTERVAL_MS
 
+    @Volatile
     var isConnected = false
         private set
 
     override suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?) {
         log.info("SignalingClient.connect() called")
-        if (isConnected) throw BandwidthRTCError.AlreadyConnected()
+        synchronized(stateLock) {
+            if (isConnected) throw BandwidthRTCError.AlreadyConnected()
+            if (state == State.CONNECTING) throw BandwidthRTCError.ConnectionFailed("connect() is already in progress")
+            state = State.CONNECTING
+        }
 
         val baseUrl = options?.websocketUrl ?: DEFAULT_GATEWAY_URL
 
@@ -78,52 +103,146 @@ internal class SignalingClient(
         log.debug("Signaling Gateway URL: $baseUrl (uniqueId=$uniqueId)")
 
         val ws = webSocketFactory()
-        this.webSocket = ws
+        val connectScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        synchronized(stateLock) {
+            webSocket = ws
+            scope = connectScope
+        }
 
-        scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
-        suspendCoroutine { continuation ->
-            log.debug("Connecting WebSocket...")
-            ws.connect(url, object : WebSocketEventListener {
-                override fun onOpen() {
-                    isConnected = true
-                    log.info("WebSocket connection opened successfully")
-                    continuation.resume(Unit)
+        try {
+            val opened = withTimeoutOrNull(HANDSHAKE_TIMEOUT_MS) {
+                suspendCancellableCoroutine { continuation ->
+                    val attempt = Handshake(ws, continuation)
+                    synchronized(stateLock) { handshake = attempt }
+                    continuation.invokeOnCancellation { ws.cancel() }
+                    log.debug("Connecting WebSocket...")
+                    ws.connect(url, listenerFor(attempt))
                 }
-
-                override fun onMessage(text: String) {
-                    handleMessage(text)
-                }
-
-                override fun onClosing(code: Int, reason: String) {
-                    log.info("WebSocket closing: code=$code, reason=$reason")
-                    // The remote peer (the gateway, e.g. evicting this endpoint during a deploy
-                    // drain) has sent a close frame and is waiting for us to reciprocate before
-                    // completing the closing handshake. Without this, OkHttp holds the
-                    // connection half-open indefinitely - onClosed() never fires, so
-                    // handleDisconnect() (and the reconnect loop it drives) never runs.
-                    ws.close(code, reason)
-                }
-
-                override fun onClosed(code: Int, reason: String) {
-                    log.info("WebSocket closed: code=$code, reason=$reason")
-                    handleDisconnect(code)
-                }
-
-                override fun onFailure(throwable: Throwable, httpStatusCode: Int?) {
-                    log.error("WebSocket failure: ${throwable.message} (httpStatus=$httpStatusCode)")
-                    if (!isConnected) {
-                        continuation.resumeWithException(handshakeError(throwable, httpStatusCode))
-                    } else {
-                        handleDisconnect(CLOSE_CODE_ABNORMAL)
-                    }
-                }
-            })
+            }
+            if (opened == null) {
+                log.error("WebSocket handshake timed out after ${HANDSHAKE_TIMEOUT_MS}ms")
+                throw BandwidthRTCError.ConnectionFailed("WebSocket handshake timed out")
+            }
+        } catch (e: Throwable) {
+            // Cancellation included: onOpen() may have won the race and left an open socket behind
+            resetAfterFailedConnect(ws, connectScope)
+            throw e
         }
 
         startPingLoop()
         startDiagnosticsLoop()
         log.info("SignalingClient connected and ping loop started")
+    }
+
+    private fun listenerFor(attempt: Handshake) = object : WebSocketEventListener {
+        private val ws = attempt.ws
+
+        private fun uptimeMs(): Long? {
+            val openedAt = attempt.openedAtMs
+            return if (openedAt > 0L) System.currentTimeMillis() - openedAt else null
+        }
+
+        override fun onOpen() {
+            val opened = synchronized(stateLock) {
+                if (webSocket !== ws || !attempt.settled.compareAndSet(false, true)) {
+                    return@synchronized false
+                }
+                attempt.openedAtMs = System.currentTimeMillis()
+                state = State.OPEN
+                isConnected = true
+                true
+            }
+            if (!opened) {
+                log.warn("Ignoring onOpen from an abandoned socket")
+                ws.cancel()
+                return
+            }
+            log.info("WebSocket connection opened successfully")
+            if (attempt.continuation.isActive) {
+                attempt.continuation.resume(Unit)
+            }
+        }
+
+        override fun onMessage(text: String) {
+            if (webSocket !== ws) return
+            handleMessage(text)
+        }
+
+        override fun onClosing(code: Int, reason: String) {
+            // Log before any ownership guard so close frames from local hangup or replaced sockets stay visible.
+            log.info("WebSocket closing: code=$code, reason=$reason, uptimeMs=${uptimeMs()}")
+            // The remote peer (the gateway, e.g. evicting this endpoint during a deploy
+            // drain) has sent a close frame and is waiting for us to reciprocate before
+            // completing the closing handshake. Without this, OkHttp holds the
+            // connection half-open indefinitely - onClosed() never fires, so
+            // handleDisconnect() (and the reconnect loop it drives) never runs.
+            ws.close(code, reason)
+        }
+
+        override fun onClosed(code: Int, reason: String) {
+            // Log before the stale-socket guard: disconnect() nulls webSocket before the ack arrives.
+            log.info("WebSocket closed: code=$code, reason=$reason, uptimeMs=${uptimeMs()}")
+            handleDisconnect(ws, code)
+        }
+
+        override fun onFailure(throwable: Throwable, httpStatusCode: Int?) {
+            log.error("WebSocket failure: ${throwable.message} (httpStatus=$httpStatusCode, uptimeMs=${uptimeMs()})")
+            val handshakeFailed = synchronized(stateLock) {
+                webSocket === ws && attempt.settled.compareAndSet(false, true)
+            }
+            if (handshakeFailed) {
+                if (attempt.continuation.isActive) {
+                    attempt.continuation.resumeWithException(handshakeError(throwable, httpStatusCode))
+                }
+            } else {
+                handleDisconnect(ws, CLOSE_CODE_ABNORMAL)
+            }
+        }
+    }
+
+    /** Returns this client to CLOSED after a connect() that failed, timed out or was cancelled. */
+    private fun resetAfterFailedConnect(ws: WebSocketInterface, connectScope: CoroutineScope) {
+        synchronized(stateLock) {
+            handshake?.takeIf { it.ws === ws }?.settled?.set(true)
+            if (webSocket === ws) {
+                webSocket = null
+                scope = null
+                handshake = null
+                state = State.CLOSED
+                isConnected = false
+            }
+        }
+        connectScope.cancel()
+        ws.cancel()
+    }
+
+    /**
+     * Claims a handshake still in flight so its connect() fails instead of waiting for the timeout.
+     * Must be called holding [stateLock]; the caller resumes the returned continuation outside it.
+     */
+    private fun claimPendingHandshake(): CancellableContinuation<Unit>? {
+        val pending = handshake ?: return null
+        handshake = null
+        return if (pending.settled.compareAndSet(false, true)) pending.continuation else null
+    }
+
+    private fun stopLoops() {
+        val loops = synchronized(stateLock) { scope.also { scope = null } }
+        pingJob?.cancel()
+        pingJob = null
+        loops?.cancel()
+    }
+
+    private fun failAllPendingRequests(reason: String) {
+        val keys = pendingRequests.keys.toList()
+        if (keys.isEmpty()) return
+        log.debug("Failing ${keys.size} pending request(s) due to $reason")
+        for (id in keys) {
+            val continuation = pendingRequests.remove(id) ?: continue
+            if (continuation.isActive) {
+                continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+            }
+        }
     }
 
     override suspend fun disconnect() {
@@ -141,23 +260,50 @@ internal class SignalingClient(
             diagnostics?.flush(::sendDiagnostics)
         }
 
-        pingJob?.cancel()
-        pingJob = null
-        scope?.cancel()
-        scope = null
-
-        webSocket?.close()
-        webSocket = null
-        isConnected = false
-
-        log.debug("Failing ${pendingRequests.size} pending requests due to disconnect")
-        for ((_, continuation) in pendingRequests) {
-            continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+        var pendingHandshake: CancellableContinuation<Unit>? = null
+        val ws = synchronized(stateLock) {
+            pendingHandshake = claimPendingHandshake()
+            state = State.CLOSED
+            isConnected = false
+            webSocket.also { webSocket = null }
         }
-        pendingRequests.clear()
+        stopLoops()
+        ws?.close()
+        pendingHandshake?.takeIf { it.isActive }?.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+
+        failAllPendingRequests("disconnect")
         eventHandlers.clear()
         nextRequestId = 1
         log.info("SignalingClient disconnected")
+    }
+
+    /**
+     * Tears down this client locally without sending "leave", flushing diagnostics, or performing a
+     * WebSocket close handshake. Suppresses the "close" event when [emitCloseCode] is null.
+     */
+    override fun abort(emitCloseCode: Int?) {
+        log.info("SignalingClient.abort(emitCloseCode=$emitCloseCode)")
+        var pendingHandshake: CancellableContinuation<Unit>? = null
+        var wasConnected = false
+        val ws = synchronized(stateLock) {
+            wasConnected = isConnected
+            pendingHandshake = claimPendingHandshake()
+            state = State.CLOSED
+            isConnected = false
+            webSocket.also { webSocket = null }
+        }
+        stopLoops()
+        ws?.cancel()
+        pendingHandshake?.takeIf { it.isActive }?.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+        failAllPendingRequests("abort")
+        if (emitCloseCode != null && wasConnected) {
+            eventHandlers["close"]?.invoke(emitCloseCode.toString())
+        }
+    }
+
+    override suspend fun pingRpc(timeoutMs: Long) {
+        log.debug("SignalingClient.pingRpc(timeoutMs=$timeoutMs)")
+        call("ping", json.encodeToJsonElement(EmptyParams()), timeoutMs = timeoutMs)
     }
 
     override fun onEvent(method: String, handler: (String) -> Unit) {
@@ -225,7 +371,11 @@ internal class SignalingClient(
         call("declineStream", params)
     }
 
-    private suspend fun call(method: String, params: JsonElement): JsonElement? {
+    internal suspend fun call(
+        method: String,
+        params: JsonElement,
+        timeoutMs: Long? = null,
+    ): JsonElement? {
         val ws = webSocket
         if (ws == null || !isConnected) {
             log.error("Cannot call RPC method '$method': Not connected")
@@ -238,16 +388,29 @@ internal class SignalingClient(
 
         log.debug(">>> RPC call: $method (id=$id)")
 
-        return suspendCoroutine { continuation ->
+        suspend fun sendAndAwait(): RpcReply = suspendCancellableCoroutine { continuation ->
             pendingRequests[id] = continuation
+            continuation.invokeOnCancellation {
+                pendingRequests.remove(id)
+            }
 
             if (!ws.send(message)) {
                 log.error("Failed to send RPC message for id=$id")
-                pendingRequests.remove(id)
-                continuation.resumeWithException(
-                    BandwidthRTCError.SignalingError("Failed to send message")
-                )
+                val removed = pendingRequests.remove(id)
+                if (removed != null && removed.isActive) {
+                    removed.resumeWithException(
+                        BandwidthRTCError.SignalingError("Failed to send message")
+                    )
+                }
             }
+        }
+
+        return if (timeoutMs != null) {
+            val reply = withTimeoutOrNull(timeoutMs) { sendAndAwait() }
+                ?: throw BandwidthRTCError.SignalingError("RPC '$method' timed out after ${timeoutMs}ms")
+            reply.value
+        } else {
+            sendAndAwait().value
         }
     }
 
@@ -300,6 +463,10 @@ internal class SignalingClient(
             log.warn("Received response for unknown request id=$id")
             return
         }
+        if (!continuation.isActive) {
+            log.debug("Ignoring RPC response for cancelled request id=$id")
+            return
+        }
 
         val error = response.error
         if (error != null) {
@@ -311,7 +478,7 @@ internal class SignalingClient(
             }
         } else {
             log.debug("<<< RPC response (id=$id) SUCCESS")
-            continuation.resume(response.result)
+            continuation.resume(RpcReply(response.result))
         }
     }
 
@@ -343,19 +510,21 @@ internal class SignalingClient(
      * frame at all) - forwarded to the "close" event so callers can decide whether this is worth
      * retrying rather than always assuming it is.
      */
-    private fun handleDisconnect(closeCode: Int) {
-        val wasConnected = isConnected
-        isConnected = false
+    private fun handleDisconnect(ws: WebSocketInterface, closeCode: Int) {
+        val wasConnected = synchronized(stateLock) {
+            if (webSocket !== ws) {
+                log.debug("Ignoring close from a replaced socket (code=$closeCode)")
+                return
+            }
+            val was = isConnected
+            state = State.CLOSED
+            isConnected = false
+            was
+        }
+        stopLoops()
 
         log.info("SignalingClient.handleDisconnect() wasConnected=$wasConnected, closeCode=$closeCode")
-
-        if (pendingRequests.isNotEmpty()) {
-            log.debug("Failing ${pendingRequests.size} pending requests due to disconnect")
-            for ((_, continuation) in pendingRequests) {
-                continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
-            }
-            pendingRequests.clear()
-        }
+        failAllPendingRequests("disconnect")
 
         if (wasConnected) {
             eventHandlers["close"]?.invoke(closeCode.toString())
@@ -365,7 +534,10 @@ internal class SignalingClient(
     private fun startDiagnosticsLoop() {
         val batcher = diagnostics ?: return
         val intervalMs = diagnosticsFlushIntervalMs
-        scope?.launch {
+        val activeScope = synchronized(stateLock) {
+            if (state == State.OPEN) scope else null
+        } ?: return
+        activeScope.launch {
             while (isActive) {
                 delay(intervalMs)
                 batcher.flush(::sendDiagnostics)
@@ -374,7 +546,10 @@ internal class SignalingClient(
     }
 
     private fun startPingLoop() {
-        pingJob = scope?.launch {
+        val activeScope = synchronized(stateLock) {
+            if (state == State.OPEN) scope else null
+        } ?: return
+        pingJob = activeScope.launch {
             while (isActive) {
                 delay(PING_INTERVAL_MS)
                 log.debug("Sending periodic ping...")
