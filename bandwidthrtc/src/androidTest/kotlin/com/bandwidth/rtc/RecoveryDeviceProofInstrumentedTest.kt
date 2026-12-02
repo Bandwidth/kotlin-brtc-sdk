@@ -1,6 +1,7 @@
 package com.bandwidth.rtc
 
 import android.Manifest
+import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -11,6 +12,7 @@ import com.bandwidth.rtc.signaling.rpc.RecoverSessionParams
 import com.bandwidth.rtc.signaling.rpc.RecoverSessionResult
 import com.bandwidth.rtc.signaling.rpc.SdpOffer
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
+import com.bandwidth.rtc.types.BandwidthRTCError
 import com.bandwidth.rtc.types.CallStatsSnapshot
 import com.bandwidth.rtc.types.EndpointType
 import com.bandwidth.rtc.types.HangupResult
@@ -350,6 +352,64 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "2S bytes PASS")
     }
 
+    /**
+     * The first recovery connect is refused (HTTP 503 before the upgrade); the next one, about the
+     * attempt interval later, succeeds and the call comes back on the same facade.
+     */
+    @Test
+    fun recoverySucceedsOnALaterAttemptAfterAFailedConnect() {
+        gateway.failConnectForRecover = setOf(1)
+        val call = startCall("LA", gateway)
+        val facade = call.available.single()
+        val media = facade.mediaStream
+        val before = bytesReceivedRise(call.sdk, "LA before loss")
+        assertTrue("bytesReceived rises before the loss: $before", before.received1 > before.received0)
+
+        loseConnection("LA loss")
+        awaitSize(call.recovered, 1, 30)
+        awaitRecovery("LA")
+        val calls = gateway.callsSinceLoss()
+        val recoveryConnects = gateway.connects.filter { it.first.startsWith("connect(recover=") }
+        val gapMs = if (recoveryConnects.size >= 2) {
+            recoveryConnects[1].second - recoveryConnects[0].second
+        } else {
+            -1L
+        }
+        val after = bytesReceivedRise(call.sdk, "LA after recovery")
+        Log.i(TAG, "LA rpc log after loss: $calls")
+        Log.i(
+            TAG,
+            "LA recovery connects=${recoveryConnects.map { it.first }} gapMs=$gapMs " +
+                "recoverSession=${gateway.recoverParams.map { it.attempt }}"
+        )
+        Log.i(
+            TAG,
+            "LA events: onStreamAvailable=${call.available.size} onStreamUnavailable=${call.unavailable.size} " +
+                "onStreamRecovered=${call.recovered.size} sameFacade=${call.recovered.map { it.stream === facade }} " +
+                "sameMediaStream=${call.recovered.map { it.stream.mediaStream === media }} " +
+                "tracksNow=${media.audioTracks.map { "${it.id()}:${it.state()}" }} gwTrack=${gateway.currentSubscribeTrackId}"
+        )
+
+        assertEquals(
+            "recover=1 is refused, then recover=2",
+            listOf("connect(recover=1)", "connect(recover=2)"),
+            recoveryConnects.map { it.first }
+        )
+        // RtcOptions.recoveryAttemptIntervalMs is 1 s by default
+        assertTrue("about 1 s between the attempts: ${gapMs}ms", gapMs in 900L..3_000L)
+        assertEquals("recoverSession only on the attempt that connected", listOf(2), gateway.recoverParams.map { it.attempt })
+        Log.i(TAG, "LA attempts PASS")
+        assertEquals("onStreamRecovered once", 1, call.recovered.size)
+        assertSame("the same RtcStream", facade, call.recovered.single().stream)
+        assertSame("the same MediaStream", media, call.recovered.single().stream.mediaStream)
+        assertEquals("no second onStreamAvailable", 1, call.available.size)
+        assertEquals("no onStreamUnavailable", 0, call.unavailable.size)
+        assertEquals("the gateway's new track, LIVE", listOf("${gateway.currentSubscribeTrackId}:LIVE"), media.audioTracks.map { "${it.id()}:${it.state()}" })
+        Log.i(TAG, "LA events PASS")
+        assertTrue("bytesReceived rises after recovery: $after", after.received1 > after.received0)
+        Log.i(TAG, "LA bytes PASS")
+    }
+
     // -------------------------------------------------------------------------
     // Shared steps
     // -------------------------------------------------------------------------
@@ -563,6 +623,13 @@ class RecoveryDeviceProofInstrumentedTest {
         // Stream id -> the track id the current subscribe peer sends it on
         private val currentTracks = LinkedHashMap<String, String>()
 
+        /** Recovery attempts whose connect fails before the upgrade, as a pod answering 503 would. */
+        @Volatile
+        var failConnectForRecover: Set<Int> = emptySet()
+
+        /** Every connect: its label and when it was made, on SystemClock.elapsedRealtime(). */
+        val connects: MutableList<kotlin.Pair<String, Long>> = Collections.synchronizedList(mutableListOf())
+
         fun currentSubscribeTrackIds(): Map<String, String> = synchronized(lock) {
             LinkedHashMap(currentTracks)
         }
@@ -601,7 +668,13 @@ class RecoveryDeviceProofInstrumentedTest {
         // ---- SignalingClientInterface ----
 
         override suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) {
-            calls.add(if (recoverAttempt == null) "connect" else "connect(recover=$recoverAttempt)")
+            val label = if (recoverAttempt == null) "connect" else "connect(recover=$recoverAttempt)"
+            calls.add(label)
+            connects.add(label to SystemClock.elapsedRealtime())
+            if (recoverAttempt != null && recoverAttempt in failConnectForRecover) {
+                calls.add("connectFailed(recover=$recoverAttempt)")
+                throw BandwidthRTCError.ConnectionFailed("HTTP 503")
+            }
         }
 
         override suspend fun disconnect() {
