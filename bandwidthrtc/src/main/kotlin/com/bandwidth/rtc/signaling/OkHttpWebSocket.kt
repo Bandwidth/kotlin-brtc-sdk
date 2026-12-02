@@ -15,9 +15,13 @@ internal class OkHttpWebSocket(
 
     private var webSocket: WebSocket? = null
 
+    // Not cleared by close(), so cancel() can still drop a socket whose close handshake hangs
+    @Volatile
+    private var connection: WebSocket? = null
+
     override fun connect(url: String, listener: WebSocketEventListener) {
         val request = Request.Builder().url(url).build()
-        webSocket = client.newWebSocket(request, object : WebSocketListener() {
+        val socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 listener.onOpen()
             }
@@ -38,6 +42,8 @@ internal class OkHttpWebSocket(
                 listener.onFailure(t, response?.code)
             }
         })
+        webSocket = socket
+        connection = socket
     }
 
     override fun send(message: String): Boolean {
@@ -46,6 +52,11 @@ internal class OkHttpWebSocket(
 
     override fun close(code: Int, reason: String?) {
         webSocket?.close(code, reason)
+        webSocket = null
+    }
+
+    override fun cancel() {
+        connection?.cancel()
         webSocket = null
     }
 }
