@@ -2546,6 +2546,56 @@ class BandwidthRTCSessionRecoveryTest {
         assertNotNull(brtc.signaling)
     }
 
+    /**
+     * Something that throws once the session is back is not a failed attempt: it must not discard
+     * what the fields hold, which may by then be a new session a connect() from a callback started,
+     * nor start another attempt. Here the left session's media factory fails to release after its
+     * stream-ended callback has connected again. The SDK's own scope logs what escapes; this one
+     * collects it.
+     */
+    @Test
+    fun `R-66 a throw after a left recovery's callbacks does not discard the session connect() started from them`() = runTest {
+        val uncaught = mutableListOf<Throwable>()
+        val sdkScope = CoroutineScope(
+            kotlinx.coroutines.test.StandardTestDispatcher(testScheduler) +
+                kotlinx.coroutines.SupervisorJob() +
+                kotlinx.coroutines.CoroutineExceptionHandler { _, e -> uncaught.add(e) }
+        )
+        val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = sdkScope).also {
+            it.callStatsTraceIntervalMs = 0
+            it.inCallStatsTraceIntervalMs = 0
+            it.networkMonitor = network
+            it.clock = { testScheduler.currentTime + suspendedMs }
+        }
+        try {
+            brtc.connect(authParams)
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            brtc.onStreamUnavailable = { kotlinx.coroutines.runBlocking { brtc.connect(authParams) } }
+            var cleanups = 0
+            every { pcm.cleanup() } answers {
+                cleanups++
+                if (cleanups == 1) {
+                    throw IllegalStateException("media factory release failed")
+                }
+            }
+            // The recovery succeeds but brings nothing back
+            coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+
+            handlers["close"]?.invoke("1006")
+            runCurrent()
+            brtc.disconnect()
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { sig.recoverSession(any()) }
+            assertTrue("the new session survives", brtc.isConnected)
+            assertNotNull(brtc.signaling)
+            assertNotNull(brtc.peerConnectionManager)
+            assertEquals(listOf("media factory release failed"), uncaught.map { it.message })
+        } finally {
+            sdkScope.cancel()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

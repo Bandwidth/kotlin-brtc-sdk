@@ -1242,6 +1242,11 @@ class BandwidthRTC(
      * and new attempts only while the window lasts. An attempt in flight when the window ends is
      * allowed to finish once its socket is open. A session that is not recovered gets one fresh
      * connection.
+     *
+     * What follows a completed attempt runs outside the attempt's error handling: once the session
+     * is back, nothing that throws is a failed attempt, so it can neither discard what the fields
+     * hold by then (the application may have connected a new session from a callback) nor start
+     * another attempt. Like the fresh connection's, an exception from it goes to the scope's handler.
      */
     private suspend fun runRecovery(r: Recovery) {
         val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
@@ -1250,6 +1255,7 @@ class BandwidthRTC(
             awaitWallClock(r.windowDeadline)
             r.windowEnded.complete(Unit)
         }
+        var sessionBack = false
         try {
             var giveUp = false
             while (true) {
@@ -1263,9 +1269,8 @@ class BandwidthRTC(
                         // close was ignored as part of the recovery, so it fails the attempt here
                         throw AttemptLostException("the connection was lost as the attempt completed")
                     }
-                    window.cancel()
-                    onRecovered(r)
-                    return
+                    sessionBack = true
+                    break
                 } catch (e: CancellationException) {
                     discardAttempt()
                     throw e
@@ -1305,7 +1310,11 @@ class BandwidthRTC(
         } finally {
             window.cancel()
         }
-        onNotRecovered(r)
+        if (sessionBack) {
+            onRecovered(r)
+        } else {
+            onNotRecovered(r)
+        }
     }
 
     /**
