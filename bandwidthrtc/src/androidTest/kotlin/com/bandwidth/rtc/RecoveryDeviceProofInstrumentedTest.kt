@@ -1,7 +1,10 @@
 package com.bandwidth.rtc
 
 import android.Manifest
+import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -582,6 +585,94 @@ class RecoveryDeviceProofInstrumentedTest {
         }
         process.waitFor()
         return lines
+    }
+
+    /**
+     * A terminal close (4401) ends the session, and the application answers onError by starting a
+     * new session at once, from inside the callback. The old session's audio device must not undo
+     * the new session's audio routing: AudioManager stays in MODE_IN_COMMUNICATION and the new
+     * session can publish.
+     */
+    @Test
+    fun aNewSessionStartedFromTheTerminalErrorKeepsItsAudioRouting() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val auth = RtcAuthParams(endpointToken = "device-proof-token")
+        val call = startCall("TE", gateway)
+        val sdk = call.sdk
+        Log.i(TAG, "TE after connect+publish: ${audioRouting(audio)}")
+        assertEquals("MODE_IN_COMMUNICATION during the call", AudioManager.MODE_IN_COMMUNICATION, audio.mode)
+
+        val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        val reconnect = Collections.synchronizedList(mutableListOf<String>())
+        sdk.onError = { error ->
+            errors.add(error)
+            Log.i(TAG, "TE onError: ${error.javaClass.simpleName} terminal=${(error as? BandwidthRTCError)?.terminal} ${audioRouting(audio)}")
+            // The application starts a new session at once, from inside the callback
+            val result = runCatching {
+                runBlocking {
+                    sdk.connect(auth)
+                }
+            }
+            reconnect.add(result.exceptionOrNull()?.let { "failed: $it" } ?: "ok")
+            Log.i(TAG, "TE connect from onError: ${reconnect.last()} isConnected=${sdk.isConnected} ${audioRouting(audio)}")
+        }
+
+        // The terminal close; the old session's gateway peers go with it
+        val oldPeers = gateway.currentPeers()
+        gateway.markLoss()
+        gateway.fire("close", "4401")
+        Log.i(TAG, "TE after close 4401 returned: isConnected=${sdk.isConnected} ${audioRouting(audio)}")
+        Thread.sleep(2_000)
+        oldPeers.forEach { runCatching { it.dispose() } }
+        val modeAfter = audio.mode
+        Log.i(
+            TAG,
+            "TE settled: errors=${errors.size} reconnect=$reconnect isConnected=${sdk.isConnected} " +
+                "rpc=${gateway.callsSinceLoss()} ${audioRouting(audio)}"
+        )
+
+        val republished = runCatching {
+            runBlocking {
+                sdk.publish(audio = true)
+            }
+        }
+        Log.i(
+            TAG,
+            "TE publish on the new session: ${republished.map { it.streamId }.getOrElse { "failed: $it" }} " +
+                "rpc=${gateway.callsSinceLoss()} ${audioRouting(audio)}"
+        )
+
+        assertEquals("one terminal onError", 1, errors.size)
+        assertEquals("connect from onError succeeded", listOf("ok"), reconnect)
+        assertTrue("the new session is connected", sdk.isConnected)
+        assertEquals(
+            "AudioManager.mode is still MODE_IN_COMMUNICATION under the new session (was $modeAfter)",
+            AudioManager.MODE_IN_COMMUNICATION,
+            modeAfter
+        )
+        Log.i(TAG, "TE routing PASS")
+        assertTrue("publish on the new session: ${republished.exceptionOrNull()}", republished.isSuccess)
+        assertEquals("one offerSdp for that publish", 1, gateway.callsSinceLoss().count { it == "offerSdp(publish)" })
+        Log.i(TAG, "TE publish PASS")
+    }
+
+    /** The audio routing as the platform reports it: mode, communication device, speakerphone. */
+    @Suppress("DEPRECATION")
+    private fun audioRouting(audio: AudioManager): String {
+        val mode = when (audio.mode) {
+            AudioManager.MODE_NORMAL -> "NORMAL"
+            AudioManager.MODE_IN_COMMUNICATION -> "IN_COMMUNICATION"
+            AudioManager.MODE_IN_CALL -> "IN_CALL"
+            AudioManager.MODE_RINGTONE -> "RINGTONE"
+            else -> audio.mode.toString()
+        }
+        val device = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audio.communicationDevice?.let { "type=${it.type}" } ?: "none"
+        } else {
+            "n/a (API ${Build.VERSION.SDK_INT})"
+        }
+        return "mode=$mode communicationDevice=$device speakerphoneOn=${audio.isSpeakerphoneOn}"
     }
 
     // -------------------------------------------------------------------------
