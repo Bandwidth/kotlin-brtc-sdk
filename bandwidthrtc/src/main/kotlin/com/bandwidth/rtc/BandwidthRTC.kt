@@ -20,6 +20,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -158,9 +160,11 @@ class BandwidthRTC(
     ) {
         lateinit var job: Job
 
-        /** Set when the window for starting new attempts has ended. */
-        @Volatile
-        var windowExpired = false
+        /** Completed when the window for starting new attempts has ended. */
+        val windowEnded = CompletableDeferred<Unit>()
+
+        val windowExpired: Boolean
+            get() = windowEnded.isCompleted
 
         /** True once the session is usable again, false if it will not be. */
         val outcome = CompletableDeferred<Boolean>()
@@ -178,7 +182,10 @@ class BandwidthRTC(
         val networkChanged = Channel<Unit>(Channel.CONFLATED)
     }
 
-    /** A recovery attempt that reached a gateway which cannot recover the session. */
+    /**
+     * A recovery attempt that ends the recovery at once: the gateway cannot recover the session, or
+     * the window ended before the attempt's socket opened.
+     */
     private class CannotRecoverException(reason: String) : Exception(reason)
 
     /** Remote streams handed to the application, by stream id, so a recovery can keep the same objects. */
@@ -1035,7 +1042,7 @@ class BandwidthRTC(
         val intervalMs = options?.recoveryAttemptIntervalMs ?: RtcOptions().recoveryAttemptIntervalMs
         val window = scope.launch {
             delay(windowMs)
-            r.windowExpired = true
+            r.windowEnded.complete(Unit)
         }
         try {
             var attempt = 0
@@ -1051,7 +1058,7 @@ class BandwidthRTC(
                     discardAttempt()
                     throw e
                 } catch (e: CannotRecoverException) {
-                    Logger.warn("Recovery attempt $attempt: the gateway cannot recover the session (${e.message})")
+                    Logger.warn("Recovery attempt $attempt ends the recovery: ${e.message}")
                     discardAttempt()
                     break
                 } catch (e: Exception) {
@@ -1060,11 +1067,8 @@ class BandwidthRTC(
                     Logger.warn("Recovery attempt $attempt failed: ${e.message}")
                     discardAttempt()
                 }
-                if (r.windowExpired) {
-                    Logger.warn("Recovery window of ${windowMs}ms has ended")
-                    break
-                }
-                // A network change during the pause starts the next attempt straight away
+                // The pause also follows an attempt that failed after the window ended. A network
+                // change during it starts the next attempt straight away.
                 withTimeoutOrNull(intervalMs) { r.networkChanged.receive() }
                 if (r.windowExpired) {
                     Logger.warn("Recovery window of ${windowMs}ms has ended")
@@ -1086,7 +1090,23 @@ class BandwidthRTC(
             ?: SignalingClient(diagnostics = diagnosticsBatcher, uniqueId = uniqueId)
         signaling = sig
         registerEventHandlers(sig)
-        sig.connect(authParams = authParams, options = options, recoverAttempt = attempt)
+        // An attempt whose socket has not opened when the window ends is abandoned, and the fresh
+        // connection starts at once. Once the socket is open the attempt is never abandoned: it
+        // runs to the recoverSession reply however long the media server takes.
+        val opened = coroutineScope {
+            val connecting = async { sig.connect(authParams = authParams, options = options, recoverAttempt = attempt) }
+            val opened = select {
+                connecting.onAwait { true }
+                r.windowEnded.onAwait { false }
+            }
+            if (!opened) {
+                connecting.cancel()
+            }
+            opened
+        }
+        if (!opened) {
+            throw CannotRecoverException("the recovery window ended before attempt $attempt's socket opened")
+        }
 
         val result = try {
             sig.recoverSession(

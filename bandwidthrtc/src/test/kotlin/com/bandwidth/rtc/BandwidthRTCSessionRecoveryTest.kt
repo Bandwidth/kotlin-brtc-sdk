@@ -15,6 +15,8 @@ import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -262,6 +264,75 @@ class BandwidthRTCSessionRecoveryTest {
             coVerify(exactly = 1) { sig.connect(any(), any(), n) }
         }
         coVerify(exactly = 0) { sig.connect(any(), any(), 6) }
+    }
+
+    @Test
+    fun `abandons an attempt whose socket has not opened when the window ends`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        // The first attempt's socket never opens
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { awaitCancellation() }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        advanceTimeBy(19_999)
+        runCurrent()
+        coVerify(exactly = 0) { sig.connect(any(), any(), null) }
+
+        advanceTimeBy(1)
+        runCurrent()
+
+        // The hung socket is closed and the fresh connection starts at once, with no pause
+        verify(atLeast = 2) { sig.closeWithoutLeave() }
+        coVerify(exactly = 1) { sig.connect(authParams, null, null) }
+        coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
+        advanceUntilIdle()
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `never abandons an attempt whose socket opened and awaits the recoverSession reply`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            delay(30_000)
+            recovered
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(20_001)
+        runCurrent()
+        coVerify(exactly = 0) { sig.connect(any(), any(), null) }
+
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        coVerify(exactly = 0) { sig.connect(any(), any(), null) }
+    }
+
+    @Test
+    fun `an open attempt that fails after the window gets the pause, then the fresh connection`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            delay(25_000)
+            throw BandwidthRTCError.WebSocketDisconnected()
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(25_999)
+        runCurrent()
+        coVerify(exactly = 0) { sig.connect(any(), any(), null) }
+
+        advanceTimeBy(1)
+        runCurrent()
+
+        coVerify(exactly = 1) { sig.connect(authParams, null, null) }
+        coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
     }
 
     @Test

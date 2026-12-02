@@ -86,7 +86,13 @@ internal class SignalingClient(
 
         scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-        suspendCoroutine { continuation ->
+        // Cancellable so a recovery attempt whose socket never opens can be abandoned when the
+        // recovery window ends; the socket being opened is closed with it.
+        suspendCancellableCoroutine { continuation ->
+            continuation.invokeOnCancellation {
+                log.info("Connect cancelled before the socket opened - closing it")
+                ws.close()
+            }
             log.debug("Connecting WebSocket...")
             ws.connect(url, object : WebSocketEventListener {
                 override fun onOpen() {
