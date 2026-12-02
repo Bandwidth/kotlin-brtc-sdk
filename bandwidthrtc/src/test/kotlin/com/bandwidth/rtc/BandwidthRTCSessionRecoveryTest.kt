@@ -2472,6 +2472,52 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     /**
+     * A disconnect() from another thread after the recovered session was found not left, but
+     * before its call stats traces start, must not leave those traces running on the session it
+     * ended. The log line in between stands in for the other thread.
+     */
+    @Test
+    fun `R-66 disconnect() racing the start of the recovered session leaves no stats trace running`() = runTest {
+        val brtc = buildBrtc(this).also {
+            it.callStatsTraceIntervalMs = 1_000
+            it.inCallStatsTraceIntervalMs = 1_000
+        }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        var disconnected = false
+        val tracedAfterDisconnect = mutableListOf<String>()
+        val sink = com.bandwidth.rtc.util.LogSink { _, _, message ->
+            if (message.endsWith("Session recovered") && !disconnected) {
+                disconnected = true
+                kotlinx.coroutines.runBlocking { brtc.disconnect() }
+            }
+            if (disconnected && (message.startsWith("Call stats") || message.startsWith("In-call stats"))) {
+                tracedAfterDisconnect.add(message)
+            }
+        }
+        com.bandwidth.rtc.util.Logger.addSink(sink)
+        try {
+            handlers["close"]?.invoke("1006")
+            // Bounded: a trace left running would keep a run to idle going for ever
+            advanceTimeBy(5_000)
+            assertTrue("the recovery reached the recovered session", disconnected)
+            advanceTimeBy(5_000)
+        } finally {
+            com.bandwidth.rtc.util.Logger.removeSink(sink)
+            // Ends whatever the run left behind, so the test itself can finish
+            brtc.disconnect()
+        }
+
+        assertEquals("no stats trace on a session that was left", emptyList<String>(), tracedAfterDisconnect)
+        assertFalse(brtc.hasActiveCall)
+        assertFalse(brtc.isConnected)
+    }
+
+    /**
      * A recovery the application left still reports the streams that did not come back (C19.2, as
      * before), but only once its teardown is done, so a connect() from that callback builds a session
      * the old one no longer touches.

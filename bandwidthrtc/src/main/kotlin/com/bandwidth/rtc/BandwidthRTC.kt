@@ -1572,11 +1572,20 @@ class BandwidthRTC(
         }
 
         // Already marked up by markSessionUpAfterAttempt(). As on a connect: the session is up and offers from the gateway are processed again
-        hasActiveCall = true
         Logger.info("Session recovered")
-        startCallStatsTrace()
-        for (streamId in r.returnedStreams) {
-            onCallStreamAvailable(streamId)
+        // Decided under lifecycleLock, where cleanupSession() marks the session ended before it
+        // ends the traces: a disconnect() from another thread, or a new loss, that got in after
+        // the check above is seen here and nothing is started; one that comes after this block
+        // ends what it started. Ending them in the branch below instead could end the traces of a
+        // session a connect() has started since.
+        synchronized(lifecycleLock) {
+            if (sessionState.value == SessionState.CONNECTED && !r.leaveRequested.isCompleted) {
+                hasActiveCall = true
+                startCallStatsTrace()
+                for (streamId in r.returnedStreams) {
+                    onCallStreamAvailable(streamId)
+                }
+            }
         }
         // Before the held actions run, so a publish the application made during the recovery is
         // offered after the streams it already had
