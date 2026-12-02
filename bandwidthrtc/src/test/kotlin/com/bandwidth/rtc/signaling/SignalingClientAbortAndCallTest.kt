@@ -202,4 +202,79 @@ class SignalingClientAbortAndCallTest {
             Logger.removeSink(sink)
         }
     }
+
+    @Test
+    fun `setMediaPreferences defaults to 15s timeout and throws SignalingError`() = runTest {
+        val socket = FakeSocket()
+        val client = SignalingClient(webSocketFactory = { socket.ws })
+        client.connect(authParams, null)
+
+        val deferred = async { runCatching { client.setMediaPreferences() } }
+        advanceTimeBy(SDP_CALL_TIMEOUT_MS - 1)
+        runCurrent()
+        assertFalse(deferred.isCompleted)
+
+        advanceTimeBy(2)
+        runCurrent()
+        val err = deferred.await().exceptionOrNull()
+        assertTrue("expected SignalingError, got $err", err is BandwidthRTCError.SignalingError)
+    }
+
+    @Test
+    fun `requestOutboundConnection defaults to 45s timeout and throws SignalingError`() = runTest {
+        val socket = FakeSocket()
+        val client = SignalingClient(webSocketFactory = { socket.ws })
+        client.connect(authParams, null)
+
+        val deferred = async {
+            runCatching {
+                client.requestOutboundConnection("+15551234567", com.bandwidth.rtc.types.EndpointType.PHONE_NUMBER)
+            }
+        }
+        advanceTimeBy(DEFAULT_CALL_TIMEOUT_MS - 1)
+        runCurrent()
+        assertFalse(deferred.isCompleted)
+
+        advanceTimeBy(2)
+        runCurrent()
+        val err = deferred.await().exceptionOrNull()
+        assertTrue("expected SignalingError, got $err", err is BandwidthRTCError.SignalingError)
+    }
+
+    @Test
+    fun `handleMessage redacts raw SDP and unknown message payloads from logs`() = runTest {
+        val socket = FakeSocket()
+        val client = SignalingClient(webSocketFactory = { socket.ws })
+        val logs = CopyOnWriteArrayList<String>()
+        val sink = LogSink { _, _, msg -> logs.add(msg) }
+        Logger.addSink(sink)
+        try {
+            client.connect(authParams, null)
+            val secretIcePwd = "SECRET_ICE_PASSWORD_DO_NOT_LOG"
+            val secretUnknown = "SECRET_UNKNOWN_PAYLOAD_DO_NOT_LOG"
+
+            socket.listener?.onMessage(
+                """{"jsonrpc":"2.0","method":"sdpOffer","params":{"sdpOffer":"a=ice-pwd:$secretIcePwd"}}"""
+            )
+            socket.listener?.onMessage(
+                """{"jsonrpc":"2.0","unexpected":"$secretUnknown"}"""
+            )
+            socket.listener?.onMessage("not-json-$secretUnknown")
+
+            assertTrue(
+                "raw SDP/secrets must not appear in Logger output, got: $logs",
+                logs.none { it.contains(secretIcePwd) || it.contains(secretUnknown) }
+            )
+            assertTrue(
+                "expected notification method in logs, got: $logs",
+                logs.any { it.contains("method=sdpOffer") }
+            )
+            assertTrue(
+                "expected unknown message type warning with length, got: $logs",
+                logs.any { it.contains("unknown JSON-RPC message type (length=") }
+            )
+        } finally {
+            Logger.removeSink(sink)
+        }
+    }
 }

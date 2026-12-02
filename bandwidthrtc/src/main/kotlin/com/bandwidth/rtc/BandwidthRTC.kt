@@ -1251,8 +1251,8 @@ class BandwidthRTC(
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)
         } catch (e: Exception) {
-            Logger.error("Failed to decode SDPOfferNotification: ${e.message}")
-            Logger.error("Raw data preview: ${data.take(500)}")
+            // Do not log e.message: kotlinx.serialization embeds raw JSON input in decode errors.
+            Logger.error("Failed to decode SDPOfferNotification (length=${data.length}, error=${e.javaClass.simpleName})")
             return
         }
 

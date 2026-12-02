@@ -7,11 +7,27 @@ import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
+private const val DEFAULT_CONNECT_TIMEOUT_SECONDS = 5L
+internal const val DEFAULT_OKHTTP_PING_INTERVAL_SECONDS = 60L
+
 internal class OkHttpWebSocket(
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .pingInterval(60, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = createClient()
 ) : WebSocketInterface {
+
+    companion object {
+        // Shared base client avoids allocating a fresh thread pool and connection pool per connect.
+        // OkHttp reclaims idle threads naturally, so callers can disconnect() and connect() again
+        // without shutting down the dispatcher or hitting RejectedExecutionException.
+        internal val sharedBaseClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(DEFAULT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
+
+        internal fun createClient(
+            pingIntervalSeconds: Long = DEFAULT_OKHTTP_PING_INTERVAL_SECONDS
+        ): OkHttpClient = sharedBaseClient.newBuilder()
+            .pingInterval(pingIntervalSeconds, TimeUnit.SECONDS)
+            .build()
+    }
 
     private var webSocket: WebSocket? = null
 

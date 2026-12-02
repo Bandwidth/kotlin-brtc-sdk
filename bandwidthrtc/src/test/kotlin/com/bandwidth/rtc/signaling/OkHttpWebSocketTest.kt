@@ -55,4 +55,17 @@ class OkHttpWebSocketTest {
 
         verify(exactly = 0) { socket.cancel() }
     }
+
+    @Test
+    fun `createClient derives from shared base client with configured ping interval`() {
+        val defaultClient = OkHttpWebSocket.createClient()
+        val fastPingClient = OkHttpWebSocket.createClient(pingIntervalSeconds = 15L)
+
+        org.junit.Assert.assertSame(OkHttpWebSocket.sharedBaseClient.dispatcher, defaultClient.dispatcher)
+        org.junit.Assert.assertSame(OkHttpWebSocket.sharedBaseClient.connectionPool, defaultClient.connectionPool)
+        org.junit.Assert.assertSame(OkHttpWebSocket.sharedBaseClient.dispatcher, fastPingClient.dispatcher)
+        org.junit.Assert.assertEquals(5_000, defaultClient.connectTimeoutMillis)
+        org.junit.Assert.assertEquals(60_000, defaultClient.pingIntervalMillis)
+        org.junit.Assert.assertEquals(15_000, fastPingClient.pingIntervalMillis)
+    }
 }

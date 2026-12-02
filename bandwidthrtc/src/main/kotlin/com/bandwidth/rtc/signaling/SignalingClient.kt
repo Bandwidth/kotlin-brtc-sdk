@@ -25,6 +25,12 @@ private const val PING_INTERVAL_MS = 60_000L
 // Bounds the WebSocket upgrade only. OkHttp's callTimeout would apply to the socket's whole lifetime.
 private const val HANDSHAKE_TIMEOUT_MS = 10_000L
 
+// Per-method JSON-RPC timeouts. 45s matches the JS SDK's DEFAULT_CALL_TIMEOUT_MS (outbound calls
+// can wait ~30s for remote ringing); SDP exchanges and pings fail faster.
+internal const val DEFAULT_CALL_TIMEOUT_MS = 45_000L
+internal const val SDP_CALL_TIMEOUT_MS = 15_000L
+internal const val PING_CALL_TIMEOUT_MS = 5_000L
+
 private const val DIAGNOSTICS_FLUSH_INTERVAL_MS = 5 * 60 * 1_000L
 
 // OkHttp's onFailure gives no close code (no close frame was ever received), so this synthesizes
@@ -33,7 +39,7 @@ private const val DIAGNOSTICS_FLUSH_INTERVAL_MS = 5 * 60 * 1_000L
 private const val CLOSE_CODE_ABNORMAL = 1006
 
 internal class SignalingClient(
-    private val webSocketFactory: () -> WebSocketInterface = { OkHttpWebSocket() },
+    private val webSocketFactory: (RtcOptions?) -> WebSocketInterface = { OkHttpWebSocket() },
     // Owned by the caller so buffered logs survive this client being replaced on a reconnect
     private val diagnostics: DiagnosticsBatcher? = null,
     // Sent as the `uniqueId` query param on every connect(). It identifies this SDK instance to the
@@ -102,7 +108,7 @@ internal class SignalingClient(
 
         log.debug("Signaling Gateway URL: $baseUrl (uniqueId=$uniqueId)")
 
-        val ws = webSocketFactory()
+        val ws = webSocketFactory(options)
         val connectScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
         synchronized(stateLock) {
             webSocket = ws
@@ -319,7 +325,7 @@ internal class SignalingClient(
     override suspend fun setMediaPreferences(autoAccept: Boolean): SetMediaPreferencesResult {
         log.debug("SignalingClient.setMediaPreferences(autoAccept=$autoAccept)")
         val params = json.encodeToJsonElement(SetMediaPreferencesParams(autoAccept = autoAccept))
-        val result = call("setMediaPreferences", params)
+        val result = call("setMediaPreferences", params, timeoutMs = SDP_CALL_TIMEOUT_MS)
             ?: return SetMediaPreferencesResult().also { log.warn("setMediaPreferences returned null result") }
         return json.decodeFromJsonElement(SetMediaPreferencesResult.serializer(), result)
     }
@@ -327,7 +333,7 @@ internal class SignalingClient(
     override suspend fun offerSdp(sdpOffer: String, peerType: String): OfferSdpResult {
         log.debug("SignalingClient.offerSdp() peerType=$peerType")
         val params = json.encodeToJsonElement(OfferSdpParams(sdpOffer = sdpOffer, peerType = peerType))
-        val result = call("offerSdp", params)
+        val result = call("offerSdp", params, timeoutMs = SDP_CALL_TIMEOUT_MS)
             ?: throw BandwidthRTCError.SdpNegotiationFailed("No result from offerSdp")
         return json.decodeFromJsonElement(OfferSdpResult.serializer(), result)
     }
@@ -335,7 +341,7 @@ internal class SignalingClient(
     override suspend fun answerSdp(sdpAnswer: String, peerType: String) {
         log.debug("SignalingClient.answerSdp() peerType=$peerType")
         val params = json.encodeToJsonElement(AnswerSdpParams(peerType = peerType, sdpAnswer = sdpAnswer))
-        call("answerSdp", params)
+        call("answerSdp", params, timeoutMs = SDP_CALL_TIMEOUT_MS)
     }
 
     override suspend fun requestOutboundConnection(id: String, type: EndpointType): OutboundConnectionResult {
@@ -374,7 +380,7 @@ internal class SignalingClient(
     internal suspend fun call(
         method: String,
         params: JsonElement,
-        timeoutMs: Long? = null,
+        timeoutMs: Long? = DEFAULT_CALL_TIMEOUT_MS,
     ): JsonElement? {
         val ws = webSocket
         if (ws == null || !isConnected) {
@@ -437,21 +443,22 @@ internal class SignalingClient(
     }
 
     private fun handleMessage(text: String) {
-        log.debug("<<< WS received: ${if (text.length > 500) text.take(500) + "..." else text}")
-
         val incoming = try {
             json.decodeFromString(JsonRpcIncoming.serializer(), text)
         } catch (e: Exception) {
-            log.warn("Failed to decode incoming JSON-RPC message: ${e.message}")
+            // Do not log e.message: kotlinx.serialization embeds raw JSON input in decode errors.
+            log.warn("Failed to decode incoming JSON-RPC message (length=${text.length}, error=${e.javaClass.simpleName})")
             return
         }
 
         if (incoming.isResponse) {
+            log.debug("<<< WS response: id=${incoming.id}, error=${incoming.error != null} (length=${text.length})")
             handleResponse(incoming)
         } else if (incoming.isNotification) {
+            log.debug("<<< WS notification: method=${incoming.method} (length=${text.length})")
             handleNotification(incoming, text)
         } else {
-            log.warn("Received unknown JSON-RPC message type: $text")
+            log.warn("Received unknown JSON-RPC message type (length=${text.length})")
         }
     }
 
