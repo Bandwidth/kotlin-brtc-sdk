@@ -586,11 +586,12 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `close event clears hasActiveCall`() = runTest {
+    fun `a close that ends the session clears hasActiveCall`() = runTest {
         val eventHandlers = captureEventHandlers()
         assertTrue(brtc.hasActiveCall)
 
-        eventHandlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        eventHandlers["close"]?.invoke("4409")
 
         assertFalse(brtc.hasActiveCall)
     }
@@ -728,12 +729,13 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `close event sets isConnected to false`() = runTest {
+    fun `a close that ends the session sets isConnected to false`() = runTest {
         val eventHandlers = captureEventHandlers()
 
         assertTrue(brtc.isConnected)
 
-        eventHandlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        eventHandlers["close"]?.invoke("4409")
 
         assertFalse(brtc.isConnected)
     }

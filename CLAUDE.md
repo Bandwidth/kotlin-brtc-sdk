@@ -62,6 +62,7 @@ BandwidthRTC (public API)
 2. SDK answers both offers through `PeerConnectionManager`.
 3. Server pushes `sdpOffer` notifications for renegotiation (new streams joining); SDK answers each via `handleSubscribeSdpOffer`.
 4. `publish()` waits for publish ICE to connect, adds audio tracks, then client-initiates offer/answer via `createPublishOffer` → `offerSdp` RPC → `applyPublishAnswer`.
+5. A lost connection (any close the app did not ask for, or a default-network change from `net/NetworkChangeMonitor`) goes to `BandwidthRTC.onConnectionLost`, the single entry point of session recovery. `sessionState` (IDLE, CONNECTING, CONNECTED, RECOVERING, CLOSED) is the only lifecycle state; `isConnected` reads it. Recovery reconnects with `recover=N` and `recoverSession`, rebuilds the peer connections (`closePeerConnections` keeps the factory and local tracks), and falls back to one fresh connection. Normative contract: `docs/brtc-session-resume-protocol.md` in pv-gateway.
 
 ### Peer connections
 
@@ -95,7 +96,8 @@ BandwidthRTC (public API)
 | `onRemoteDisconnected` | `(() -> Unit)?` | Subscribe ICE disconnected or failed |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from mic |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from remote audio |
-| `onError` | `((Throwable) -> Unit)?` | Session failed unrecoverably (reconnect exhausted or republish failed) |
+| `onError` | `((Throwable) -> Unit)?` | Session is over: it could not be recovered and the one fresh connection failed, or a reserved close code (4401, 4409) was received |
+| `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
 | `isConnected` | `Boolean` | Current session state |
 | `connect(authParams, options?)` | `suspend` | Opens WebSocket + sets up dual PCs |
 | `disconnect()` | `suspend` | Tears down everything |

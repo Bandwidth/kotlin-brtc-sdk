@@ -18,7 +18,9 @@ import org.junit.Test
 import org.webrtc.MediaStream
 
 /**
- * Reconnect and republish behaviour after a server-initiated websocket close.
+ * Reconnect and republish behaviour after a websocket close the application did not ask for. Every
+ * such close starts a session recovery; these tests cover the paths where the relaxed mocks make
+ * the gateway unable to recover, so the SDK makes its one fresh connection and republishes.
  *
  * The platform only considers an endpoint eligible for calls once it sees RTP on the publishing
  * peer connection, so a reconnect that does not re-publish local media leaves the session alive but
@@ -133,7 +135,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `close code 1001 is the only one that reconnects`() = runTest {
+    fun `close code 1001 reconnects`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -145,28 +147,40 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `close code 1000 does not reconnect and surfaces an error`() = runTest {
-        assertNonRetryableCloseCode(this, "1000")
+    fun `close code 1000 is recovered`() = runTest {
+        assertRecoveredCloseCode(this, "1000")
     }
 
     @Test
-    fun `close code 4409 (superseded by a newer connection) does not reconnect and surfaces an error`() = runTest {
+    fun `close code 4409 (reserved for displacement by another device) does not reconnect and surfaces an error`() = runTest {
         assertNonRetryableCloseCode(this, "4409")
     }
 
     @Test
-    fun `close code 1011 (internal gateway error) does not reconnect and surfaces an error`() = runTest {
-        assertNonRetryableCloseCode(this, "1011")
+    fun `close code 4401 (reserved for an auth failure) does not reconnect and surfaces an error`() = runTest {
+        assertNonRetryableCloseCode(this, "4401")
     }
 
     @Test
-    fun `unrecognized close code does not reconnect and surfaces an error`() = runTest {
-        assertNonRetryableCloseCode(this, "9999")
+    fun `close code 1011 (internal gateway error) is recovered`() = runTest {
+        assertRecoveredCloseCode(this, "1011")
     }
 
     @Test
-    fun `missing close code does not reconnect and surfaces an error`() = runTest {
-        assertNonRetryableCloseCode(this, "")
+    fun `unrecognized close code is recovered`() = runTest {
+        assertRecoveredCloseCode(this, "9999")
+    }
+
+    @Test
+    fun `missing close code is recovered`() = runTest {
+        assertRecoveredCloseCode(this, "")
+    }
+
+    @Test
+    fun `abnormal closure with no close frame (1006) is recovered`() = runTest {
+        // OkHttp's onFailure carries no close code; SignalingClient synthesizes 1006 for it
+        // (see CLOSE_CODE_ABNORMAL), matching the browser/rpc-websockets convention.
+        assertRecoveredCloseCode(this, "1006")
     }
 
     /** Builds a fresh instance (and mocks) per call so verification counts aren't cross-contaminated. */
@@ -191,27 +205,30 @@ class BandwidthRTCReconnectTest {
         assertFalse("code $code should leave the session disconnected", brtc.isConnected)
         assertNotNull("code $code should surface an error", reported)
         // Only the initial connect() - no reconnect attempt was made.
-        coVerify(exactly = 1) { sig.connect(authParams, null) }
+        coVerify(exactly = 1) { sig.connect(any(), any(), any()) }
     }
 
-    @Test
-    fun `abnormal closure with no close frame (1006) does not reconnect`() = runTest {
-        // OkHttp's onFailure carries no close code; SignalingClient synthesizes 1006 for it
-        // (see CLOSE_CODE_ABNORMAL), matching the browser/rpc-websockets convention for an
-        // abnormal closure so this SDK treats a network drop the same non-retryable way as JS.
+    private suspend fun assertRecoveredCloseCode(scope: TestScope, code: String) {
+        val ctx = mockk<Context>(relaxed = true)
+        val sig = mockk<SignalingClientInterface>(relaxed = true)
+        val pcm = mockk<PeerConnectionManagerInterface>(relaxed = true)
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        val brtc = buildBrtc(this, handlers)
+        every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        coEvery { sig.setMediaPreferences() } returns SetMediaPreferencesResult()
+
+        val brtc = BandwidthRTC(context = ctx, signaling = sig, peerConnectionManager = pcm, scope = scope)
+        brtc.callStatsTraceIntervalMs = 0
         brtc.connect(authParams)
 
         var reported: Throwable? = null
         brtc.onError = { reported = it }
 
-        handlers["close"]?.invoke("1006")
-        advanceUntilIdle()
+        handlers["close"]?.invoke(code)
+        scope.advanceUntilIdle()
 
-        assertFalse(brtc.isConnected)
-        assertNotNull(reported)
-        coVerify(exactly = 1) { mockSignaling.connect(authParams, null) }
+        assertTrue("code '$code' should be reconnected", brtc.isConnected)
+        assertNull("code '$code' should not surface an error", reported)
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
     }
 
     @Test
@@ -233,14 +250,15 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `close releases the peer connection manager`() = runTest {
+    fun `close closes the peer connections but keeps the manager for the recovery`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
 
         handlers["close"]?.invoke("")
 
-        verify(exactly = 1) { mockPCManager.cleanup() }
+        verify(exactly = 1) { mockPCManager.closePeerConnections() }
+        verify(exactly = 0) { mockPCManager.cleanup() }
     }
 
     @Test
@@ -258,7 +276,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `reconnect stops on invalid token and reports the error`() = runTest {
+    fun `a fresh connection refused for a bad token reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -270,13 +288,13 @@ class BandwidthRTCReconnectTest {
         handlers["close"]?.invoke("1001")
         advanceUntilIdle()
 
-        // One failed attempt only - a bad token will not become valid on a retry.
+        // The initial connect and the one fresh connection; recovery attempts carry recover=N
         coVerify(exactly = 2) { mockSignaling.connect(any(), any()) }
         assertTrue(reported is BandwidthRTCError.InvalidToken)
     }
 
     @Test
-    fun `reconnect stops when the endpoint is already connected`() = runTest {
+    fun `a fresh connection refused because the endpoint is already connected reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -294,7 +312,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `exhausted reconnect reports an error instead of failing silently`() = runTest {
+    fun `a failed fresh connection reports an error instead of failing silently`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)

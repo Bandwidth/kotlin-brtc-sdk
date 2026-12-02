@@ -34,5 +34,12 @@ data class RtcOptions(
     val iceServers: List<PeerConnection.IceServer>? = null,
     val iceTransportPolicy: PeerConnection.IceTransportsType? = null,
     val audioProcessing: AudioProcessingOptions = AudioProcessingOptions(),
-    val autoAccept: Boolean = true
+    val autoAccept: Boolean = true,
+    /**
+     * How long, from the moment a lost connection is noticed, new recovery attempts may start.
+     * An attempt already in flight when it ends is allowed to finish.
+     */
+    val recoveryWindowMs: Long = 20_000,
+    /** The pause between a failed recovery attempt and the next one starting. */
+    val recoveryAttemptIntervalMs: Long = 1_000
 )

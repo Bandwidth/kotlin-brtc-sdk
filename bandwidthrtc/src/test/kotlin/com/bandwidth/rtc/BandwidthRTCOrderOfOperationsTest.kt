@@ -491,7 +491,7 @@ class BandwidthRTCOrderOfOperationsTest {
     }
 
     @Test
-    fun `close event sets isConnected to false`() = runTest {
+    fun `a close that ends the session sets isConnected to false`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         every { mockSignaling.onEvent(any(), any()) } answers {
             handlers[firstArg()] = secondArg()
@@ -501,7 +501,8 @@ class BandwidthRTCOrderOfOperationsTest {
         brtc.connect(authParams)
         assertTrue(brtc.isConnected)
 
-        handlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        handlers["close"]?.invoke("4409")
         assertFalse(brtc.isConnected)
     }
 

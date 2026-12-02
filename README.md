@@ -117,7 +117,27 @@ val brtc = BandwidthRTC(context: Context, logLevel: LogLevel = LogLevel.WARN)
 | `onRemoteDisconnected` | `(() -> Unit)?` | Subscribe ICE disconnected or failed |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 remote playout samples (for visualization) |
-| `onError` | `((Throwable) -> Unit)?` | Session failed unrecoverably (reconnect exhausted or republish failed) |
+| `onError` | `((Throwable) -> Unit)?` | Session is over: it could not be recovered and the one fresh connection failed, or a reserved close code (4401, 4409) was received |
+| `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
+
+### Session recovery
+
+Any loss of the gateway connection the application did not ask for (a close with any code, a socket
+that died with no close frame, or a change of the device's default network) starts a recovery
+instead of ending the session:
+
+- One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
+  as the first request. New attempts start for `RtcOptions.recoveryWindowMs` (default 20 s), with
+  `RtcOptions.recoveryAttemptIntervalMs` (default 1 s) between a failed attempt and the next.
+- The peer connections are rebuilt; the media factory, the audio device and the captured
+  microphone tracks are kept. A remote stream that survives keeps its `RtcStream` object and gets
+  `onStreamRecovered`, not a second `onStreamAvailable`. A stream whose call ended during the
+  outage gets `onStreamUnavailable`.
+- Actions issued during a recovery (`publish`, `unpublish`, `hangupConnection`,
+  `requestOutboundConnection`, `acceptStream`, `declineStream`, `sendDtmf`) are delivered once the
+  session is back. `disconnect()` stops local media at once and leaves once the session is back.
+- If the session cannot be recovered, the SDK reports its call streams ended and makes one fresh
+  connection itself. If that fails, `onError` fires once.
 
 #### Methods
 

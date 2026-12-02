@@ -310,6 +310,113 @@ class SignalingClientTest {
     }
 
     @Test
+    fun `setMediaPreferences opts in to session recovery`() = runTest {
+        client.connect(authParams, defaultOptions)
+        val sentMessages = respondTo("setMediaPreferences", """{"endpointId":"ep-1"}""")
+
+        client.setMediaPreferences(autoAccept = true)
+
+        assertTrue(sentMessages.any { it.contains("\"supportsRecovery\":true") })
+    }
+
+    // =========================================================================
+    // Session recovery
+    // =========================================================================
+
+    @Test
+    fun `a recovery connect adds recover=N to the URL`() = runTest {
+        val urls = mutableListOf<String>()
+        every { mockWebSocket.connect(capture(urls), any()) } answers {
+            capturedListener.set(secondArg())
+            secondArg<WebSocketEventListener>().onOpen()
+        }
+
+        client.connect(authParams, defaultOptions, recoverAttempt = 3)
+
+        assertTrue(urls.single().contains("&recover=3"))
+    }
+
+    @Test
+    fun `a first connect has no recover param`() = runTest {
+        val urls = mutableListOf<String>()
+        every { mockWebSocket.connect(capture(urls), any()) } answers {
+            capturedListener.set(secondArg())
+            secondArg<WebSocketEventListener>().onOpen()
+        }
+
+        client.connect(authParams, defaultOptions)
+
+        assertFalse(urls.single().contains("recover="))
+    }
+
+    @Test
+    fun `recoverSession sends the attempt and stream ids and parses the result`() = runTest {
+        client.connect(authParams, defaultOptions)
+        val sentMessages = respondTo(
+            "recoverSession",
+            """{"endpointId":"ep-1","publishSdpOffer":{"peerType":"publish","sdpOffer":"p"},"subscribeSdpOffer":{"peerType":"subscribe","sdpOffer":"s"},"recovered":true}"""
+        )
+
+        val result = client.recoverSession(
+            RecoverSessionParams(
+                attempt = 2,
+                publishStreamIds = listOf("local-1"),
+                subscribeStreams = listOf(SubscribeStreamRef(streamId = "remote-1", mid = "0"))
+            )
+        )
+
+        assertTrue(result.recovered)
+        assertEquals("p", result.publishSdpOffer?.sdpOffer)
+        val sent = sentMessages.single { it.contains("recoverSession") }
+        assertTrue(sent.contains("\"attempt\":2"))
+        assertTrue(sent.contains("\"publishStreamIds\":[\"local-1\"]"))
+        assertTrue(sent.contains("\"subscribeStreams\":[{\"streamId\":\"remote-1\",\"mid\":\"0\"}]"))
+        // The media server, not the SDK, knows whether the device must accept a call
+        assertFalse(sent.contains("autoAccept"))
+    }
+
+    @Test
+    fun `recoverSession parses cannotRecover`() = runTest {
+        client.connect(authParams, defaultOptions)
+        respondTo("recoverSession", """{"recovered":false,"reason":"cannotRecover"}""")
+
+        val result = client.recoverSession(RecoverSessionParams(attempt = 1, publishStreamIds = emptyList(), subscribeStreams = emptyList()))
+
+        assertFalse(result.recovered)
+        assertEquals("cannotRecover", result.reason)
+    }
+
+    @Test
+    fun `closeWithoutLeave closes the socket without a leave and without a close event`() = runTest {
+        client.connect(authParams, defaultOptions)
+        var closeEvents = 0
+        client.onEvent("close") { closeEvents++ }
+
+        client.closeWithoutLeave()
+        capturedListener.get()?.onClosed(1000, "")
+
+        verify(exactly = 0) { mockWebSocket.send(match { it.contains("\"leave\"") }) }
+        verify { mockWebSocket.close(any(), any()) }
+        assertEquals(0, closeEvents)
+        assertFalse(client.isConnected)
+    }
+
+    /** Answers every request for [method] with [resultJson]; returns everything sent. */
+    private fun respondTo(method: String, resultJson: String): MutableList<String> {
+        val sentMessages = mutableListOf<String>()
+        every { mockWebSocket.send(any()) } answers {
+            val msg = firstArg<String>()
+            sentMessages.add(msg)
+            if (msg.contains(method)) {
+                val request = json.decodeFromString(JsonRpcRequest.serializer(), msg)
+                capturedListener.get()?.onMessage("""{"jsonrpc":"2.0","id":"${request.id}","result":$resultJson}""")
+            }
+            true
+        }
+        return sentMessages
+    }
+
+    @Test
     fun `setMediaPreferences sends autoAccept false when specified`() = runTest {
         client.connect(authParams, defaultOptions)
 

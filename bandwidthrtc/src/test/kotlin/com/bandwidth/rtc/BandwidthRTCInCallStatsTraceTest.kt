@@ -239,9 +239,9 @@ class BandwidthRTCInCallStatsTraceTest {
 
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.cleanup()
+            mockPCManager.closePeerConnections()
         }
-        assertEquals(1, logCount("Final in-call stats (socket closed):"))
+        assertEquals(1, logCount("Final in-call stats (connection lost):"))
     }
 
     @Test
@@ -250,16 +250,19 @@ class BandwidthRTCInCallStatsTraceTest {
         callStreamStarts("call-1")
 
         handlers["close"]?.invoke("1011")
+        // disconnect() waits for a recovery in progress, so let it finish on the SDK's scheduler
+        advance(0)
         brtc.disconnect()
 
         assertEquals(1, logCount("Final in-call stats"))
     }
 
     @Test
-    fun `a reconnect attempt that fails after a call stream appeared ends the trace as reconnect`() = runTest {
+    fun `a fresh connection that fails after a call stream appeared ends the trace as reconnect`() = runTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream("local-1")
         every { mockPCManager.republishLocalStream(any(), any()) } returns mockStream("local-1")
-        // The first reconnect attempt sees the call's track arrive, then fails while republishing
+        // The session is not recovered; the fresh connection sees the call's track arrive, then
+        // fails while republishing
         var setupCalls = 0
         coEvery { mockSignaling.setMediaPreferences() } coAnswers {
             if (++setupCalls == 2) {
@@ -276,19 +279,19 @@ class BandwidthRTCInCallStatsTraceTest {
         advance(10_000)
 
         assertEquals(1, logCount("Final in-call stats (reconnect):"))
-        // The reconnect that follows the failed attempt succeeds, with no call in it
-        assertEquals(true, brtc.isConnected)
+        // There is only one fresh connection, so the session is over
+        assertEquals(false, brtc.isConnected)
         advance(inCallIntervalMs * 3)
         assertEquals(0, logCount("In-call stats:"))
     }
 
     @Test
-    fun `a call stream reported before the reconnect rebuilds the peer connections ends as reconnect`() = runTest {
+    fun `a call stream reported before the recovery rebuilds the peer connections ends as reconnect`() = runTest {
         brtc.connect(authParams)
         handlers["close"]?.invoke("1001")
 
-        // A late callback from the closed session, before the reconnect attempt runs. The old peer
-        // connections are already gone, so the trace ends without a final read.
+        // A late callback from the closed session, before the recovery attempt runs. The old peer
+        // connections are already gone, so the trace ends when the attempt is discarded.
         callStreamStarts("stale-call")
         advance(10_000)
 
@@ -304,7 +307,7 @@ class BandwidthRTCInCallStatsTraceTest {
         handlers["close"]?.invoke("1001")
         advance(10_000)
         assertEquals(true, brtc.isConnected)
-        assertEquals(1, logCount("Final in-call stats (socket closed):"))
+        assertEquals(1, logCount("Final in-call stats (connection lost):"))
         logged.clear()
 
         callStreamStarts("call-1")

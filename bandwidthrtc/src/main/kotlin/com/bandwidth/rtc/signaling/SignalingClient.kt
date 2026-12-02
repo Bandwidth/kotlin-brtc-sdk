@@ -59,8 +59,8 @@ internal class SignalingClient(
     var isConnected = false
         private set
 
-    override suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?) {
-        log.info("SignalingClient.connect() called")
+    override suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) {
+        log.info("SignalingClient.connect() called (recoverAttempt=$recoverAttempt)")
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
 
         val baseUrl = options?.websocketUrl ?: DEFAULT_GATEWAY_URL
@@ -73,9 +73,13 @@ internal class SignalingClient(
             append("&sdkVersion=$SDK_VERSION")
             append("&uniqueId=$uniqueId")
             append("&endpointToken=${authParams.endpointToken}")
+            if (recoverAttempt != null) {
+                append("&recover=$recoverAttempt")
+            }
         }
 
-        log.debug("Signaling Gateway URL: $baseUrl (uniqueId=$uniqueId)")
+        // The full URL is never logged: it carries the endpoint token
+        log.debug("Signaling Gateway URL: $baseUrl (uniqueId=$uniqueId, recover=$recoverAttempt)")
 
         val ws = webSocketFactory()
         this.webSocket = ws
@@ -158,6 +162,30 @@ internal class SignalingClient(
         eventHandlers.clear()
         nextRequestId = 1
         log.info("SignalingClient disconnected")
+    }
+
+    override fun closeWithoutLeave() {
+        log.info("SignalingClient.closeWithoutLeave() called")
+        pingJob?.cancel()
+        pingJob = null
+        scope?.cancel()
+        scope = null
+        // Handlers go first so this deliberate close is not reported back as a lost connection
+        eventHandlers.clear()
+        webSocket?.close()
+        webSocket = null
+        isConnected = false
+        for ((_, continuation) in pendingRequests) {
+            continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+        }
+        pendingRequests.clear()
+    }
+
+    override suspend fun recoverSession(params: RecoverSessionParams): RecoverSessionResult {
+        log.info("SignalingClient.recoverSession(attempt=${params.attempt}, publish=${params.publishStreamIds.size}, subscribe=${params.subscribeStreams.size})")
+        val result = call("recoverSession", json.encodeToJsonElement(params))
+            ?: return RecoverSessionResult().also { log.warn("recoverSession returned null result") }
+        return json.decodeFromJsonElement(RecoverSessionResult.serializer(), result)
     }
 
     override fun onEvent(method: String, handler: (String) -> Unit) {

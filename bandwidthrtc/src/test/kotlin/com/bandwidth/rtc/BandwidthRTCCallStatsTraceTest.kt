@@ -129,12 +129,12 @@ class BandwidthRTCCallStatsTraceTest {
 
         closeHandler.captured.invoke("1011")
 
+        // Read while the lost session's peer connections can still be read. The recovery that
+        // follows starts a trace of its own, so only the read taken at the loss is checked here.
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.cleanup()
+            mockPCManager.closePeerConnections()
         }
-        scheduler.advanceTimeBy(traceIntervalMs * 2)
-        scheduler.runCurrent()
         verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
     }
 
@@ -145,9 +145,14 @@ class BandwidthRTCCallStatsTraceTest {
         brtc.connect(authParams)
 
         closeHandler.captured.invoke("1011")
+        // disconnect() waits for a recovery in progress, so let it finish on the SDK's scheduler
+        scheduler.runCurrent()
+        verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
+
         brtc.disconnect()
 
-        verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
+        // The lost session's trace was read once; the second read ends the fresh session's own trace
+        verify(exactly = 2) { mockPCManager.getCallStats(any(), any(), any(), any()) }
     }
 
     @Test
