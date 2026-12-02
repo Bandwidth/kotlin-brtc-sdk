@@ -56,10 +56,15 @@ class PeerConnectionManagerTest {
 
     @Test
     fun `setupPublishingPeerConnection returns the created peer connection`() {
+        val configSlot = slot<PeerConnection.RTCConfiguration>()
+        every {
+            mockFactory.createPeerConnection(capture(configSlot), any<PeerConnection.Observer>())
+        } returns mockPublishPc
+
         val pc = manager.setupPublishingPeerConnection()
 
         assertEquals(mockPublishPc, pc)
-        verify { mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>()) }
+        assertTrue("enableImplicitRollback should be enabled unconditionally", configSlot.captured.enableImplicitRollback)
     }
 
     @Test(expected = BandwidthRTCError.ConnectionFailed::class)
@@ -284,20 +289,18 @@ class PeerConnectionManagerTest {
     }
 
     @Test
-    fun `createPublishOffer returns offer SDP`() = runTest {
+    fun `createPublishOffer returns offer SDP without calling setLocalDescription`() = runTest {
         manager.setupPublishingPeerConnection()
 
         val mockOffer = buildRealSdp("offer-sdp-content")
         every { mockPublishPc.createOffer(any(), any()) } answers {
             firstArg<SdpObserver>().onCreateSuccess(mockOffer)
         }
-        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
-            firstArg<SdpObserver>().onSetSuccess()
-        }
 
         val result = manager.createPublishOffer()
 
         assertEquals("offer-sdp-content", result)
+        verify(exactly = 0) { mockPublishPc.setLocalDescription(any(), any()) }
     }
 
     @Test
@@ -338,36 +341,72 @@ class PeerConnectionManagerTest {
 
     @Test(expected = BandwidthRTCError.PublishFailed::class)
     fun `applyPublishAnswer throws PublishFailed when publishing PC not set up`() = runTest {
-        manager.applyPublishAnswer("answer")
+        manager.applyPublishAnswer("local-offer", "answer")
     }
 
     @Test
-    fun `applyPublishAnswer calls setRemoteDescription on publishing PC`() = runTest {
+    fun `applyPublishAnswer sets local offer then remote answer on publishing PC`() = runTest {
         manager.setupPublishingPeerConnection()
 
+        val order = mutableListOf<String>()
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            val sdp = secondArg<SessionDescription>()
+            order.add("local:${sdp.type}:${sdp.description}")
+            firstArg<SdpObserver>().onSetSuccess()
+        }
         every { mockPublishPc.setRemoteDescription(any(), any()) } answers {
+            val sdp = secondArg<SessionDescription>()
+            order.add("remote:${sdp.type}:${sdp.description}")
             firstArg<SdpObserver>().onSetSuccess()
         }
 
-        manager.applyPublishAnswer("remote-answer")
+        manager.applyPublishAnswer("local-offer", "remote-answer")
 
-        verify { mockPublishPc.setRemoteDescription(any(), any()) }
+        assertEquals(
+            listOf("local:OFFER:local-offer", "remote:ANSWER:remote-answer"),
+            order
+        )
     }
 
     @Test
-    fun `applyPublishAnswer throws on setRemoteDescription failure`() = runTest {
+    fun `applyPublishAnswer rolls back local offer when setRemoteDescription fails`() = runTest {
         manager.setupPublishingPeerConnection()
 
+        val localTypes = mutableListOf<SessionDescription.Type>()
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            localTypes.add(secondArg<SessionDescription>().type)
+            firstArg<SdpObserver>().onSetSuccess()
+        }
         every { mockPublishPc.setRemoteDescription(any(), any()) } answers {
             firstArg<SdpObserver>().onSetFailure("apply answer error")
         }
 
         try {
-            manager.applyPublishAnswer("remote-answer")
+            manager.applyPublishAnswer("local-offer", "remote-answer")
             fail("Expected SdpNegotiationFailed")
         } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
             assertTrue(e.message!!.contains("apply answer error"))
         }
+
+        assertEquals(listOf(SessionDescription.Type.OFFER, SessionDescription.Type.ROLLBACK), localTypes)
+    }
+
+    @Test
+    fun `applyPublishAnswer does not call setRemoteDescription when setLocalDescription fails`() = runTest {
+        manager.setupPublishingPeerConnection()
+
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            firstArg<SdpObserver>().onSetFailure("local offer error")
+        }
+
+        try {
+            manager.applyPublishAnswer("local-offer", "remote-answer")
+            fail("Expected SdpNegotiationFailed")
+        } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
+            assertTrue(e.message!!.contains("local offer error"))
+        }
+
+        verify(exactly = 0) { mockPublishPc.setRemoteDescription(any(), any()) }
     }
 
     // -------------------------------------------------------------------------

@@ -631,20 +631,25 @@ class BandwidthRTC(
         // renegotiate before this stream's track is even attached.
         val stream = publishMutex.withLock {
             val mediaStream = pcManager.addLocalTracks(audio = audio)
+            val streamId = mediaStream.id
+            try {
+                val localOffer = pcManager.createPublishOffer()
+                Logger.debug("Created publish offer with local tracks")
 
-            val localOffer = pcManager.createPublishOffer()
-            Logger.debug("Created publish offer with local tracks")
+                val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
+                Logger.debug("Server answered publish offer")
 
-            val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
-            Logger.debug("Server answered publish offer")
+                pcManager.applyPublishAnswer(localOffer = localOffer, remoteAnswer = result.sdpAnswer)
+                Logger.debug("Publish SDP exchange complete")
 
-            pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)
-            Logger.debug("Publish SDP exchange complete")
+                val mediaTypes = mutableListOf<MediaType>()
+                if (audio) mediaTypes.add(MediaType.AUDIO)
 
-            val mediaTypes = mutableListOf<MediaType>()
-            if (audio) mediaTypes.add(MediaType.AUDIO)
-
-            RtcStream(mediaStream = mediaStream, mediaTypes = mediaTypes, alias = alias)
+                RtcStream(mediaStream = mediaStream, mediaTypes = mediaTypes, alias = alias)
+            } catch (e: Throwable) {
+                runCatching { pcManager.removeLocalTracks(streamId) }
+                throw e
+            }
         }
 
         publishRecords.add(PublishRecord(id = stream.streamId, audio = audio, alias = alias, stream = stream))
@@ -688,7 +693,7 @@ class BandwidthRTC(
             publishMutex.withLock {
                 val localOffer = pcManager.createPublishOffer()
                 val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
-                pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)
+                pcManager.applyPublishAnswer(localOffer = localOffer, remoteAnswer = result.sdpAnswer)
             }
         } catch (e: Exception) {
             throw BandwidthRTCError.PublishFailed(
@@ -1235,7 +1240,7 @@ class BandwidthRTC(
         publishMutex.withLock {
             val localOffer = pcManager.createPublishOffer()
             val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
-            pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)
+            pcManager.applyPublishAnswer(localOffer = localOffer, remoteAnswer = result.sdpAnswer)
         }
         Logger.info("Republish complete")
     }

@@ -153,6 +153,7 @@ class PeerConnectionManager(
         config.bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
         config.rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
         config.sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        config.enableImplicitRollback = true
         config.iceTransportsType = options?.iceTransportPolicy ?: PeerConnection.IceTransportsType.ALL
         val resilience = options?.resilience
         if (resilience?.continualGathering == true) {
@@ -375,6 +376,9 @@ class PeerConnectionManager(
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
         }
 
+        // Only generate the offer here; setLocalDescription runs in applyPublishAnswer() after
+        // offerSdp() succeeds (matching Bandwidth's JS SDK), so any signaling error leaves the
+        // publishing peer connection in STABLE instead of wedged in HAVE_LOCAL_OFFER.
         val offerSdp = suspendCoroutine { continuation ->
             continuation.withLiveNative {
                 pc.createOffer(object : SdpObserver {
@@ -385,13 +389,7 @@ class PeerConnectionManager(
                             )
                             return
                         }
-                        pc.setLocalDescription(object : SdpObserver {
-                            override fun onSetSuccess() = continuation.resume(sdp.description)
-                            override fun onSetFailure(error: String?) =
-                                continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "setLocalDescription failed"))
-                            override fun onCreateSuccess(sdp: SessionDescription?) {}
-                            override fun onCreateFailure(error: String?) {}
-                        }, sdp)
+                        continuation.resume(sdp.description)
                     }
                     override fun onCreateFailure(error: String?) =
                         continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "createOffer failed"))
@@ -406,27 +404,66 @@ class PeerConnectionManager(
         return offerSdp
     }
 
-    override suspend fun applyPublishAnswer(remoteAnswer: String) {
+    override suspend fun applyPublishAnswer(localOffer: String, remoteAnswer: String) {
         if (disposed) throw BandwidthRTCError.PublishFailed("Peer connection manager has been cleaned up")
         val pc = publishingPC
             ?: throw BandwidthRTCError.PublishFailed("Publishing peer connection not available")
 
         logProbeSdp("publishAnswer", remoteAnswer)
+        val offer = SessionDescription(SessionDescription.Type.OFFER, localOffer)
         val answer = SessionDescription(SessionDescription.Type.ANSWER, remoteAnswer)
 
-        suspendCoroutine { continuation ->
+        suspendCoroutine<Unit> { continuation ->
             continuation.withLiveNative {
-                pc.setRemoteDescription(object : SdpObserver {
+                pc.setLocalDescription(object : SdpObserver {
                     override fun onSetSuccess() = continuation.resume(Unit)
                     override fun onSetFailure(error: String?) =
-                        continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "setRemoteDescription failed"))
+                        continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "setLocalDescription failed"))
                     override fun onCreateSuccess(sdp: SessionDescription?) {}
                     override fun onCreateFailure(error: String?) {}
-                }, answer)
+                }, offer)
             }
         }
 
+        try {
+            suspendCoroutine<Unit> { continuation ->
+                continuation.withLiveNative {
+                    pc.setRemoteDescription(object : SdpObserver {
+                        override fun onSetSuccess() = continuation.resume(Unit)
+                        override fun onSetFailure(error: String?) =
+                            continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "setRemoteDescription failed"))
+                        override fun onCreateSuccess(sdp: SessionDescription?) {}
+                        override fun onCreateFailure(error: String?) {}
+                    }, answer)
+                }
+            }
+        } catch (e: Throwable) {
+            rollbackLocalOffer(pc)
+            throw e
+        }
+
         log.debug("Publish SDP answer applied")
+    }
+
+    /** Returns the publishing PC to STABLE if setRemoteDescription(answer) fails after setLocalDescription(offer). */
+    private suspend fun rollbackLocalOffer(pc: PeerConnection) {
+        try {
+            val rollback = SessionDescription(SessionDescription.Type.ROLLBACK, "")
+            suspendCoroutine<Unit> { continuation ->
+                continuation.withLiveNative {
+                    pc.setLocalDescription(object : SdpObserver {
+                        override fun onSetSuccess() = continuation.resume(Unit)
+                        override fun onSetFailure(error: String?) =
+                            continuation.resumeWithException(BandwidthRTCError.SdpNegotiationFailed(error ?: "rollback failed"))
+                        override fun onCreateSuccess(sdp: SessionDescription?) {}
+                        override fun onCreateFailure(error: String?) {}
+                    }, rollback)
+                }
+            }
+            log.debug("Rolled back local publish offer after answer failure")
+        } catch (rollbackError: Exception) {
+            log.warn("Failed to roll back local publish offer: ${rollbackError.message}")
+        }
     }
 
     override suspend fun handleSubscribeSdpOffer(
