@@ -44,4 +44,7 @@ dependencies {
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test:rules:1.5.0")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    // A WebSocket gateway for the device proof that runs through the real SignalingClient; same
+    // OkHttp version as the main dependency
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }

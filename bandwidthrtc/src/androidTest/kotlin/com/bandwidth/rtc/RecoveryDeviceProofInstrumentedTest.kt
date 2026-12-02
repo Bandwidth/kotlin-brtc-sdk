@@ -1,12 +1,16 @@
 package com.bandwidth.rtc
 
 import android.Manifest
+import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.rule.GrantPermissionRule
 import com.bandwidth.rtc.signaling.SignalingClientInterface
+import com.bandwidth.rtc.signaling.rpc.AnswerSdpParams
+import com.bandwidth.rtc.signaling.rpc.JsonRpcIncoming
+import com.bandwidth.rtc.signaling.rpc.OfferSdpParams
 import com.bandwidth.rtc.signaling.rpc.OfferSdpResult
 import com.bandwidth.rtc.signaling.rpc.RecoverSessionParams
 import com.bandwidth.rtc.signaling.rpc.RecoverSessionResult
@@ -23,6 +27,19 @@ import com.bandwidth.rtc.types.RtcStream
 import com.bandwidth.rtc.types.StreamRecoveredEvent
 import com.bandwidth.rtc.util.LogLevel
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -49,10 +66,13 @@ import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import java.nio.ByteOrder
 import java.util.Collections
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.logging.Level
 
 private const val TAG = "BRTC-PROOF"
 private const val CALL_STREAM_ID = "call-1"
@@ -77,6 +97,7 @@ class RecoveryDeviceProofInstrumentedTest {
 
     private lateinit var gateway: FakeGateway
     private var brtc: BandwidthRTC? = null
+    private var webSocketGateway: WebSocketGateway? = null
 
     @Before
     fun setUp() {
@@ -90,6 +111,7 @@ class RecoveryDeviceProofInstrumentedTest {
     @After
     fun tearDown() {
         runCatching { runBlocking { brtc?.disconnect() } }
+        webSocketGateway?.shutdown()
         gateway.dispose()
     }
 
@@ -461,6 +483,107 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "RT audio PASS")
     }
 
+    /**
+     * The same call and recovery through the SDK's own SignalingClient and OkHttp WebSocket, against
+     * a MockWebServer WebSocket gateway backed by the in-process gateway peers. Checks what the
+     * gateway sees on the wire (R-94: the token never reaches the log).
+     */
+    @Test
+    fun aRecoveryThroughTheRealSignalingClientOverAWebSocket() {
+        val token = "proof-token-${UUID.randomUUID()}"
+        val ws = WebSocketGateway(gateway)
+        webSocketGateway = ws
+        val url = ws.start()
+        Log.i(TAG, "WS gateway at $url")
+        val call = startCall("WS", signaling = null, options = RtcOptions(websocketUrl = url), token = token)
+        val facade = call.available.single()
+        val media = facade.mediaStream
+        val trackBefore = media.audioTracks.single().id()
+        val before = bytesReceivedRise(call.sdk, "WS before loss")
+        assertTrue("bytesReceived rises before the loss: $before", before.received1 > before.received0)
+
+        // The loss: the server closes the socket with 1001 (going away) and the old pod's peers
+        // are gone
+        val oldPeers = gateway.currentPeers()
+        gateway.markLoss()
+        ws.dropCurrentSocket()
+        oldPeers.forEach { it.dispose() }
+        Log.i(TAG, "WS loss: server closed the socket with 1001, disposed ${oldPeers.size} gateway peers")
+        awaitSize(call.recovered, 1, 30)
+        awaitRecovery("WS")
+
+        val sockets = ws.sockets()
+        val first = sockets.getOrNull(0)
+        val second = sockets.getOrNull(1)
+        val firstQuery = first?.let { Uri.parse("http://gateway${it.path}") }
+        val secondQuery = second?.let { Uri.parse("http://gateway${it.path}") }
+        for (socket in sockets) {
+            Log.i(TAG, "WS socket ${socket.index}: ${socket.path.replace(token, "<token>")} messages=${socket.methods()}")
+        }
+        val tokenLines = logLinesContaining(token)
+        // Positive control: the same read must see the SDK's own lines, or "no token" proves nothing.
+        // SignalingClient logs the uniqueId (not the token) on every connect.
+        val uniqueId = firstQuery?.getQueryParameter("uniqueId").orEmpty()
+        val uniqueIdLines = if (uniqueId.isEmpty()) {
+            emptyList()
+        } else {
+            logLinesContaining(uniqueId)
+        }
+        Log.i(
+            TAG,
+            "WS token in logcat: ${tokenLines.size} line(s)${tokenLines.take(3).map { it.replace(token, "<token>") }}; " +
+                "control: uniqueId in ${uniqueIdLines.size} line(s)"
+        )
+
+        // P-a over the wire
+        assertEquals("two sockets: the call and one recovery", 2, sockets.size)
+        assertEquals("the first connect has no recover param", null, firstQuery!!.getQueryParameter("recover"))
+        assertEquals("the recovery connect has recover=1", "1", secondQuery!!.getQueryParameter("recover"))
+        assertEquals(
+            "the same uniqueId on both connects",
+            firstQuery.getQueryParameter("uniqueId"),
+            secondQuery.getQueryParameter("uniqueId")
+        )
+        assertTrue("uniqueId present", !firstQuery.getQueryParameter("uniqueId").isNullOrEmpty())
+        assertEquals("recoverSession is the first message on the recovery socket", "recoverSession", second.methods().firstOrNull())
+        assertEquals("recoverSession attempt", listOf(1), gateway.recoverParams.map { it.attempt })
+        assertTrue("the logcat read sees the SDK's lines (uniqueId)", uniqueIdLines.isNotEmpty())
+        assertEquals("R-94: the endpoint token is never logged", emptyList<String>(), tokenLines)
+        Log.i(TAG, "WS wire PASS")
+
+        // P-b and P-c, as in the fake-signaling proof
+        val tracksNow = media.audioTracks.map { describeTrack(it) }
+        Log.i(
+            TAG,
+            "WS events: onStreamAvailable=${call.available.size} onStreamUnavailable=${call.unavailable.size} " +
+                "onStreamRecovered=${call.recovered.size} sameFacade=${call.recovered.map { it.stream === facade }} " +
+                "sameMediaStream=${call.recovered.map { it.stream.mediaStream === media }} tracks=$tracksNow " +
+                "gwTrack=${gateway.currentSubscribeTrackId} trackIds=${call.recovered.map { it.trackIds }}"
+        )
+        assertEquals("onStreamAvailable still once", 1, call.available.size)
+        assertEquals("no onStreamUnavailable", 0, call.unavailable.size)
+        assertEquals("onStreamRecovered exactly once", 1, call.recovered.size)
+        val event = call.recovered.single()
+        assertSame("the same RtcStream", facade, event.stream)
+        assertSame("the same MediaStream", media, event.stream.mediaStream)
+        assertEquals("the gateway's new track, LIVE", listOf("${gateway.currentSubscribeTrackId}:LIVE"), tracksNow)
+        assertEquals("trackIds maps old to new", mapOf(trackBefore to gateway.currentSubscribeTrackId), event.trackIds)
+        Log.i(TAG, "WS events PASS")
+        val after = bytesReceivedRise(call.sdk, "WS after recovery")
+        assertTrue("bytesReceived rises after recovery: $after", after.received1 > after.received0)
+        Log.i(TAG, "WS bytes PASS")
+    }
+
+    /** This process's logcat lines that contain [needle]. */
+    private fun logLinesContaining(needle: String): List<String> {
+        val process = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "brief"))
+        val lines = process.inputStream.bufferedReader().use { reader ->
+            reader.readLines().filter { it.contains(needle) }
+        }
+        process.waitFor()
+        return lines
+    }
+
     // -------------------------------------------------------------------------
     // Shared steps
     // -------------------------------------------------------------------------
@@ -647,6 +770,158 @@ class RecoveryDeviceProofInstrumentedTest {
                 "max|sample|=${result.maxAbs}"
         )
         return result
+    }
+
+    // -------------------------------------------------------------------------
+    // A WebSocket gateway: JSON-RPC over a MockWebServer upgrade, answered by [FakeGateway]'s peers
+    // -------------------------------------------------------------------------
+
+    private class WebSocketGateway(private val gateway: FakeGateway) {
+        /** One accepted WebSocket: the request path (with its query) and every message method on it. */
+        class Socket(val index: Int, val path: String) {
+            private val received = Collections.synchronizedList(mutableListOf<String>())
+
+            @Volatile
+            var webSocket: WebSocket? = null
+
+            /** Counted down once the server side of this socket has closed or failed. */
+            val closed = CountDownLatch(1)
+
+            fun record(method: String) {
+                received.add(method)
+            }
+
+            fun methods(): List<String> = synchronized(received) {
+                received.toList()
+            }
+        }
+
+        private val server = MockWebServer()
+        private val accepted = Collections.synchronizedList(mutableListOf<Socket>())
+
+        // One thread, so requests are answered in the order they arrive, as the gateway does
+        private val worker = Executors.newSingleThreadExecutor()
+        private val json = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+
+        fun sockets(): List<Socket> = synchronized(accepted) {
+            accepted.toList()
+        }
+
+        /** Starts the server; returns the websocketUrl to give the SDK. */
+        fun start(): String {
+            // MockWebServer logs every request line, query included, which would put the endpoint
+            // token in logcat and hide whether the SDK itself ever logs it
+            java.util.logging.Logger.getLogger(MockWebServer::class.java.name).level = Level.OFF
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val socket = synchronized(accepted) {
+                        Socket(accepted.size, request.path ?: "").also { accepted.add(it) }
+                    }
+                    return MockResponse().withWebSocketUpgrade(listener(socket))
+                }
+            }
+            server.start()
+            return "ws://${server.hostName}:${server.port}/gateway"
+        }
+
+        /**
+         * The loss: the server closes the newest socket with 1001 (going away), as a draining pod
+         * does. Not cancel(): on a MockWebServer socket that dereferences a null Call (okhttp 4.12
+         * RealWebSocket.cancel is `call!!.cancel()`), and 1006 may not be sent in a close frame.
+         */
+        fun dropCurrentSocket() {
+            sockets().lastOrNull()?.webSocket?.close(1001, "pod going away")
+        }
+
+        /**
+         * Waits for every socket's close handshake before stopping the server. Stopping it with a
+         * socket the SDK has already closed still open makes that socket fail afterwards, and the
+         * SDK's SignalingClient crashes on such a late failure (see the report on this test).
+         */
+        fun shutdown() {
+            for (socket in sockets()) {
+                socket.closed.await(3, TimeUnit.SECONDS)
+            }
+            worker.shutdownNow()
+            runCatching { server.shutdown() }
+        }
+
+        private fun listener(socket: Socket) = object : WebSocketListener() {
+            override fun onOpen(webSocket: WebSocket, response: Response) {
+                socket.webSocket = webSocket
+            }
+
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                worker.execute {
+                    answer(socket, webSocket, text)
+                }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // Completes the close handshake the SDK started, as a real gateway does
+                webSocket.close(code, reason)
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                socket.closed.countDown()
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                socket.closed.countDown()
+            }
+        }
+
+        private fun answer(socket: Socket, webSocket: WebSocket, text: String) {
+            val message = json.decodeFromString(JsonRpcIncoming.serializer(), text)
+            val method = message.method ?: return
+            socket.record(method)
+            // A notification (leave, deviceDiagnostics) gets no reply
+            val id = message.id ?: return
+            val params = message.params ?: JsonObject(emptyMap())
+            val reply = try {
+                val result: JsonElement = runBlocking {
+                    when (method) {
+                        "setMediaPreferences" -> json.encodeToJsonElement(
+                            SetMediaPreferencesResult.serializer(),
+                            gateway.setMediaPreferences(autoAccept = true)
+                        )
+                        "recoverSession" -> json.encodeToJsonElement(
+                            RecoverSessionResult.serializer(),
+                            gateway.recoverSession(json.decodeFromJsonElement(RecoverSessionParams.serializer(), params))
+                        )
+                        "answerSdp" -> {
+                            val answer = json.decodeFromJsonElement(AnswerSdpParams.serializer(), params)
+                            gateway.answerSdp(answer.sdpAnswer, answer.peerType)
+                            JsonObject(emptyMap())
+                        }
+                        "offerSdp" -> {
+                            val offer = json.decodeFromJsonElement(OfferSdpParams.serializer(), params)
+                            json.encodeToJsonElement(OfferSdpResult.serializer(), gateway.offerSdp(offer.sdpOffer, offer.peerType))
+                        }
+                        "ping" -> JsonObject(emptyMap())
+                        else -> error("method not handled by the test gateway: $method")
+                    }
+                }
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("result", result)
+                }
+            } catch (e: Exception) {
+                buildJsonObject {
+                    put("jsonrpc", "2.0")
+                    put("id", id)
+                    put("error", buildJsonObject {
+                        put("code", -32000)
+                        put("message", JsonPrimitive(e.message ?: e.javaClass.simpleName))
+                    })
+                }
+            }
+            webSocket.send(reply.toString())
+        }
     }
 
     // -------------------------------------------------------------------------
