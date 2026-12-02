@@ -2596,6 +2596,47 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    /**
+     * Pins today's behaviour, which matches the JavaScript SDK: a disconnect() from inside one of a
+     * finished recovery's callbacks ends the session at once, and the rest of that recovery's
+     * callbacks are still delivered. Whether they should stop instead is an open parity question
+     * with the lead (auditor's read of 633fc11, item 1); change this test only with that answer.
+     */
+    @Test
+    fun `R-66 disconnect() from a finished recovery's first callback is followed by the rest of its callbacks`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        brtc.onStreamUnavailable = { id ->
+            events.add("unavailable $id connected=${brtc.isConnected}")
+            kotlinx.coroutines.runBlocking { brtc.disconnect() }
+        }
+        brtc.onStreamRecovered = { events.add("recovered ${it.streamId} connected=${brtc.isConnected}") }
+        brtc.onStreamAvailable = { events.add("available ${it.streamId} connected=${brtc.isConnected}") }
+        // call-1 comes back, call-2 does not, and a new call-3 is presented
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-3", "v1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf(
+                "unavailable call-2 connected=true",
+                "recovered call-1 connected=false",
+                "available call-3 connected=false",
+            ),
+            events
+        )
+        assertFalse(brtc.isConnected)
+        assertNull(brtc.signaling)
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
