@@ -33,6 +33,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
+import org.webrtc.AudioTrackSink
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -44,6 +45,7 @@ import org.webrtc.RtpReceiver
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import java.nio.ByteOrder
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -100,7 +102,6 @@ class RecoveryDeviceProofInstrumentedTest {
         val recovered = Collections.synchronizedList(mutableListOf<StreamRecoveredEvent>())
         val streamAvailable = CountDownLatch(1)
         val streamRecovered = CountDownLatch(1)
-        val remoteLevels = RemoteLevelRecorder()
         sdk.onStreamAvailable = { stream ->
             available.add(stream)
             streamAvailable.countDown()
@@ -111,9 +112,6 @@ class RecoveryDeviceProofInstrumentedTest {
         sdk.onStreamRecovered = { event ->
             recovered.add(event)
             streamRecovered.countDown()
-        }
-        sdk.onRemoteAudioLevel = { samples ->
-            remoteLevels.record(samples)
         }
 
         // ---- The call ----
@@ -131,6 +129,8 @@ class RecoveryDeviceProofInstrumentedTest {
 
         val beforeRise = bytesReceivedRise(sdk, "before loss")
         assertTrue("bytesReceived rises before the loss: $beforeRise", beforeRise.second > beforeRise.first)
+        // Logged only, as the baseline for the post-recovery check in P-d
+        sampleTrack(callMediaStream.audioTracks.single(), "before loss")
 
         // ---- The loss: the socket closes with 1006 and the old pod's peers are gone ----
         val oldPeers = gateway.currentPeers()
@@ -199,29 +199,17 @@ class RecoveryDeviceProofInstrumentedTest {
         assertFalse("the new track is not the old one", trackBefore == newGatewayTrackId)
         Log.i(TAG, "P-c PASS")
 
-        // ---- P-d: media flows again, and what reaches onRemoteAudioLevel ----
-        remoteLevels.reset()
+        // ---- P-d: media flows again and decoded audio reaches the track the facade holds ----
         val afterRise = bytesReceivedRise(sdk, "after recovery")
-        // Gives a playout tap, if there is one, time to deliver more chunks
-        Thread.sleep(1_000)
-        val levels = remoteLevels.summary()
         Log.i(TAG, "P-d bytesReceived ${afterRise.first} -> ${afterRise.second}")
-        Log.i(
-            TAG,
-            "P-d onRemoteAudioLevel after recovery: total=${levels.total} fromGetCallStats=${levels.fromStats} " +
-                "other=${levels.other} otherMaxAbs=${levels.otherMaxAbs} statsLevelMax=${levels.statsLevelMax} " +
-                "threads=${levels.threads}"
-        )
         assertTrue("bytesReceived rises after recovery: $afterRise", afterRise.second > afterRise.first)
         Log.i(TAG, "P-d bytes PASS")
-        // The emulator's mic is silent, so the samples may be zero; only the invocation is asserted.
-        // getCallStats() itself synthesises a 9600-sample array of the stats audioLevel
-        // (BandwidthRTC.kt getCallStats), so those calls are not the playout path and are excluded.
-        assertTrue(
-            "onRemoteAudioLevel from the MixingAudioDevice playout path after recovery (other=${levels.other})",
-            levels.other > 0
-        )
-        Log.i(TAG, "P-d playout PASS")
+        // onRemoteAudioLevel has no playout tap (MixingAudioDevice never invokes it), so a test-only
+        // sink on the facade's new track is the evidence that decoded audio reaches it. The emulator's
+        // mic is silent, so the samples may be zero: only the delivery is asserted.
+        val sinkAfter = sampleTrack(event.stream.mediaStream.audioTracks.single(), "P-d after recovery")
+        assertTrue("decoded audio reaches the facade's new track after recovery: $sinkAfter", sinkAfter.calls > 0)
+        Log.i(TAG, "P-d sink PASS")
     }
 
     /** Two getCallStats reads ~2 s apart; returns their bytesReceived. */
@@ -251,67 +239,59 @@ class RecoveryDeviceProofInstrumentedTest {
     }
 
     // -------------------------------------------------------------------------
-    // onRemoteAudioLevel bookkeeping
+    // A test-only sink on a remote track: decoded audio delivered to it
     // -------------------------------------------------------------------------
 
-    private class LevelSummary(
-        val total: Int,
-        val fromStats: Int,
-        val other: Int,
-        val otherMaxAbs: Float,
-        val statsLevelMax: Float,
-        val threads: Set<String>
+    private data class SinkSample(
+        val calls: Int,
+        val bitsPerSample: Int,
+        val sampleRate: Int,
+        val channels: Int,
+        val frames: Int,
+        val maxAbs: Int
     )
 
-    /**
-     * Splits onRemoteAudioLevel calls by source. getCallStats() calls it with FloatArray(9600) filled
-     * with one value (the stats audioLevel); anything else would come from the audio device.
-     */
-    private class RemoteLevelRecorder {
-        private val lock = Any()
-        private var total = 0
-        private var fromStats = 0
-        private var other = 0
-        private var otherMaxAbs = 0f
-        private var statsLevelMax = 0f
-        private val threads = mutableSetOf<String>()
-
-        fun record(samples: FloatArray) {
-            var maxAbs = 0f
-            for (s in samples) {
-                val abs = if (s < 0) -s else s
-                if (abs > maxAbs) {
-                    maxAbs = abs
+    /** Attaches a sink to [track] for about 2 s, then removes it; logs and returns what arrived. */
+    private fun sampleTrack(track: AudioTrack, label: String): SinkSample {
+        val lock = Any()
+        var calls = 0
+        var bits = 0
+        var rate = 0
+        var channels = 0
+        var frames = 0
+        var maxAbs = 0
+        val sink = AudioTrackSink { data, bitsPerSample, sampleRate, numberOfChannels, numberOfFrames, _ ->
+            var chunkMax = 0
+            if (bitsPerSample == 16) {
+                // A view, so the buffer handed to other sinks is not consumed
+                val pcm = data.duplicate().order(ByteOrder.nativeOrder()).asShortBuffer()
+                while (pcm.hasRemaining()) {
+                    val abs = Math.abs(pcm.get().toInt())
+                    if (abs > chunkMax) {
+                        chunkMax = abs
+                    }
                 }
             }
-            val synthesised = samples.size == 9600 && samples.all { it == samples[0] }
             synchronized(lock) {
-                total++
-                threads.add(Thread.currentThread().name)
-                if (synthesised) {
-                    fromStats++
-                    statsLevelMax = maxOf(statsLevelMax, maxAbs)
-                } else {
-                    other++
-                    otherMaxAbs = maxOf(otherMaxAbs, maxAbs)
-                }
+                calls++
+                bits = bitsPerSample
+                rate = sampleRate
+                channels = numberOfChannels
+                frames = numberOfFrames
+                maxAbs = maxOf(maxAbs, chunkMax)
             }
         }
-
-        fun reset() {
-            synchronized(lock) {
-                total = 0
-                fromStats = 0
-                other = 0
-                otherMaxAbs = 0f
-                statsLevelMax = 0f
-                threads.clear()
-            }
-        }
-
-        fun summary(): LevelSummary = synchronized(lock) {
-            LevelSummary(total, fromStats, other, otherMaxAbs, statsLevelMax, threads.toSet())
-        }
+        track.addSink(sink)
+        Thread.sleep(2_000)
+        track.removeSink(sink)
+        val result = synchronized(lock) { SinkSample(calls, bits, rate, channels, frames, maxAbs) }
+        Log.i(
+            TAG,
+            "$label sink on track ${track.id()}: onData calls=${result.calls} bitsPerSample=${result.bitsPerSample} " +
+                "sampleRate=${result.sampleRate} channels=${result.channels} frames=${result.frames} " +
+                "max|sample|=${result.maxAbs}"
+        )
+        return result
     }
 
     // -------------------------------------------------------------------------
