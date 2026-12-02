@@ -92,6 +92,13 @@ internal class SignalingClient(
     // Overridable so tests need not wait five minutes
     internal var diagnosticsFlushIntervalMs: Long = DIAGNOSTICS_FLUSH_INTERVAL_MS
 
+    // Overridable so tests can exercise resilient ping-RPC liveness without waiting 15s
+    internal var pingIntervalMsOverride: Long? = null
+    internal var pingRpcTimeoutMsOverride: Long? = null
+
+    @Volatile
+    private var activeOptions: RtcOptions? = null
+
     @Volatile
     var isConnected = false
         private set
@@ -102,6 +109,7 @@ internal class SignalingClient(
             if (isConnected) throw BandwidthRTCError.AlreadyConnected()
             if (state == State.CONNECTING) throw BandwidthRTCError.ConnectionFailed("connect() is already in progress")
             state = State.CONNECTING
+            activeOptions = options
         }
 
         val baseUrl = options?.websocketUrl ?: DEFAULT_GATEWAY_URL
@@ -594,6 +602,31 @@ internal class SignalingClient(
         val activeScope = synchronized(stateLock) {
             if (state == State.OPEN) scope else null
         } ?: return
+        val resilience = activeOptions?.resilience
+        val usePingRpc = resilience?.enabled == true && resilience.reconnectOnSignalingLoss
+        if (usePingRpc) {
+            val intervalMs = pingIntervalMsOverride ?: (resilience.wsPingIntervalSeconds * 1_000L)
+            val timeoutMs = pingRpcTimeoutMsOverride ?: PING_CALL_TIMEOUT_MS
+            pingJob = activeScope.launch {
+                while (isActive) {
+                    delay(intervalMs)
+                    if (!isConnected) break
+                    log.debug("Sending periodic ping RPC...")
+                    try {
+                        pingRpc(timeoutMs = timeoutMs)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        if (isConnected) {
+                            log.warn("Signaling ping RPC failed (${e.message}) — aborting stale WebSocket")
+                            abort(emitCloseCode = CLOSE_CODE_ABNORMAL)
+                        }
+                        break
+                    }
+                }
+            }
+            return
+        }
         pingJob = activeScope.launch {
             while (isActive) {
                 delay(PING_INTERVAL_MS)

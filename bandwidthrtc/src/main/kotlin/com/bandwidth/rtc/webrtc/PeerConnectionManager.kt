@@ -190,29 +190,91 @@ class PeerConnectionManager(
         publishIceConnected = false
         publishIceFailedOrClosed = false
         val config = createRtcConfiguration()
+        val observer = PeerConnectionObserver(PeerConnectionType.PUBLISH)
 
         val pc = factory.createPeerConnection(
             config,
-            PeerConnectionObserver(PeerConnectionType.PUBLISH)
+            observer
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create publishing peer connection")
 
         this.publishingPC = pc
+        observer.ownerPc = pc
         log.debug("Publishing peer connection created")
         pc
     } ?: throw BandwidthRTCError.ConnectionFailed("Peer connection manager has been cleaned up")
 
     override fun setupSubscribingPeerConnection(): PeerConnection = useNative {
         val config = createRtcConfiguration()
+        val observer = PeerConnectionObserver(PeerConnectionType.SUBSCRIBE)
 
         val pc = factory.createPeerConnection(
             config,
-            PeerConnectionObserver(PeerConnectionType.SUBSCRIBE)
+            observer
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create subscribing peer connection")
 
         this.subscribingPC = pc
+        observer.ownerPc = pc
         log.debug("Subscribing peer connection created")
         pc
     } ?: throw BandwidthRTCError.ConnectionFailed("Peer connection manager has been cleaned up")
+
+    override fun resetPeerConnections() {
+        useNative {
+            // Detach old PCs before closing them so PeerConnectionObserver drops CLOSED and any
+            // late stream/data-channel events from the replaced connections.
+            val oldPubPC = publishingPC
+            val oldSubPC = subscribingPC
+            publishingPC = null
+            subscribingPC = null
+
+            oldPubPC?.also { pc ->
+                for (sender in pc.senders) {
+                    try { pc.removeTrack(sender) } catch (_: Exception) {}
+                }
+            }
+
+            for ((streamId, stream) in publishedStreams) {
+                for (track in stream.audioTracks) {
+                    track.setEnabled(false)
+                    track.dispose()
+                }
+                publishedAudioSources[streamId]?.dispose()
+            }
+            publishedStreams.clear()
+            publishedAudioSources.clear()
+            publishedAudioTracks.clear()
+            subscribedTrackMetadata.clear()
+
+            listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
+                .forEach { dc ->
+                    log.debug("Closing data channel during PC reset: ${dc.label()}")
+                    dc.close()
+                    dc.dispose()
+                }
+            publishHeartbeatDC = null
+            publishDiagnosticsDC = null
+            subscribeHeartbeatDC = null
+            subscribeDiagnosticsDC = null
+
+            oldPubPC?.close()
+            oldPubPC?.dispose()
+            oldSubPC?.close()
+            oldSubPC?.dispose()
+
+            subscribeSdpRevision = 0
+            publishSdpRevision = 0
+            publishIceConnected = false
+            publishIceFailedOrClosed = false
+            publishIceDisconnectedAtMs = null
+            subscribeIceDisconnectedAtMs = null
+            publishLastHeartbeatPingMs = 0L
+            subscribeLastHeartbeatPingMs = 0L
+        } ?: throw BandwidthRTCError.ConnectionFailed("Peer connection manager has been cleaned up")
+
+        setupPublishingPeerConnection()
+        setupSubscribingPeerConnection()
+        log.info("Peer connections reset on existing factory and audio device")
+    }
 
     override suspend fun waitForPublishIceConnected() {
         if (publishIceConnected) {
@@ -923,11 +985,24 @@ class PeerConnectionManager(
         private val pcType: PeerConnectionType
     ) : PeerConnection.Observer {
 
+        @Volatile
+        var ownerPc: PeerConnection? = null
+
+        private fun isCurrentPc(): Boolean {
+            val owner = ownerPc ?: return true
+            val current = if (pcType == PeerConnectionType.PUBLISH) publishingPC else subscribingPC
+            return current === owner
+        }
+
         override fun onSignalingChange(state: PeerConnection.SignalingState?) {
             log.debug("Signaling state [$pcType]: $state")
         }
 
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+            if (!isCurrentPc()) {
+                log.debug("Ignoring ICE state [$pcType]: $state from replaced peer connection")
+                return
+            }
             log.info("ICE connection state [$pcType]: $state")
             if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
                 val now = System.currentTimeMillis()
@@ -1002,7 +1077,7 @@ class PeerConnectionManager(
         }
 
         override fun onAddStream(stream: MediaStream?) {
-            if (stream == null) return
+            if (stream == null || !isCurrentPc()) return
             log.info("Stream added on $pcType PC: ${stream.id} (audio=${stream.audioTracks.size}, video=${stream.videoTracks.size})")
 
             for (track in stream.audioTracks) {
@@ -1020,13 +1095,13 @@ class PeerConnectionManager(
         }
 
         override fun onRemoveStream(stream: MediaStream?) {
-            if (stream == null) return
+            if (stream == null || !isCurrentPc()) return
             log.info("Stream removed: ${stream.id}")
             onStreamUnavailable?.invoke(stream.id)
         }
 
         override fun onDataChannel(dataChannel: DataChannel?) {
-            if (dataChannel == null) return
+            if (dataChannel == null || !isCurrentPc()) return
             log.debug("Data channel opened on $pcType PC: ${dataChannel.label()} (id=${dataChannel.id()})")
 
             dataChannel.registerObserver(DataChannelObserver(pcType, dataChannel))
@@ -1048,7 +1123,7 @@ class PeerConnectionManager(
         }
 
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-            if (pcType != PeerConnectionType.SUBSCRIBE) return
+            if (pcType != PeerConnectionType.SUBSCRIBE || !isCurrentPc()) return
             val track = receiver?.track() ?: return
             if (track.kind() != MediaStreamTrack.AUDIO_TRACK_KIND) return
 

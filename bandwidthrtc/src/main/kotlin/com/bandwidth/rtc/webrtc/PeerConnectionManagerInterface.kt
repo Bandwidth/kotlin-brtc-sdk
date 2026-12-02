@@ -18,6 +18,13 @@ interface PeerConnectionManagerInterface {
     fun setupPublishingPeerConnection(): PeerConnection
     fun setupSubscribingPeerConnection(): PeerConnection
 
+    /**
+     * Tears down and recreates only the publishing and subscribing peer connections while keeping
+     * the underlying `PeerConnectionFactory` and `AudioDeviceModule` alive (avoiding mid-call
+     * audio mode / Telecom routing disruption during signaling reconnect).
+     */
+    fun resetPeerConnections()
+
     suspend fun waitForPublishIceConnected()
     suspend fun answerInitialOffer(sdpOffer: String, pcType: PeerConnectionType): String
     fun addLocalTracks(audio: Boolean): MediaStream

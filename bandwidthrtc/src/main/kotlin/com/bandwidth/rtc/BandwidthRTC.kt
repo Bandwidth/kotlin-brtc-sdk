@@ -2,6 +2,8 @@ package com.bandwidth.rtc
 
 import android.content.Context
 import com.bandwidth.rtc.media.MixingAudioDevice
+import com.bandwidth.rtc.network.AndroidNetworkMonitor
+import com.bandwidth.rtc.network.NetworkMonitorInterface
 import com.bandwidth.rtc.signaling.DiagnosticsBatcher
 import com.bandwidth.rtc.signaling.SignalingClient
 import com.bandwidth.rtc.signaling.SignalingClientInterface
@@ -13,6 +15,7 @@ import com.bandwidth.rtc.util.extractIceUfrag
 import com.bandwidth.rtc.util.parseEndpointTokenTiming
 import com.bandwidth.rtc.webrtc.PeerConnectionManager
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -61,6 +64,12 @@ private const val CLOSE_CODE_ABNORMAL = 1006
 // local media has already been released.
 private const val LEAVE_ACK_TIMEOUT_MS = 2_000L
 
+// Fast exponential backoff for resilient WebSocket reconnect within ResilienceOptions.wsReconnectBudgetMs.
+private const val RESILIENT_RECONNECT_INITIAL_DELAY_MS = 500L
+private const val RESILIENT_RECONNECT_MAX_DELAY_MS = 4_000L
+private const val RESILIENT_RECONNECT_JITTER_MS = 250L
+private const val NETWORK_PROBE_TIMEOUT_MS = 2_000L
+
 /**
  * Main entry point for the Bandwidth BRTC SDK.
  *
@@ -107,6 +116,18 @@ class BandwidthRTC(
     var onError: ((Throwable) -> Unit)? = null
 
     /**
+     * Called when the SDK begins reconnecting the signaling WebSocket under
+     * `RtcOptions.resilience.enabled == true` and `reconnectOnSignalingLoss == true`.
+     */
+    var onReconnecting: (() -> Unit)? = null
+
+    /**
+     * Called after a resilient signaling WebSocket reconnect completes (fresh SDP offers answered
+     * and any previously published streams re-attached and renegotiated).
+     */
+    var onReconnected: (() -> Unit)? = null
+
+    /**
      * Identifies this SDK instance to the gateway. Generated once and sent on every connect(),
      * including reconnects (which build a fresh SignalingClient), matching the JS SDK.
      */
@@ -118,6 +139,11 @@ class BandwidthRTC(
     private var injectedPeerConnectionManager: PeerConnectionManagerInterface? = null
     internal var signalingFactory: (() -> SignalingClientInterface)? = null
     internal var mediaFactory: ((RtcOptions?) -> PeerConnectionManagerInterface)? = null
+    internal var networkMonitorFactory: (() -> NetworkMonitorInterface)? = null
+    internal var resilientReconnectInitialDelayMs: Long = RESILIENT_RECONNECT_INITIAL_DELAY_MS
+    internal var resilientReconnectMaxDelayMs: Long = RESILIENT_RECONNECT_MAX_DELAY_MS
+    internal var resilientReconnectJitterMs: Long = RESILIENT_RECONNECT_JITTER_MS
+    internal var networkProbeTimeoutMs: Long = NETWORK_PROBE_TIMEOUT_MS
     private var options: RtcOptions? = null
     private var authParams: RtcAuthParams? = null
 
@@ -224,12 +250,18 @@ class BandwidthRTC(
     private var subscribeIceDeadlineMs: Long? = null
     private var scheduledMediaDeadlineMs: Long? = null
     private var mediaRecoveryJob: Job? = null
+    private var networkMonitor: NetworkMonitorInterface? = null
+    private var networkProbeJob: Job? = null
+    private var reconnectWakeSignal: CompletableDeferred<Unit>? = null
 
     /** Overridable monotonic clock seam for deterministic virtual-time unit tests. */
     internal var monotonicClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     private val isResilienceEnabled: Boolean
         get() = options?.resilience?.enabled == true
+
+    private val isSignalingReconnectEnabled: Boolean
+        get() = isResilienceEnabled && options?.resilience?.reconnectOnSignalingLoss == true
 
     private val json = Json { ignoreUnknownKeys = true }
     // SupervisorJob so one child coroutine throwing (an application callback, a reconnect
@@ -285,11 +317,14 @@ class BandwidthRTC(
         if (isConnected || hasLiveMedia) {
             Logger.info("connect() found a prior live session or media - tearing it down")
             cleanupSession(waitForLeaveAck = false)
+        } else {
+            stopNetworkMonitor()
         }
 
-        synchronized(sessionStateLock) {
+        val epoch = synchronized(sessionStateLock) {
             sessionEpoch++
             clearMediaRecoveryLocked()
+            sessionEpoch
         }
 
         this.authParams = authParams
@@ -309,6 +344,9 @@ class BandwidthRTC(
         diagnosticsBatcher.start()
         try {
             establishSession()
+            if (isSignalingReconnectEnabled) {
+                startNetworkMonitor(epoch)
+            }
         } catch (e: Exception) {
             // A partial failure here would otherwise leave `signaling` (and its open
             // WebSocket/ping loop) behind: isConnected stays false, so every retry
@@ -437,6 +475,7 @@ class BandwidthRTC(
         synchronized(sessionStateLock) {
             clearMediaRecoveryLocked()
         }
+        stopNetworkMonitor()
 
         if (waitForLeaveAck) {
             hasActiveCall = false
@@ -1074,9 +1113,11 @@ class BandwidthRTC(
         deadSignaling: SignalingClientInterface? = null,
     ) {
         val jobToCancel: Job?
+        val reconnectToCancel: Job?
         val claimed = synchronized(sessionStateLock) {
             if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
                 jobToCancel = null
+                reconnectToCancel = null
                 false
             } else {
                 terminalTeardownClaimedEpoch = epoch
@@ -1085,6 +1126,9 @@ class BandwidthRTC(
                 scheduledMediaDeadlineMs = null
                 jobToCancel = mediaRecoveryJob
                 mediaRecoveryJob = null
+                reconnectToCancel = reconnectJob
+                reconnectJob = null
+                reconnectWakeSignal = null
                 true
             }
         }
@@ -1093,11 +1137,10 @@ class BandwidthRTC(
             return
         }
 
+        stopNetworkMonitor()
         val wasConnected = isConnected
         isConnected = false
         hasActiveCall = false
-        reconnectJob?.cancel()
-        reconnectJob = null
 
         // Register stats reads before signaling closes (disconnect flushes diagnostics) and before
         // releaseMedia() disposes the peer connections.
@@ -1106,8 +1149,8 @@ class BandwidthRTC(
         val sig = signaling ?: deadSignaling
         signaling = null
 
-        // Launched on scope rather than running inside jobToCancel so cancelling jobToCancel
-        // cannot interrupt teardown.
+        // Launched on scope rather than running inside jobToCancel/reconnectToCancel so cancelling
+        // them cannot interrupt teardown.
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             if (sig != null) {
                 if (deadSignaling == null && wasConnected) {
@@ -1126,6 +1169,297 @@ class BandwidthRTC(
         }
 
         jobToCancel?.cancel()
+        reconnectToCancel?.cancel()
+    }
+
+    private enum class ReconnectAttemptResult { SUCCEEDED, SESSION_STALE }
+
+    private fun startNetworkMonitor(epoch: Long) {
+        stopNetworkMonitor()
+        if (!isSignalingReconnectEnabled) return
+        val monitor = networkMonitorFactory?.invoke() ?: AndroidNetworkMonitor(context)
+        val registered = synchronized(sessionStateLock) {
+            if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                false
+            } else {
+                networkMonitor = monitor
+                true
+            }
+        }
+        if (!registered) return
+        monitor.start(
+            onNetworkAvailable = { wakeResilientReconnect() },
+            onNetworkChanged = {
+                wakeResilientReconnect()
+                probeSignalingOnNetworkChange(epoch)
+            },
+        )
+    }
+
+    private fun stopNetworkMonitor() {
+        val monitor: NetworkMonitorInterface?
+        val probe: Job?
+        val wake: CompletableDeferred<Unit>?
+        synchronized(sessionStateLock) {
+            monitor = networkMonitor
+            networkMonitor = null
+            probe = networkProbeJob
+            networkProbeJob = null
+            wake = reconnectWakeSignal
+            reconnectWakeSignal = null
+        }
+        probe?.cancel()
+        wake?.cancel()
+        monitor?.stop()
+    }
+
+    private fun wakeResilientReconnect() {
+        val wake = synchronized(sessionStateLock) { reconnectWakeSignal }
+        wake?.complete(Unit)
+    }
+
+    private fun probeSignalingOnNetworkChange(epoch: Long) {
+        val sig = signaling ?: return
+        if (!isConnected) return
+        synchronized(sessionStateLock) {
+            if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                return
+            }
+            if (networkProbeJob?.isActive == true) {
+                return
+            }
+            networkProbeJob = scope.launch {
+                try {
+                    Logger.info("Default network changed — probing signaling liveness with ping RPC")
+                    sig.pingRpc(timeoutMs = networkProbeTimeoutMs)
+                    Logger.debug("Signaling ping probe succeeded after network change")
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    val shouldAbort = synchronized(sessionStateLock) {
+                        epoch == sessionEpoch && !userInitiatedDisconnect && terminalTeardownClaimedEpoch != epoch
+                    } && signaling === sig && isConnected
+                    if (shouldAbort) {
+                        Logger.warn("Signaling ping probe failed after network change (${e.message}) — aborting stale WebSocket")
+                        sig.abort(emitCloseCode = CLOSE_CODE_ABNORMAL)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun startResilientReconnect(epoch: Long) {
+        val shouldStart = synchronized(sessionStateLock) {
+            if (epoch != sessionEpoch || userInitiatedDisconnect || terminalTeardownClaimedEpoch == epoch) {
+                false
+            } else if (reconnectJob?.isActive == true) {
+                false
+            } else {
+                reconnectJob = scope.launch {
+                    runResilientReconnectLoop(epoch)
+                }
+                true
+            }
+        }
+        if (shouldStart) {
+            scope.launch { safeCallback("onReconnecting") { onReconnecting?.invoke() } }
+        }
+    }
+
+    private fun isEpochActive(epoch: Long): Boolean = synchronized(sessionStateLock) {
+        epoch == sessionEpoch && !userInitiatedDisconnect && terminalTeardownClaimedEpoch != epoch
+    }
+
+    private suspend fun waitForReconnectDelayOrNetwork(waitMs: Long) {
+        if (waitMs <= 0L) return
+        val wake = CompletableDeferred<Unit>()
+        synchronized(sessionStateLock) {
+            reconnectWakeSignal = wake
+        }
+        try {
+            withTimeoutOrNull(waitMs) { wake.await() }
+        } finally {
+            synchronized(sessionStateLock) {
+                if (reconnectWakeSignal === wake) reconnectWakeSignal = null
+            }
+        }
+    }
+
+    private suspend fun runResilientReconnectLoop(epoch: Long) {
+        val auth = authParams ?: return
+        val opts = options
+        val budgetMs = opts?.resilience?.wsReconnectBudgetMs ?: ResilienceOptions.DEFAULT_WS_RECONNECT_BUDGET_MS
+        val deadlineMs = monotonicClockMs() + budgetMs
+        var delayMs = resilientReconnectInitialDelayMs
+        var attempt = 0
+        var lastError: Throwable? = null
+
+        while (true) {
+            if (!isEpochActive(epoch)) return
+
+            if (attempt > 0) {
+                val remainingMs = deadlineMs - monotonicClockMs()
+                if (remainingMs <= 0L) break
+                val jitter = if (resilientReconnectJitterMs > 0L) {
+                    Random.nextLong(resilientReconnectJitterMs)
+                } else {
+                    0L
+                }
+                val waitMs = minOf(delayMs + jitter, remainingMs)
+                waitForReconnectDelayOrNetwork(waitMs)
+                delayMs = minOf(delayMs * 2, resilientReconnectMaxDelayMs)
+
+                if (!isEpochActive(epoch)) return
+                if (monotonicClockMs() >= deadlineMs) break
+            }
+
+            attempt++
+            val attemptRemainingMs = (deadlineMs - monotonicClockMs()).coerceAtLeast(1L)
+            Logger.info("Resilient reconnect attempt #$attempt (remainingBudgetMs=$attemptRemainingMs)")
+
+            val candidateSig = createSignalingClient()
+            var committed = false
+            var succeeded = false
+            try {
+                val outcome = withTimeoutOrNull(attemptRemainingMs) {
+                    attemptResilientReconnect(
+                        epoch = epoch,
+                        candidateSig = candidateSig,
+                        auth = auth,
+                        opts = opts,
+                        attempt = attempt,
+                        onCommitted = { committed = true },
+                    )
+                }
+                when (outcome) {
+                    ReconnectAttemptResult.SUCCEEDED -> {
+                        succeeded = true
+                        return
+                    }
+                    ReconnectAttemptResult.SESSION_STALE -> {
+                        return
+                    }
+                    null -> {
+                        lastError = BandwidthRTCError.ConnectionFailed(
+                            "WebSocket reconnect timed out after ${budgetMs}ms"
+                        )
+                        Logger.error("Resilient reconnect attempt #$attempt timed out at budget limit")
+                        break
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                Logger.error("Resilient reconnect attempt #$attempt failed: ${e.message}")
+                if (isFatalResilientHandshakeError(e)) {
+                    Logger.error("Aborting resilient reconnect - fatal handshake error will not resolve on retry")
+                    break
+                }
+            } finally {
+                if (!succeeded) {
+                    if (committed && signaling === candidateSig) {
+                        signaling = null
+                        isConnected = false
+                    }
+                    runCatching { candidateSig.abort(emitCloseCode = null) }
+                }
+            }
+        }
+
+        if (!isEpochActive(epoch)) return
+
+        val error = lastError ?: BandwidthRTCError.ConnectionFailed(
+            "WebSocket reconnect timed out after ${budgetMs}ms"
+        )
+        Logger.error("Resilient reconnect exhausted (${error.message}) — running terminal teardown")
+        triggerTerminalTeardown(
+            epoch = epoch,
+            reason = "reconnect exhausted",
+            error = error,
+            deadSignaling = null,
+        )
+    }
+
+    private suspend fun attemptResilientReconnect(
+        epoch: Long,
+        candidateSig: SignalingClientInterface,
+        auth: RtcAuthParams,
+        opts: RtcOptions?,
+        attempt: Int,
+        onCommitted: () -> Unit,
+    ): ReconnectAttemptResult {
+        // Keep existing media (PC1 + MixingAudioDevice) untouched until WS2 connects and returns offers.
+        candidateSig.connect(authParams = auth, options = opts)
+        val autoAccept = opts?.autoAccept ?: true
+        val mediaResult = candidateSig.setMediaPreferences(autoAccept = autoAccept)
+
+        if (!isEpochActive(epoch)) {
+            return ReconnectAttemptResult.SESSION_STALE
+        }
+
+        registerEventHandlers(candidateSig, epoch)
+        signaling = candidateSig
+        onCommitted()
+
+        endInCallStatsTrace("reconnect")
+
+        // Reset only the peer connections on the existing manager so MixingAudioDevice and
+        // Android Telecom audio routing stay intact across the reconnect.
+        val existingPcMgr = peerConnectionManager
+            ?: injectedPeerConnectionManager?.also { peerConnectionManager = it }
+        val pcMgr = if (existingPcMgr != null) {
+            existingPcMgr.resetPeerConnections()
+            // Discard any recovery deadlines armed by the now-disposed peer connections so a
+            // stale PC1 timer cannot tear down the freshly negotiated PC2 pair.
+            synchronized(sessionStateLock) { clearMediaRecoveryLocked() }
+            existingPcMgr
+        } else {
+            createMedia(opts)
+        }
+
+        wireMediaCallbacks(pcMgr, epoch)
+        hasLiveMedia = true
+
+        mediaResult.publishSdpOffer?.sdpOffer?.also { publishOffer ->
+            val publishAnswer = pcMgr.answerInitialOffer(sdpOffer = publishOffer, pcType = PeerConnectionType.PUBLISH)
+            candidateSig.answerSdp(sdpAnswer = publishAnswer, peerType = "publish")
+        }
+
+        mediaResult.subscribeSdpOffer?.sdpOffer?.also { subscribeOffer ->
+            val subscribeAnswer = pcMgr.answerInitialOffer(sdpOffer = subscribeOffer, pcType = PeerConnectionType.SUBSCRIBE)
+            candidateSig.answerSdp(sdpAnswer = subscribeAnswer, peerType = "subscribe")
+        }
+
+        isConnected = true
+        hasActiveCall = true
+
+        republishStreams()
+
+        if (!isEpochActive(epoch)) {
+            Logger.info("Suppressing onReconnected/onReady - session ended during reconnect")
+            return ReconnectAttemptResult.SESSION_STALE
+        }
+
+        startCallStatsTrace()
+        Logger.info("Resilient reconnect succeeded on attempt #$attempt (endpoint=${mediaResult.endpointId ?: "unknown"})")
+        val readyMetadata = ReadyMetadata(
+            endpointId = mediaResult.endpointId,
+            deviceId = mediaResult.deviceId,
+        )
+        scope.launch { safeCallback("onReconnected") { onReconnected?.invoke() } }
+        scope.launch { safeCallback("onReady") { onReady?.invoke(readyMetadata) } }
+        return ReconnectAttemptResult.SUCCEEDED
+    }
+
+    /**
+     * Fatal handshake errors under resilient reconnect: 403 (invalid/deleted endpoint) cannot
+     * recover on retry. Transient 409 conflicts are retried within the reconnect time budget.
+     */
+    private fun isFatalResilientHandshakeError(e: Throwable): Boolean = when (e) {
+        is BandwidthRTCError.InvalidToken -> true
+        is BandwidthRTCError.RpcError -> e.code == 403
+        else -> false
     }
 
     /** Set the SDK log level. */
@@ -1180,14 +1514,22 @@ class BandwidthRTC(
             val closeCode = data.toIntOrNull()
             Logger.info("Signaling event: close (code=$closeCode, at=${System.currentTimeMillis()}ms)")
             if (isResilienceEnabled) {
+                if (isSignalingReconnectEnabled && (closeCode == CLOSE_CODE_ABNORMAL || closeCode == RETRYABLE_CLOSE_CODE)) {
+                    Logger.warn("WebSocket closed with $closeCode - starting resilient reconnect while keeping media alive")
+                    isConnected = false
+                    this.signaling = null
+                    runCatching { deadSignaling.abort(emitCloseCode = null) }
+                    startResilientReconnect(epoch)
+                    return@onEvent
+                }
                 if (closeCode == CLOSE_CODE_ABNORMAL) {
                     Logger.warn("WebSocket closed with 1006 - keeping media alive (resilience mode)")
                     isConnected = false
                     this.signaling = null
                     return@onEvent
                 }
-                // In ICE-only resilience mode, every other close code (including 1001) runs
-                // single-entry terminal teardown rather than upstream's silent media-dropping reconnect.
+                // Non-retryable close code (or 1001 when reconnectOnSignalingLoss is disabled):
+                // run single-entry terminal teardown rather than upstream's silent media-dropping loop.
                 Logger.error("WebSocket closed with code $closeCode in resilience mode - running terminal teardown")
                 triggerTerminalTeardown(
                     epoch = epoch,

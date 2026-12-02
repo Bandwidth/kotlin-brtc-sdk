@@ -1311,6 +1311,77 @@ class PeerConnectionManagerTest {
         manager.createPublishOffer()
     }
 
+    @Test
+    fun `resetPeerConnections replaces PCs on same factory without disposing factory and ignores stale callbacks`() = runTest {
+        val pubObservers = mutableListOf<PeerConnection.Observer>()
+        val subObservers = mutableListOf<PeerConnection.Observer>()
+        val freshPubPc = mockk<PeerConnection>(relaxed = true)
+        val freshSubPc = mockk<PeerConnection>(relaxed = true)
+        var createCount = 0
+
+        every {
+            mockFactory.createPeerConnection(
+                any<PeerConnection.RTCConfiguration>(),
+                any<PeerConnection.Observer>()
+            )
+        } answers {
+            val observer = secondArg<PeerConnection.Observer>()
+            when (createCount++) {
+                0 -> { pubObservers.add(observer); mockPublishPc }
+                1 -> { subObservers.add(observer); mockSubscribePc }
+                2 -> { pubObservers.add(observer); freshPubPc }
+                else -> { subObservers.add(observer); freshSubPc }
+            }
+        }
+
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+
+        // Advance subscribe revision and connect publish ICE on the original PCs.
+        val answerSdp = buildRealSdp("v=0\r\n")
+        stubSdpAnswerFlow(mockSubscribePc, answerSdp)
+        manager.handleSubscribeSdpOffer("offer", sdpRevision = 5, metadata = null)
+        pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+
+        val pubStates = mutableListOf<PeerConnection.IceConnectionState>()
+        val subStates = mutableListOf<PeerConnection.IceConnectionState>()
+        val removedStreams = mutableListOf<String>()
+        manager.onPublishingIceConnectionStateChange = { pubStates.add(it) }
+        manager.onSubscribingIceConnectionStateChange = { subStates.add(it) }
+        manager.onStreamUnavailable = { removedStreams.add(it) }
+
+        // Simulate old PC firing CLOSED synchronously during close().
+        every { mockPublishPc.close() } answers {
+            pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+        }
+        every { mockSubscribePc.close() } answers {
+            subObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+            subObservers[0].onRemoveStream(mockk(relaxed = true))
+        }
+
+        manager.resetPeerConnections()
+
+        // Old PCs closed/disposed, factory NOT disposed, revisions reset, stale callbacks dropped.
+        verify(exactly = 1) { mockPublishPc.close() }
+        verify(exactly = 1) { mockPublishPc.dispose() }
+        verify(exactly = 1) { mockSubscribePc.close() }
+        verify(exactly = 1) { mockSubscribePc.dispose() }
+        verify(exactly = 0) { mockFactory.dispose() }
+        assertEquals(0L, manager.subscribeSdpRevision)
+        assertEquals(0L, manager.publishSdpRevision)
+        assertTrue("stale CLOSED from old publish PC must be ignored", pubStates.isEmpty())
+        assertTrue("stale CLOSED from old subscribe PC must be ignored", subStates.isEmpty())
+        assertTrue("stale onRemoveStream from old subscribe PC must be ignored", removedStreams.isEmpty())
+
+        // Late callback on old observer is still dropped, while new observer delivers normally.
+        pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.FAILED)
+        pubObservers[1].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+        subObservers[1].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+
+        assertEquals(listOf(PeerConnection.IceConnectionState.CONNECTED), pubStates)
+        assertEquals(listOf(PeerConnection.IceConnectionState.CONNECTED), subStates)
+    }
+
     private fun buildRealSdp(description: String): SessionDescription =
         SessionDescription(SessionDescription.Type.ANSWER, description)
 

@@ -16,6 +16,10 @@ package com.bandwidth.rtc.types
  * - [com.bandwidth.rtc.BandwidthRTC.disconnect] releases local media immediately before awaiting
  *   the server's close-frame acknowledgement (up to 2s), reporting delivery via
  *   [com.bandwidth.rtc.BandwidthRTC.lastDisconnectDeliveredLeave].
+ * - When [reconnectOnSignalingLoss] is also true, abnormal closures (`1006`), server drains
+ *   (`1001`), and signaling ping-RPC timeouts trigger bounded WebSocket reconnection within
+ *   [wsReconnectBudgetMs], preserving [com.bandwidth.rtc.media.MixingAudioDevice] and keeping
+ *   existing media alive until the replacement signaling session returns fresh SDP offers.
  */
 data class ResilienceOptions(
     /** Master switch enabling opt-in ICE resilience and bounded media recovery. */
@@ -35,9 +39,24 @@ data class ResilienceOptions(
      */
     val mediaRecoveryBudgetMs: Long = DEFAULT_MEDIA_RECOVERY_BUDGET_MS,
     /**
-     * OkHttp WebSocket ping interval in seconds when [enabled] is true.
+     * OkHttp WebSocket ping interval (and signaling ping-RPC interval when
+     * [reconnectOnSignalingLoss] is true) in seconds when [enabled] is true.
      */
     val wsPingIntervalSeconds: Long = DEFAULT_WS_PING_INTERVAL_SECONDS,
+    /**
+     * When [enabled] and this flag are both true, abnormal WebSocket closures (`1006`), server
+     * drains (`1001`), and ping-RPC timeouts trigger bounded WebSocket reconnection.
+     *
+     * Defaults to `false` because gateways that pin an active voice bridge to the original
+     * WebSocket connection require server-side re-bridging when the replacement WebSocket becomes
+     * eligible.
+     */
+    val reconnectOnSignalingLoss: Boolean = false,
+    /**
+     * Maximum time in milliseconds to retry WebSocket reconnection when [reconnectOnSignalingLoss]
+     * is true before running terminal teardown.
+     */
+    val wsReconnectBudgetMs: Long = DEFAULT_WS_RECONNECT_BUDGET_MS,
 ) {
     init {
         backupPingIntervalMs?.also {
@@ -45,11 +64,13 @@ data class ResilienceOptions(
         }
         require(mediaRecoveryBudgetMs > 0L) { "mediaRecoveryBudgetMs must be positive" }
         require(wsPingIntervalSeconds > 0L) { "wsPingIntervalSeconds must be positive" }
+        require(wsReconnectBudgetMs > 0L) { "wsReconnectBudgetMs must be positive" }
     }
 
     companion object {
         const val DEFAULT_BACKUP_PING_INTERVAL_MS: Int = 5_000
         const val DEFAULT_MEDIA_RECOVERY_BUDGET_MS: Long = 15_000L
         const val DEFAULT_WS_PING_INTERVAL_SECONDS: Long = 15L
+        const val DEFAULT_WS_RECONNECT_BUDGET_MS: Long = 15_000L
     }
 }

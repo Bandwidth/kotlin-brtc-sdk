@@ -45,6 +45,7 @@ The SDK declares the following permissions in its manifest — they will be merg
 
 ```xml
 <uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 <uses-permission android:name="android.permission.RECORD_AUDIO" />
 <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
 ```
@@ -177,7 +178,9 @@ Nested inside `RtcOptions.resilience`. All options default to upstream behavior 
 | `continualGathering` | `Boolean` | `true` | Configure WebRTC with `ContinualGatheringPolicy.GATHER_CONTINUALLY` when `enabled` is `true` so new interfaces and NAT rebinds gather candidates without signaling |
 | `backupPingIntervalMs` | `Int?` | `5_000` | Configure WebRTC `iceBackupCandidatePairPingInterval` in milliseconds when `enabled` is `true` (`null` leaves WebRTC's default) |
 | `mediaRecoveryBudgetMs` | `Long` | `15_000L` | Maximum time in milliseconds either peer connection may stay in ICE `DISCONNECTED`/`FAILED` before terminal teardown runs and fires `onError` once |
-| `wsPingIntervalSeconds` | `Long` | `15L` | OkHttp WebSocket keepalive ping interval in seconds when `enabled` is `true` |
+| `wsPingIntervalSeconds` | `Long` | `15L` | OkHttp WebSocket keepalive ping interval (and signaling ping-RPC interval when `reconnectOnSignalingLoss` is `true`) in seconds when `enabled` is `true` |
+| `reconnectOnSignalingLoss` | `Boolean` | `false` | When `enabled` and this flag are both `true`, abnormal closes (`1006`), server drains (`1001`), and ping-RPC timeouts trigger bounded WebSocket reconnection while keeping `MixingAudioDevice` alive |
+| `wsReconnectBudgetMs` | `Long` | `15_000L` | Maximum wall-clock budget in milliseconds for resilient WebSocket reconnect retries before terminal teardown |
 
 When `resilience.enabled` is `true`:
 
@@ -185,6 +188,7 @@ When `resilience.enabled` is `true`:
 - Immediate `onRemoteDisconnected` callbacks are replaced by per-peer-connection bounded media recovery: if either the publish or subscribe peer connection fails to reach `CONNECTED`/`COMPLETED` within `mediaRecoveryBudgetMs`, the SDK runs single-entry terminal teardown and invokes `onError` once.
 - `disconnect()` releases local media immediately before waiting up to 2 seconds for the server's close-frame `1000` acknowledgement, exposing the outcome via `lastDisconnectDeliveredLeave`. If `lastDisconnectDeliveredLeave` is `false`, the application can fall back to ending the call server-side.
 - Applications enabling `resilience` should rely on `onError` and `onStreamUnavailable` rather than polling `isConnected` to end active calls, because `isConnected` becomes `false` on a suppressed `1006` while media remains live.
+- When `reconnectOnSignalingLoss` is also `true`, the SDK observes default network transitions via `ConnectivityManager` (`ACCESS_NETWORK_STATE`), probes for half-open sockets on network changes using JSON-RPC `ping`, retries signaling within `wsReconnectBudgetMs` while keeping existing media alive until the new session returns fresh SDP offers, resets only the peer connections on the existing `MixingAudioDevice`, republishes retained streams, and notifies `onReconnecting` / `onReconnected`.
 
 ### `AudioProcessingOptions`
 

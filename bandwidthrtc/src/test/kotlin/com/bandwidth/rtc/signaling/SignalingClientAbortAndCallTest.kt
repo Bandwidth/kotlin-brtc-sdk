@@ -1,18 +1,23 @@
 package com.bandwidth.rtc.signaling
 
 import com.bandwidth.rtc.types.BandwidthRTCError
+import com.bandwidth.rtc.types.ResilienceOptions
 import com.bandwidth.rtc.types.RtcAuthParams
+import com.bandwidth.rtc.types.RtcOptions
 import com.bandwidth.rtc.util.LogSink
 import com.bandwidth.rtc.util.Logger
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
@@ -276,5 +281,70 @@ class SignalingClientAbortAndCallTest {
         } finally {
             Logger.removeSink(sink)
         }
+    }
+
+    @Test
+    fun `resilient ping RPC loop aborts stale socket with 1006 when ping times out`() = runBlocking {
+        val socket = FakeSocket()
+        val client = SignalingClient(webSocketFactory = { socket.ws }).apply {
+            pingIntervalMsOverride = 30L
+            pingRpcTimeoutMsOverride = 50L
+        }
+        val closedCode = CompletableDeferred<String>()
+        client.onEvent("close") { code -> closedCode.complete(code) }
+
+        val options = RtcOptions(
+            resilience = ResilienceOptions(enabled = true, reconnectOnSignalingLoss = true)
+        )
+        client.connect(authParams, options)
+
+        // Never reply to ping RPC -> should time out and abort socket emitting close 1006.
+        val code = withTimeout(2_000L) { closedCode.await() }
+        assertEquals("1006", code)
+        assertFalse(client.isConnected)
+        assertTrue(
+            "expected ping RPC request to be sent, got ${socket.sent}",
+            socket.sent.any { it.contains("\"method\":\"ping\"") && it.contains("\"id\":\"") }
+        )
+        verify(atLeast = 1) { socket.ws.cancel() }
+    }
+
+    @Test
+    fun `resilient ping RPC loop keeps socket connected when server replies to pings`() = runBlocking {
+        val socket = FakeSocket()
+        val pingCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val twoPingsAnswered = CompletableDeferred<Unit>()
+        every { socket.ws.send(any()) } answers {
+            val msg = firstArg<String>()
+            socket.sent.add(msg)
+            if (msg.contains("\"method\":\"ping\"")) {
+                val id = Regex("\"id\":\"([^\"]+)\"").find(msg)?.groupValues?.get(1)
+                if (id != null) {
+                    socket.listener?.onMessage("""{"jsonrpc":"2.0","id":"$id","result":{"status":"ok"}}""")
+                    if (pingCount.incrementAndGet() >= 2) {
+                        twoPingsAnswered.complete(Unit)
+                    }
+                }
+            }
+            true
+        }
+
+        val client = SignalingClient(webSocketFactory = { socket.ws }).apply {
+            pingIntervalMsOverride = 25L
+            pingRpcTimeoutMsOverride = 200L
+        }
+        var closed = false
+        client.onEvent("close") { closed = true }
+
+        val options = RtcOptions(
+            resilience = ResilienceOptions(enabled = true, reconnectOnSignalingLoss = true)
+        )
+        client.connect(authParams, options)
+
+        withTimeout(2_000L) { twoPingsAnswered.await() }
+        assertTrue(client.isConnected)
+        assertFalse(closed)
+
+        client.abort(emitCloseCode = null)
     }
 }
