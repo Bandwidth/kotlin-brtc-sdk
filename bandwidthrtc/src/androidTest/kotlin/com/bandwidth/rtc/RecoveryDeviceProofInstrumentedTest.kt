@@ -294,6 +294,121 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "2L bytes PASS")
     }
 
+    /**
+     * Two call streams, each on its own track of the gateway's subscribe peer. One recovery must bring
+     * both back onto the application's existing objects and tell the application once per stream.
+     */
+    @Test
+    fun twoCallStreamsBothComeBackOnTheirFacadesAfterOneRecovery() {
+        gateway.streamIds = listOf("call-1", "call-2")
+        val call = startCall("2S", gateway, streams = 2)
+        val byId = call.available.associateBy { it.streamId }
+        val mediaById = byId.mapValues { it.value.mediaStream }
+        val tracksBefore = byId.mapValues { it.value.mediaStream.audioTracks.single().id() }
+        Log.i(TAG, "2S before loss: streams=${byId.keys} tracks=$tracksBefore gwTracks=${gateway.currentSubscribeTrackIds()}")
+        val before = bytesReceivedRise(call.sdk, "2S before loss")
+        assertTrue("bytesReceived rises before the loss: $before", before.received1 > before.received0)
+
+        loseConnection("2S loss")
+        awaitSize(call.recovered, 2, 30)
+        awaitRecovery("2S")
+        val gwTracks = gateway.currentSubscribeTrackIds()
+        val params = gateway.recoverParams.singleOrNull()
+        val after = bytesReceivedRise(call.sdk, "2S after recovery")
+        val perStream = call.recovered.groupingBy { it.streamId }.eachCount()
+        val sameFacade = call.recovered.associate { it.streamId to (it.stream === byId[it.streamId]) }
+        val sameMedia = call.recovered.associate { it.streamId to (it.stream.mediaStream === mediaById[it.streamId]) }
+        val tracksNow = byId.mapValues { (_, stream) -> stream.mediaStream.audioTracks.map { "${it.id()}:${it.state()}" } }
+        Log.i(TAG, "2S recoverSession subscribeStreams=${params?.subscribeStreams}")
+        Log.i(
+            TAG,
+            "2S events: onStreamAvailable=${call.available.size} onStreamUnavailable=${call.unavailable.size} " +
+                "onStreamRecovered=${call.recovered.size} perStream=$perStream sameFacade=$sameFacade sameMediaStream=$sameMedia " +
+                "trackIds=${call.recovered.associate { it.streamId to it.trackIds }} tracksNow=$tracksNow gwTracks=$gwTracks"
+        )
+
+        assertEquals("no second onStreamAvailable", 2, call.available.size)
+        assertEquals("no onStreamUnavailable", 0, call.unavailable.size)
+        assertEquals("onStreamRecovered once per stream", mapOf("call-1" to 1, "call-2" to 1), perStream)
+        assertEquals(
+            "recoverSession presents both streams",
+            setOf("call-1", "call-2"),
+            params?.subscribeStreams?.map { it.streamId }?.toSet()
+        )
+        for (streamId in listOf("call-1", "call-2")) {
+            val event = call.recovered.single { it.streamId == streamId }
+            val facade = byId.getValue(streamId)
+            assertSame("$streamId: the same RtcStream", facade, event.stream)
+            assertSame("$streamId: the same MediaStream", mediaById.getValue(streamId), event.stream.mediaStream)
+            val track = facade.mediaStream.audioTracks.single()
+            assertEquals("$streamId: the gateway's new track", gwTracks.getValue(streamId), track.id())
+            assertEquals("$streamId: LIVE", MediaStreamTrack.State.LIVE, track.state())
+            assertEquals("$streamId: trackIds old to new", mapOf(tracksBefore.getValue(streamId) to track.id()), event.trackIds)
+        }
+        Log.i(TAG, "2S events PASS")
+        assertTrue("bytesReceived rises after recovery: $after", after.received1 > after.received0)
+        Log.i(TAG, "2S bytes PASS")
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared steps
+    // -------------------------------------------------------------------------
+
+    /** What the application sees of one session. */
+    private class Call(
+        val sdk: BandwidthRTC,
+        val published: RtcStream,
+        val available: MutableList<RtcStream>,
+        val unavailable: MutableList<String>,
+        val recovered: MutableList<StreamRecoveredEvent>
+    )
+
+    /**
+     * Connects a real BandwidthRTC (own audio device and peer connection manager) through
+     * [signaling] (null: the SDK's own SignalingClient), publishes the mic and waits for [streams]
+     * call streams.
+     */
+    private fun startCall(
+        label: String,
+        signaling: SignalingClientInterface?,
+        options: RtcOptions = RtcOptions(),
+        token: String = "device-proof-token",
+        streams: Int = 1
+    ): Call {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val sdk = BandwidthRTC(context, LogLevel.DEBUG, signaling = signaling, peerConnectionManager = null)
+        brtc = sdk
+        val available = Collections.synchronizedList(mutableListOf<RtcStream>())
+        val unavailable = Collections.synchronizedList(mutableListOf<String>())
+        val recovered = Collections.synchronizedList(mutableListOf<StreamRecoveredEvent>())
+        sdk.onStreamAvailable = { stream ->
+            available.add(stream)
+        }
+        sdk.onStreamUnavailable = { id ->
+            unavailable.add(id)
+        }
+        sdk.onStreamRecovered = { event ->
+            recovered.add(event)
+        }
+        val published = runBlocking {
+            sdk.connect(RtcAuthParams(endpointToken = token), options)
+            sdk.publish(audio = true)
+        }
+        assertTrue("$streams onStreamAvailable within 20s (got ${available.size})", awaitSize(available, streams, 20))
+        Log.i(
+            TAG,
+            "$label call: published=${published.streamId} streams=" +
+                available.map { "${it.streamId}:${it.mediaStream.audioTracks.map { t -> t.id() }}" }
+        )
+        return Call(sdk, published, available, unavailable, recovered)
+    }
+
+    /** Waits for the republish offer that ends a recovery, then lets late callbacks land. */
+    private fun awaitRecovery(label: String) {
+        awaitRepublishOffer(label)
+        Thread.sleep(500)
+    }
+
     /** Closes the socket with 1006 and disposes the gateway's current peer pair (that pod is gone). */
     private fun loseConnection(label: String) {
         val oldPeers = gateway.currentPeers()
@@ -441,6 +556,17 @@ class RecoveryDeviceProofInstrumentedTest {
         var currentSubscribeTrackId: String? = null
             private set
 
+        /** The call streams the gateway's subscribe peer sends, one audio track each. */
+        @Volatile
+        var streamIds: List<String> = listOf(CALL_STREAM_ID)
+
+        // Stream id -> the track id the current subscribe peer sends it on
+        private val currentTracks = LinkedHashMap<String, String>()
+
+        fun currentSubscribeTrackIds(): Map<String, String> = synchronized(lock) {
+            LinkedHashMap(currentTracks)
+        }
+
         fun fire(method: String, data: String) {
             val handler = handlers[method] ?: error("no handler for $method")
             handler(data)
@@ -558,7 +684,7 @@ class RecoveryDeviceProofInstrumentedTest {
 
         /**
          * A new publish peer (receives the SDK's audio) and subscribe peer (sends one new audio track
-         * under [CALL_STREAM_ID]); returns their offers once ICE gathering is complete (no trickle).
+         * per stream in [streamIds]); returns their offers once ICE gathering is complete (no trickle).
          */
         private fun buildPeers(): kotlin.Pair<String, String> {
             val publishGathered = CountDownLatch(1)
@@ -569,12 +695,16 @@ class RecoveryDeviceProofInstrumentedTest {
                 MediaStreamTrack.MediaType.MEDIA_TYPE_AUDIO,
                 RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
             )
-            val source = factory.createAudioSource(MediaConstraints())
-            val track = synchronized(lock) {
-                sources.add(source)
-                factory.createAudioTrack("gw-track-${++trackCounter}", source).also { tracks.add(it) }
+            val sent = LinkedHashMap<String, String>()
+            for (streamId in streamIds) {
+                val source = factory.createAudioSource(MediaConstraints())
+                val track = synchronized(lock) {
+                    sources.add(source)
+                    factory.createAudioTrack("gw-track-${++trackCounter}", source).also { tracks.add(it) }
+                }
+                subscribe.addTrack(track, listOf(streamId))
+                sent[streamId] = track.id()
             }
-            subscribe.addTrack(track, listOf(CALL_STREAM_ID))
 
             setDescription(publish, create(publish, offer = true), local = true)
             setDescription(subscribe, create(subscribe, offer = true), local = true)
@@ -586,7 +716,9 @@ class RecoveryDeviceProofInstrumentedTest {
                 gwSubscribe = subscribe
                 allPeers.add(publish)
                 allPeers.add(subscribe)
-                currentSubscribeTrackId = track.id()
+                currentTracks.clear()
+                currentTracks.putAll(sent)
+                currentSubscribeTrackId = sent.values.first()
             }
             return kotlin.Pair(publish.localDescription.description, subscribe.localDescription.description)
         }
