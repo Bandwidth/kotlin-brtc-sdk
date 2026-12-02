@@ -2409,6 +2409,97 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    @Test
+    fun `R-05 the ended session puts the audio routing back before the application is told`() = runTest {
+        val mixing = mockk<MixingAudioDevice>(relaxed = true)
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        brtc.mixingDevice = mixing
+        streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+        val routingRestoredInCallback = mutableListOf<Boolean>()
+        val check = {
+            routingRestoredInCallback.add(runCatching { verify(exactly = 1) { mixing.restoreAudioRouting() } }.isSuccess)
+        }
+        brtc.onStreamUnavailable = { check() }
+        brtc.onError = { check() }
+
+        handlers["close"]?.invoke("4401")
+        advanceUntilIdle()
+
+        assertEquals(listOf(true, true), routingRestoredInCallback)
+        // The audio device module itself goes after the media factory that uses it
+        verifyOrder {
+            pcm.cleanup()
+            mixing.release()
+        }
+    }
+
+    @Test
+    fun `R-66 disconnect() while the recovered session republishes is followed by no stream callback`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        brtc.onStreamAvailable = { events.add("available ${it.streamId}") }
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onStreamRecovered = { events.add("recovered ${it.streamId}") }
+        // call-1 comes back, call-2 does not, and a new call-3 is presented
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-3", "v1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        var republishing = false
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers {
+            republishing = true
+            delay(500)
+            OfferSdpResult("answer")
+        }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertTrue(republishing)
+        brtc.disconnect()
+        val afterDisconnect = events.size
+        advanceUntilIdle()
+
+        assertEquals("no stream event for a session the application left", emptyList<String>(), events.drop(afterDisconnect))
+        assertFalse(brtc.isConnected)
+    }
+
+    /**
+     * A recovery the application left still reports the streams that did not come back (C19.2, as
+     * before), but only once its teardown is done, so a connect() from that callback builds a session
+     * the old one no longer touches.
+     */
+    @Test
+    fun `R-66 a connect() from the stream-ended callback of a left recovery keeps its new session`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        brtc.onStreamUnavailable = { id ->
+            events.add("unavailable $id connected=${brtc.isConnected} pcm=${brtc.peerConnectionManager != null}")
+            kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+        }
+        // The recovery succeeds but brings nothing back
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        brtc.disconnect()
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1 connected=false pcm=false"), events)
+        assertTrue("the new session survives the old one's teardown", brtc.isConnected)
+        assertNotNull(brtc.peerConnectionManager)
+        assertNotNull(brtc.signaling)
+    }
+
     // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------

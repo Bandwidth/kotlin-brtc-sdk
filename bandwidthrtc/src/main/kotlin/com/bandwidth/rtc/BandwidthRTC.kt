@@ -33,6 +33,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -1565,9 +1567,7 @@ class BandwidthRTC(
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session recovered after disconnect() was called - leaving")
-            finishRecovery(r, RecoveryOutcome.FAILED)
-            reportStreamsEnded(ended)
-            cleanupSession()
+            leaveAfterRecovery(r, ended)
             return
         }
 
@@ -1581,6 +1581,13 @@ class BandwidthRTC(
         // Before the held actions run, so a publish the application made during the recovery is
         // offered after the streams it already had
         val republishError = republishAfterSessionBack()
+        if (r.leaveRequested.isCompleted) {
+            // disconnect() came in while the streams were offered again and has already ended the
+            // session, its stream objects included: nothing more is said about them
+            Logger.info("Session left while its streams were offered again - no stream callbacks")
+            finishRecovery(r, RecoveryOutcome.FAILED)
+            return
+        }
         finishRecovery(r, RecoveryOutcome.RECOVERED)
         val next = recovery
         if (next != null) {
@@ -1620,6 +1627,11 @@ class BandwidthRTC(
         // From here what arrives belongs to the new session, and an action bound to a call of the
         // old one is turned away at once (R-73, R-75), also from inside the handlers below
         r.freshConnecting = true
+        if (r.leaveRequested.isCompleted) {
+            Logger.info("Session not recovered and disconnect() was called - no fresh connection")
+            leaveAfterRecovery(r, remoteStreams.streamIds())
+            return
+        }
         reportStreamsEnded(remoteStreams.streamIds())
         // Only the peer connections are replaced. The media factory, the audio device and the
         // captured microphone tracks are kept, as in the JavaScript SDK, so the streams the
@@ -1631,8 +1643,7 @@ class BandwidthRTC(
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session not recovered and disconnect() was called - no fresh connection")
-            finishRecovery(r, RecoveryOutcome.FAILED)
-            cleanupSession()
+            leaveAfterRecovery(r, emptySet())
             return
         }
 
@@ -1651,8 +1662,7 @@ class BandwidthRTC(
             Logger.error("Fresh connection failed - session is over: ${e.message}")
             discardAttempt()
             if (r.leaveRequested.isCompleted) {
-                finishRecovery(r, RecoveryOutcome.FAILED)
-                cleanupSession()
+                leaveAfterRecovery(r, emptySet())
             } else {
                 failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
             }
@@ -1661,8 +1671,7 @@ class BandwidthRTC(
 
         beforeSessionUp?.invoke()
         if (r.leaveRequested.isCompleted) {
-            finishRecovery(r, RecoveryOutcome.FAILED)
-            cleanupSession()
+            leaveAfterRecovery(r, emptySet())
             return
         }
         val lostAsItOpened = synchronized(lifecycleLock) {
@@ -1704,6 +1713,58 @@ class BandwidthRTC(
             error.errorCode = BandwidthRTCErrorCode.REPUBLISH_FAILED
             return error
         }
+    }
+
+    /**
+     * Ends a recovery the application asked to leave: sends the leave on the session if there is one
+     * and releases everything. The teardown runs first and cannot be cancelled half way, then the
+     * recovery is finished, then [ended] streams are reported. A connect() from that callback, or
+     * racing it, therefore builds a session nothing of the old one touches afterwards. The stream
+     * objects and the media factory behind them are released last, so each stays valid until its
+     * onStreamUnavailable returns.
+     */
+    private suspend fun leaveAfterRecovery(r: Recovery, ended: Set<String>) {
+        var reported: List<String> = emptyList()
+        var containers: List<MediaStream> = emptyList()
+        var pcMgrToRelease: PeerConnectionManagerInterface? = null
+        var mixingToRelease: MixingAudioDevice? = null
+        withContext(NonCancellable) {
+            synchronized(lifecycleLock) {
+                sessionState.value = SessionState.IDLE
+            }
+            stopNetworkMonitor()
+            stopHeartbeatWatchdog()
+            val held = remoteStreams.streamIds()
+            reported = ended.filter { it in held }
+            for (streamId in reported) {
+                onCallStreamUnavailable(streamId)
+            }
+            endCallStatsTraces("session cleanup")
+            containers = remoteStreams.takeAll()
+            signaling?.disconnect()
+            signaling = null
+            diagnosticsBatcher.stop()
+            synchronized(mediaLock) {
+                pcMgrToRelease = peerConnectionManager
+                peerConnectionManager = null
+                mixingToRelease = mixingDevice
+                mixingDevice = null
+            }
+            pcMgrToRelease?.closePeerConnections()
+            pcMgrToRelease?.closeRetiredSubscribing()
+            mixingToRelease?.restoreAudioRouting()
+            hasActiveCall = false
+        }
+        finishRecovery(r, RecoveryOutcome.FAILED)
+        for (streamId in reported) {
+            Logger.info("Remote stream ended during the outage: $streamId")
+            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+        }
+        for (container in containers) {
+            container.dispose()
+        }
+        pcMgrToRelease?.cleanup()
+        mixingToRelease?.release()
     }
 
     private fun finishRecovery(r: Recovery, outcome: RecoveryOutcome) {
@@ -1786,6 +1847,9 @@ class BandwidthRTC(
         }
         pcMgrToRelease?.closePeerConnections()
         pcMgrToRelease?.closeRetiredSubscribing()
+        // The process-wide audio state goes back now: a new session started from a callback below
+        // reads and sets it on its own, and must not have it reset under it afterwards
+        mixingToRelease?.restoreAudioRouting()
         hasActiveCall = false
 
         // Inline and in order, after the teardown: every stream ended, then the one terminal error
