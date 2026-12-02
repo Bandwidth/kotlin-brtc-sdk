@@ -9,6 +9,9 @@ import com.bandwidth.rtc.signaling.rpc.SDPOfferNotification
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.LogLevel
 import com.bandwidth.rtc.util.Logger
+import com.bandwidth.rtc.util.compareSdpOffers
+import com.bandwidth.rtc.util.extractIceUfrag
+import com.bandwidth.rtc.util.parseEndpointTokenTiming
 import com.bandwidth.rtc.webrtc.PeerConnectionManager
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -53,6 +56,9 @@ private const val CALL_STATS_READ_TIMEOUT_MS = 2_000L
 // The only close code the gateway sends to mean "come back on this session". Every other code -
 // including ones this SDK doesn't recognize yet - means retrying cannot succeed.
 private const val RETRYABLE_CLOSE_CODE = 1001
+private const val CLOSE_CODE_ABNORMAL = 1006
+private const val PROBE_RECONNECT_INITIAL_DELAY_MS = 500L
+private const val PROBE_RECONNECT_MAX_DELAY_MS = 5_000L
 
 /**
  * Main entry point for the Bandwidth BRTC SDK.
@@ -109,6 +115,9 @@ class BandwidthRTC(
     internal var peerConnectionManager: PeerConnectionManagerInterface? = null
     private var injectedSignaling: SignalingClientInterface? = null
     private var injectedPeerConnectionManager: PeerConnectionManagerInterface? = null
+    internal var signalingFactory: (() -> SignalingClientInterface)? = null
+    internal var mediaFactory: ((RtcOptions?) -> PeerConnectionManagerInterface)? = null
+    private val probeStaleSignaling = CopyOnWriteArrayList<SignalingClientInterface>()
     private var options: RtcOptions? = null
     private var authParams: RtcAuthParams? = null
 
@@ -119,6 +128,9 @@ class BandwidthRTC(
     // republishStreams()'s renegotiation, and a gateway-initiated publish SDP offer (ICE restart)
     // so none of them can interleave and negotiate over a half-mutated set of transceivers.
     private val publishMutex = Mutex()
+
+    // Serializes gateway subscribe SDP offers (and probe rebuilds), matching Bandwidth's JS SDK.
+    private val subscribeMutex = Mutex()
 
     @Volatile
     private var userInitiatedDisconnect = false
@@ -179,10 +191,12 @@ class BandwidthRTC(
     var mixingDevice: MixingAudioDevice? = null
         internal set
 
+    @Volatile
     var isConnected: Boolean = false
         private set
 
     /** True while an outbound or inbound call is active. Guards against processing stale SDP offers after hangup. */
+    @Volatile
     var hasActiveCall: Boolean = false
         internal set
 
@@ -244,6 +258,16 @@ class BandwidthRTC(
         this.options = options
         userInitiatedDisconnect = false
 
+        val tokenTiming = parseEndpointTokenTiming(authParams.endpointToken)
+        if (tokenTiming != null) {
+            Logger.info(
+                "Endpoint token timing: iat=${tokenTiming.iatSeconds}, exp=${tokenTiming.expSeconds}, " +
+                    "ttl=${tokenTiming.ttlSeconds}s, remaining=${tokenTiming.remainingSeconds}s"
+            )
+        } else {
+            Logger.debug("Endpoint token is not a JWT with iat/exp claims")
+        }
+
         diagnosticsBatcher.start()
         try {
             establishSession()
@@ -269,7 +293,7 @@ class BandwidthRTC(
 
         val sig: SignalingClientInterface = signaling
             ?: injectedSignaling?.also { signaling = it }
-            ?: SignalingClient(diagnostics = diagnosticsBatcher, uniqueId = uniqueId).also { signaling = it }
+            ?: createSignalingClient().also { signaling = it }
 
         registerEventHandlers(sig)
 
@@ -283,60 +307,9 @@ class BandwidthRTC(
         }
 
         val existingPCMgr = peerConnectionManager ?: injectedPeerConnectionManager?.also { peerConnectionManager = it }
-        val pcMgr: PeerConnectionManagerInterface
-        if (existingPCMgr != null) {
-            pcMgr = existingPCMgr
-        } else {
-            Logger.info("Initializing mixing device...")
-            val mixing = MixingAudioDevice(context, options?.audioProcessing ?: AudioProcessingOptions())
-            mixing.onLocalAudioLevel = { samples -> safeCallback("onLocalAudioLevel") { onLocalAudioLevel?.invoke(samples) } }
-            mixing.onRemoteAudioLevel = { samples -> safeCallback("onRemoteAudioLevel") { onRemoteAudioLevel?.invoke(samples) } }
-            // A fresh MixingAudioDevice starts on the earpiece and unmuted, so reapply whatever
-            // the caller last chose rather than silently reverting both. Mute especially: a
-            // reconnect that came back hot would be a privacy problem, and one that came back
-            // muted the wrong way (by disabling the track) would stop the RTP the platform
-            // needs to see before it considers the endpoint callable again.
-            mixing.setSpeakerphoneOn(speakerphoneEnabled)
-            mixing.setMicrophoneMute(!micEnabled)
-            this.mixingDevice = mixing
+        val pcMgr: PeerConnectionManagerInterface = existingPCMgr ?: createMedia(options)
 
-            Logger.info("Initializing peer connection manager...")
-            val newPCMgr = PeerConnectionManager(context, options, mixing.audioDeviceModule)
-            this.peerConnectionManager = newPCMgr
-            newPCMgr.setupPublishingPeerConnection()
-            newPCMgr.setupSubscribingPeerConnection()
-            pcMgr = newPCMgr
-        }
-
-        pcMgr.onStreamAvailable = { stream, mediaTypes, metadata ->
-            val rtcStream = RtcStream(
-                mediaStream = stream,
-                mediaTypes = mediaTypes,
-                from = metadata?.from,
-                fromType = metadata?.fromType,
-                autoAccepted = metadata?.autoAccepted,
-                tags = metadata?.tags
-            )
-            Logger.info("onStreamAvailable: ${rtcStream.streamId}")
-            onCallStreamAvailable(rtcStream.streamId)
-            safeCallback("onStreamAvailable") { onStreamAvailable?.invoke(rtcStream) }
-        }
-        pcMgr.onStreamUnavailable = { streamId ->
-            Logger.info("onStreamUnavailable: $streamId")
-            onCallStreamUnavailable(streamId)
-            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
-        }
-        pcMgr.onDtmfSent = { event -> safeCallback("onDtmfSent") { onDtmfSent?.invoke(event) } }
-        pcMgr.onSubscribingIceConnectionStateChange = { state ->
-            Logger.info("Subscribe ICE state changed: $state")
-            if (state == PeerConnection.IceConnectionState.DISCONNECTED ||
-                state == PeerConnection.IceConnectionState.FAILED
-            ) {
-                Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
-                hasActiveCall = false
-                safeCallback("onRemoteDisconnected") { onRemoteDisconnected?.invoke() }
-            }
-        }
+        wireMediaCallbacks(pcMgr)
 
         Logger.info("Sending setMediaPreferences...")
         val autoAccept = options?.autoAccept ?: true
@@ -421,6 +394,10 @@ class BandwidthRTC(
         // final diagnostics batch before closing the socket.
         signaling?.disconnect()
         signaling = null
+        for (stale in probeStaleSignaling) {
+            runCatching { stale.abort(emitCloseCode = null) }
+        }
+        probeStaleSignaling.clear()
         diagnosticsBatcher.stop()
 
         // 2. Clean up peer connections and the audio device they use
@@ -807,20 +784,265 @@ class BandwidthRTC(
         sig.declineStream()
     }
 
+    private fun createSignalingClient(): SignalingClientInterface =
+        signalingFactory?.invoke()
+            ?: SignalingClient(diagnostics = diagnosticsBatcher, uniqueId = uniqueId)
+
+    private fun createMedia(options: RtcOptions?): PeerConnectionManagerInterface {
+        mediaFactory?.also { factory ->
+            val created = factory(options)
+            this.peerConnectionManager = created
+            return created
+        }
+
+        Logger.info("Initializing mixing device...")
+        val mixing = MixingAudioDevice(context, options?.audioProcessing ?: AudioProcessingOptions())
+        mixing.onLocalAudioLevel = { samples -> safeCallback("onLocalAudioLevel") { onLocalAudioLevel?.invoke(samples) } }
+        mixing.onRemoteAudioLevel = { samples -> safeCallback("onRemoteAudioLevel") { onRemoteAudioLevel?.invoke(samples) } }
+        // A fresh MixingAudioDevice starts on the earpiece and unmuted, so reapply whatever
+        // the caller last chose rather than silently reverting both. Mute especially: a
+        // reconnect that came back hot would be a privacy problem, and one that came back
+        // muted the wrong way (by disabling the track) would stop the RTP the platform
+        // needs to see before it considers the endpoint callable again.
+        mixing.setSpeakerphoneOn(speakerphoneEnabled)
+        mixing.setMicrophoneMute(!micEnabled)
+        this.mixingDevice = mixing
+
+        Logger.info("Initializing peer connection manager...")
+        val newPCMgr = PeerConnectionManager(context, options, mixing.audioDeviceModule)
+        this.peerConnectionManager = newPCMgr
+        newPCMgr.setupPublishingPeerConnection()
+        newPCMgr.setupSubscribingPeerConnection()
+        return newPCMgr
+    }
+
+    private fun wireMediaCallbacks(pcMgr: PeerConnectionManagerInterface) {
+        pcMgr.onStreamAvailable = { stream, mediaTypes, metadata ->
+            val rtcStream = RtcStream(
+                mediaStream = stream,
+                mediaTypes = mediaTypes,
+                from = metadata?.from,
+                fromType = metadata?.fromType,
+                autoAccepted = metadata?.autoAccepted,
+                tags = metadata?.tags
+            )
+            Logger.info("onStreamAvailable: ${rtcStream.streamId}")
+            onCallStreamAvailable(rtcStream.streamId)
+            safeCallback("onStreamAvailable") { onStreamAvailable?.invoke(rtcStream) }
+        }
+        pcMgr.onStreamUnavailable = { streamId ->
+            Logger.info("onStreamUnavailable: $streamId")
+            onCallStreamUnavailable(streamId)
+            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+        }
+        pcMgr.onDtmfSent = { event -> safeCallback("onDtmfSent") { onDtmfSent?.invoke(event) } }
+        pcMgr.onSubscribingIceConnectionStateChange = { state ->
+            Logger.info("Subscribe ICE state changed: $state")
+            val keepActive = options?.resilience?.keepActiveCallOnIceDisconnect == true
+            if (state == PeerConnection.IceConnectionState.DISCONNECTED) {
+                if (keepActive) {
+                    Logger.info("Subscribe ICE disconnected - keeping active call (keepActiveCallOnIceDisconnect)")
+                } else {
+                    Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
+                    hasActiveCall = false
+                    safeCallback("onRemoteDisconnected") { onRemoteDisconnected?.invoke() }
+                }
+            } else if (state == PeerConnection.IceConnectionState.FAILED) {
+                if (keepActive) {
+                    Logger.info("Subscribe ICE failed - keeping active call for restart offers, notifying onRemoteDisconnected")
+                } else {
+                    Logger.info("Subscribe ICE disconnected/failed — remote side likely hung up, clearing active call")
+                    hasActiveCall = false
+                }
+                safeCallback("onRemoteDisconnected") { onRemoteDisconnected?.invoke() }
+            }
+        }
+    }
+
     /** Set the SDK log level. */
     fun setLogLevel(level: LogLevel) {
         Logger.level = level
     }
 
+    /**
+     * Probe-only: drop signaling locally without sending "leave" or emitting a "close" event.
+     * Remove before cutting the release AAR.
+     */
+    fun debugAbortSignaling() {
+        Logger.warn("[PROBE] debugAbortSignaling() called (signalingPresent=${signaling != null})")
+        signaling?.abort(emitCloseCode = null)
+    }
+
+    /**
+     * Probe-only: send one JSON-RPC `call("ping")` to verify whether the gateway replies for
+     * `client=android`, logging elapsed time or failure. Remove before cutting the release AAR.
+     */
+    suspend fun debugPingRpc(timeoutMs: Long = 5_000L): Boolean {
+        val sig = signaling
+        if (sig == null) {
+            Logger.warn("[PROBE] debugPingRpc() failed: no signaling client")
+            return false
+        }
+        val startMs = System.currentTimeMillis()
+        return try {
+            sig.pingRpc(timeoutMs)
+            val elapsedMs = System.currentTimeMillis() - startMs
+            Logger.info("[PROBE] debugPingRpc() succeeded in ${elapsedMs}ms")
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val elapsedMs = System.currentTimeMillis() - startMs
+            Logger.warn("[PROBE] debugPingRpc() failed after ${elapsedMs}ms: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Probe-only: open a replacement signaling connection using the same [uniqueId], optionally
+     * retrying with backoff up to [retryForMs], comparing `setMediaPreferences` offers, or
+     * rebuilding peer connections using upstream's releaseMedia + setup path.
+     * Remove before cutting the release AAR.
+     */
+    suspend fun debugProbeReconnect(
+        skipSetMediaPreferences: Boolean = false,
+        applyRebuild: Boolean = false,
+        retryForMs: Long = 0L,
+    ): Boolean {
+        val params = this.authParams
+        if (params == null) {
+            Logger.warn("[PROBE] debugProbeReconnect() failed: no authParams")
+            return false
+        }
+        val currentOptions = this.options
+        val oldSig = this.signaling
+        val startMs = System.currentTimeMillis()
+        val deadlineMs = startMs + maxOf(0L, retryForMs)
+        var backoffMs = PROBE_RECONNECT_INITIAL_DELAY_MS
+        var attempt = 0
+        var newSig: SignalingClientInterface? = null
+
+        Logger.info(
+            "[PROBE] debugProbeReconnect(skipSetMediaPreferences=$skipSetMediaPreferences, " +
+                "applyRebuild=$applyRebuild, retryForMs=$retryForMs, oldSigPresent=${oldSig != null})"
+        )
+
+        while (true) {
+            attempt++
+            val candidate = createSignalingClient()
+            this.signaling = candidate
+            registerEventHandlers(candidate)
+            try {
+                candidate.connect(authParams = params, options = currentOptions)
+                newSig = candidate
+                isConnected = true
+                if (oldSig != null && oldSig !== candidate) {
+                    probeStaleSignaling.add(oldSig)
+                }
+                val elapsedMs = System.currentTimeMillis() - startMs
+                Logger.info("[PROBE] debugProbeReconnect: upgrade 101 succeeded on attempt=$attempt in ${elapsedMs}ms")
+                break
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (this.signaling === candidate) this.signaling = oldSig
+                runCatching { candidate.abort(emitCloseCode = null) }
+                throw e
+            } catch (e: Exception) {
+                val statusLabel = when (e) {
+                    is BandwidthRTCError.RpcError -> e.code.toString()
+                    is BandwidthRTCError.InvalidToken -> "403"
+                    else -> e.javaClass.simpleName
+                }
+                if (this.signaling === candidate) this.signaling = oldSig
+                runCatching { candidate.abort(emitCloseCode = null) }
+                Logger.warn("[PROBE] debugProbeReconnect: attempt=$attempt failed (status=$statusLabel): ${e.message}")
+
+                val remainingMs = deadlineMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    Logger.error("[PROBE] debugProbeReconnect: exhausted retry window after $attempt attempt(s)")
+                    return false
+                }
+                delay(minOf(backoffMs, remainingMs))
+                backoffMs = minOf(backoffMs * 2, PROBE_RECONNECT_MAX_DELAY_MS)
+            }
+        }
+
+        val activeSig = newSig ?: return false
+        if (skipSetMediaPreferences) {
+            Logger.info("[PROBE] debugProbeReconnect: skipSetMediaPreferences=true, done")
+            return true
+        }
+
+        return try {
+            val oldPubSdp = peerConnectionManager?.remoteDescription(PeerConnectionType.PUBLISH)
+            val oldSubSdp = peerConnectionManager?.remoteDescription(PeerConnectionType.SUBSCRIBE)
+
+            if (!applyRebuild) {
+                val mediaResult = activeSig.setMediaPreferences(autoAccept = currentOptions?.autoAccept ?: true)
+                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.PUBLISH, oldPubSdp, mediaResult.publishSdpOffer?.sdpOffer)}")
+                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.SUBSCRIBE, oldSubSdp, mediaResult.subscribeSdpOffer?.sdpOffer)}")
+                return true
+            }
+
+            // Detach old PCM callbacks before releaseMedia() so closing old PCs cannot fire
+            // onStreamUnavailable and hang up the probe call.
+            peerConnectionManager?.also { oldPcMgr ->
+                oldPcMgr.onStreamUnavailable = null
+                oldPcMgr.onSubscribingIceConnectionStateChange = null
+                oldPcMgr.onStreamAvailable = null
+            }
+
+            subscribeMutex.withLock {
+                endInCallStatsTrace("probe reconnect rebuild")
+                releaseMedia()
+                val pcMgr = createMedia(currentOptions)
+                wireMediaCallbacks(pcMgr)
+
+                val mediaResult = activeSig.setMediaPreferences(autoAccept = currentOptions?.autoAccept ?: true)
+                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.PUBLISH, oldPubSdp, mediaResult.publishSdpOffer?.sdpOffer)}")
+                Logger.info("[PROBE] Offer comparison ${compareSdpOffers(PeerConnectionType.SUBSCRIBE, oldSubSdp, mediaResult.subscribeSdpOffer?.sdpOffer)}")
+
+                mediaResult.publishSdpOffer?.sdpOffer?.also { publishOffer ->
+                    publishMutex.withLock {
+                        val publishAnswer = pcMgr.answerInitialOffer(sdpOffer = publishOffer, pcType = PeerConnectionType.PUBLISH)
+                        activeSig.answerSdp(sdpAnswer = publishAnswer, peerType = "publish")
+                    }
+                }
+
+                mediaResult.subscribeSdpOffer?.sdpOffer?.also { subscribeOffer ->
+                    val subscribeAnswer = pcMgr.answerInitialOffer(sdpOffer = subscribeOffer, pcType = PeerConnectionType.SUBSCRIBE)
+                    activeSig.answerSdp(sdpAnswer = subscribeAnswer, peerType = "subscribe")
+                }
+            }
+
+            republishStreams()
+            Logger.info("[PROBE] debugProbeReconnect(applyRebuild=true) complete")
+            true
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Logger.error("[PROBE] debugProbeReconnect post-connect failed: ${e.message}")
+            false
+        }
+    }
+
     private fun registerEventHandlers(signaling: SignalingClientInterface) {
+        val ownerSig = signaling
         signaling.onEvent("sdpOffer") { data ->
+            if (this.signaling !== ownerSig) {
+                Logger.info("Ignoring sdpOffer from a replaced signaling client")
+                return@onEvent
+            }
             Logger.info("Signaling event: sdpOffer")
             scope.launch {
-                handleSdpOffer(data)
+                handleSdpOffer(data, ownerSig)
             }
         }
 
         signaling.onEvent("ready") { data ->
+            if (this.signaling !== ownerSig) {
+                Logger.info("Ignoring ready from a replaced signaling client")
+                return@onEvent
+            }
             Logger.info("Signaling event: ready")
             val metadata: ReadyMetadata = if (data.isEmpty()) {
                 ReadyMetadata()
@@ -848,7 +1070,14 @@ class BandwidthRTC(
             }
 
             val closeCode = data.toIntOrNull()
-            Logger.info("Signaling event: close (code=$closeCode)")
+            Logger.info("Signaling event: close (code=$closeCode, at=${System.currentTimeMillis()}ms)")
+            if (closeCode == CLOSE_CODE_ABNORMAL && options?.resilience?.keepMediaOnSignalingLoss == true) {
+                Logger.warn("WebSocket closed with 1006 - keeping media alive (keepMediaOnSignalingLoss)")
+                isConnected = false
+                this.signaling = null
+                return@onEvent
+            }
+
             Logger.warn("WebSocket closed")
             isConnected = false
             hasActiveCall = false
@@ -1016,13 +1245,8 @@ class BandwidthRTC(
      * restart on the publishing connection; anything else (including a missing peerType, for
      * older gateways) is the existing subscribe renegotiation.
      */
-    private suspend fun handleSdpOffer(data: String) {
+    private suspend fun handleSdpOffer(data: String, sourceSig: SignalingClientInterface) {
         Logger.debug("SDP offer received (${data.length} chars)")
-
-        if (!hasActiveCall) {
-            Logger.info("Ignoring SDP offer — no active call (post-hangup)")
-            return
-        }
 
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)
@@ -1032,35 +1256,69 @@ class BandwidthRTC(
             return
         }
 
-        if (notification.peerType == "publish") {
-            handlePublishSdpOffer(notification)
+        val pcType = if (notification.peerType == "publish") {
+            PeerConnectionType.PUBLISH
         } else {
-            handleSubscribeSdpOffer(notification)
+            PeerConnectionType.SUBSCRIBE
         }
-    }
+        val currentUfrag = extractIceUfrag(peerConnectionManager?.remoteDescription(pcType))
+        val incomingUfrag = extractIceUfrag(notification.sdpOffer)
+        val ufragChanged = if (currentUfrag != null && incomingUfrag != null) {
+            (currentUfrag != incomingUfrag).toString()
+        } else {
+            "unknown"
+        }
+        val msSinceIceDisconnected = peerConnectionManager?.lastIceDisconnectedAtMs(pcType)
+            ?.let { System.currentTimeMillis() - it }
+        val willDrop = !hasActiveCall
+        Logger.info(
+            "Gateway sdpOffer: peerType=$pcType, revision=${notification.sdpRevision}, " +
+                "ufragChanged=$ufragChanged, msSinceIceDisconnected=$msSinceIceDisconnected, dropped=$willDrop"
+        )
 
-    private suspend fun handleSubscribeSdpOffer(notification: SDPOfferNotification) {
-        val pcManager = peerConnectionManager
-        val sig = signaling
-        if (pcManager == null || sig == null) {
-            Logger.error("Subscribe SDP offer received but pcManager or signaling is null")
+        if (willDrop) {
+            Logger.info("Ignoring SDP offer — no active call (post-hangup)")
             return
         }
 
+        if (notification.peerType == "publish") {
+            handlePublishSdpOffer(notification, sourceSig)
+        } else {
+            handleSubscribeSdpOffer(notification, sourceSig)
+        }
+    }
+
+    private suspend fun handleSubscribeSdpOffer(
+        notification: SDPOfferNotification,
+        sourceSig: SignalingClientInterface,
+    ) {
         try {
-            Logger.debug("Subscribe SDP offer: revision=${notification.sdpRevision}, peerType=${notification.peerType}, endpointId=${notification.endpointId}")
+            subscribeMutex.withLock {
+                if (this.signaling !== sourceSig) {
+                    Logger.info("Ignoring subscribe SDP offer from replaced signaling client")
+                    return
+                }
+                val pcManager = peerConnectionManager
+                val sig = signaling
+                if (pcManager == null || sig == null) {
+                    Logger.error("Subscribe SDP offer received but pcManager or signaling is null")
+                    return
+                }
 
-            stashInCallStatsBeforeOffer(pcManager)
+                Logger.debug("Subscribe SDP offer: revision=${notification.sdpRevision}, peerType=${notification.peerType}, endpointId=${notification.endpointId}")
 
-            val answerSdp = pcManager.handleSubscribeSdpOffer(
-                sdpOffer = notification.sdpOffer,
-                sdpRevision = notification.sdpRevision,
-                metadata = notification.trackMetadata
-            )
+                stashInCallStatsBeforeOffer(pcManager)
 
-            sig.answerSdp(sdpAnswer = answerSdp, peerType = "subscribe")
+                val answerSdp = pcManager.handleSubscribeSdpOffer(
+                    sdpOffer = notification.sdpOffer,
+                    sdpRevision = notification.sdpRevision,
+                    metadata = notification.trackMetadata
+                )
 
-            Logger.debug("Subscribe SDP answer sent (revision=${notification.sdpRevision})")
+                sig.answerSdp(sdpAnswer = answerSdp, peerType = "subscribe")
+
+                Logger.debug("Subscribe SDP answer sent (revision=${notification.sdpRevision})")
+            }
         } catch (e: Exception) {
             Logger.error("Failed to handle subscribe SDP offer: ${e.message}")
         }
@@ -1071,16 +1329,23 @@ class BandwidthRTC(
      * for the publish side - this only answers what it sends, it never initiates one itself. Runs
      * under [publishMutex] so it can't interleave with publish()/unpublish()/republishStreams().
      */
-    private suspend fun handlePublishSdpOffer(notification: SDPOfferNotification) {
-        val pcManager = peerConnectionManager
-        val sig = signaling
-        if (pcManager == null || sig == null) {
-            Logger.error("Publish SDP offer received but pcManager or signaling is null")
-            return
-        }
-
+    private suspend fun handlePublishSdpOffer(
+        notification: SDPOfferNotification,
+        sourceSig: SignalingClientInterface,
+    ) {
         try {
             publishMutex.withLock {
+                if (this.signaling !== sourceSig) {
+                    Logger.info("Ignoring publish SDP offer from replaced signaling client")
+                    return
+                }
+                val pcManager = peerConnectionManager
+                val sig = signaling
+                if (pcManager == null || sig == null) {
+                    Logger.error("Publish SDP offer received but pcManager or signaling is null")
+                    return
+                }
+
                 Logger.debug("Publish SDP offer: revision=${notification.sdpRevision}, endpointId=${notification.endpointId}")
 
                 val answerSdp = pcManager.handlePublishSdpOffer(

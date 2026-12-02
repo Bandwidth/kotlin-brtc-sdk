@@ -31,6 +31,9 @@ interface PeerConnectionManagerInterface {
     ): String
     suspend fun handlePublishSdpOffer(sdpOffer: String, sdpRevision: Long?): String
 
+    fun remoteDescription(pcType: PeerConnectionType): String?
+    fun lastIceDisconnectedAtMs(pcType: PeerConnectionType): Long?
+
     fun sendDtmf(tone: String, duration: Int = 100, interToneGap: Int = 50)
     fun cleanup()
     fun getCallStats(
