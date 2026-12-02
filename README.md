@@ -78,9 +78,15 @@ class CallService(context: Context) {
             Log.d("App", "Connected — endpointId: ${metadata.endpointId}")
         }
 
-        // Called if the remote side disconnects
-        brtc.onRemoteDisconnected = {
-            Log.d("App", "Remote side disconnected")
+        // Called when a remote stream came back through a session recovery: same object, new track
+        brtc.onStreamRecovered = { event ->
+            Log.d("App", "Remote stream recovered: ${event.streamId}")
+        }
+
+        // Called with terminal = true when the session is over, false when it stays up
+        brtc.onError = { error ->
+            val terminal = (error as? BandwidthRTCError)?.terminal ?: true
+            Log.w("App", "BRTC error (terminal=$terminal): ${error.message}")
         }
 
         // Connect and publish local microphone audio
@@ -114,30 +120,41 @@ val brtc = BandwidthRTC(context: Context, logLevel: LogLevel = LogLevel.WARN)
 | `onReady` | `((ReadyMetadata) -> Unit)?` | Gateway signals the endpoint is ready |
 | `onStreamAvailable` | `((RtcStream) -> Unit)?` | A remote participant begins streaming |
 | `onStreamUnavailable` | `((String) -> Unit)?` | A remote participant stops streaming (stream ID passed) |
-| `onRemoteDisconnected` | `(() -> Unit)?` | Subscribe ICE disconnected or failed |
+| `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered. Use `onStreamUnavailable` and `onError` |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 remote playout samples (for visualization) |
-| `onError` | `((Throwable) -> Unit)?` | Session is over: it could not be recovered and the one fresh connection failed, or a reserved close code (4401, 4409) was received |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered and the one fresh connection failed, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
 | `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
 
 ### Session recovery
 
-Any loss of the gateway connection the application did not ask for (a close with any code, a socket
-that died with no close frame, or a change of the device's default network) starts a recovery
-instead of ending the session:
+Any loss of the gateway connection the application did not ask for (a close with any code other
+than 4401/4409, a socket that died or errored with no close frame, a ping with no reply, no gateway
+heartbeat for `RtcOptions.heartbeatTimeoutMs` after the first one, a peer connection that failed, or
+a new default network becoming available) starts a recovery instead of ending the session:
 
 - One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
-  as the first request. New attempts start for `RtcOptions.recoveryWindowMs` (default 20 s), with
-  `RtcOptions.recoveryAttemptIntervalMs` (default 1 s) between a failed attempt and the next.
-- The peer connections are rebuilt; the media factory, the audio device and the captured
-  microphone tracks are kept. A remote stream that survives keeps its `RtcStream` object and gets
-  `onStreamRecovered`, not a second `onStreamAvailable`. A stream whose call ended during the
-  outage gets `onStreamUnavailable`.
-- Actions issued during a recovery (`publish`, `unpublish`, `hangupConnection`,
-  `requestOutboundConnection`, `acceptStream`, `declineStream`, `sendDtmf`) are delivered once the
-  session is back. `disconnect()` stops local media at once and leaves once the session is back.
+  as the first request. N counts every recovery connect of the session and never restarts within
+  it. New attempts start for `RtcOptions.recoveryWindowMs` (default 20 s, measured on elapsed real
+  time, so time the app spent suspended counts), with `RtcOptions.recoveryAttemptIntervalMs`
+  (default 1 s) between a failed attempt and the next.
+- The peer connections are rebuilt, and an attempt is complete once both are connected; the media
+  factory, the audio device and the captured microphone tracks are kept. The old subscribing
+  connection keeps playing until the new one has delivered its tracks. A remote stream that
+  survives keeps its `RtcStream` object, whose new track is attached before the old one is removed,
+  and gets one `onStreamRecovered`, never a second `onStreamAvailable`. A stream whose call ended
+  during the outage gets `onStreamUnavailable`. `onReady` does not fire again.
+- Actions issued during a recovery stay held through failed attempts. After a recovery they are all
+  delivered. After the fresh connection, `publish` and `requestOutboundConnection` are delivered
+  and the actions bound to a call of the old session (`hangupConnection`, `acceptStream`,
+  `declineStream`, `sendDtmf`) are rejected with `NotConnected`. `unpublish` releases the stream's
+  media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
+  starts nothing new: it returns when the session is back and throws if it ends.
 - If the session cannot be recovered, the SDK reports its call streams ended and makes one fresh
-  connection itself. If that fails, `onError` fires once.
+  connection itself, bounded by the window value. If that fails, each remaining call stream gets
+  `onStreamUnavailable`, then `onError` fires once with `terminal = true`. If published streams
+  cannot be offered again once the session is back, `onError` fires with `terminal = false` and the
+  session stays up.
 
 #### Methods
 

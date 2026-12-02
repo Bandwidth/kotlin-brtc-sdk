@@ -62,6 +62,12 @@ internal class SignalingClient(
 
     internal var rpcReplyTimeoutMs: Long = RPC_REPLY_TIMEOUT_MS
 
+    // Overridable so tests need not wait a minute
+    internal var pingIntervalMs: Long = PING_INTERVAL_MS
+
+    // Overridable so tests can run the ping and diagnostics loops on virtual time
+    internal var dispatcher: CoroutineDispatcher = Dispatchers.IO
+
     var isConnected = false
         private set
 
@@ -90,7 +96,7 @@ internal class SignalingClient(
         val ws = webSocketFactory()
         this.webSocket = ws
 
-        scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        scope = CoroutineScope(dispatcher + SupervisorJob())
 
         // Cancellable so a recovery attempt whose socket never opens can be abandoned when the
         // recovery window ends; the socket being opened is closed with it.
@@ -265,7 +271,19 @@ internal class SignalingClient(
         call("declineStream", params)
     }
 
-    private suspend fun call(method: String, params: JsonElement): JsonElement? {
+    private suspend fun call(method: String, params: JsonElement): JsonElement? =
+        try {
+            callOrTimeOut(method, params)
+        } catch (e: ReplyTimeout) {
+            // Reported as an ordinary failure: a timeout is a failed request, not a cancellation of
+            // the caller
+            throw BandwidthRTCError.SignalingError("No reply to $method within ${rpcReplyTimeoutMs}ms")
+        }
+
+    /** A request that got no reply within [rpcReplyTimeoutMs]. */
+    private class ReplyTimeout : Exception()
+
+    private suspend fun callOrTimeOut(method: String, params: JsonElement): JsonElement? {
         val ws = webSocket
         if (ws == null || !isConnected) {
             log.error("Cannot call RPC method '$method': Not connected")
@@ -294,10 +312,8 @@ internal class SignalingClient(
                 }
             }
         } catch (e: TimeoutCancellationException) {
-            // Rethrown as an ordinary failure: a timeout is a failed request, not a cancellation
-            // of the caller
             log.error("No reply to RPC '$method' (id=$id) within ${rpcReplyTimeoutMs}ms")
-            throw BandwidthRTCError.SignalingError("No reply to $method within ${rpcReplyTimeoutMs}ms")
+            throw ReplyTimeout()
         }
     }
 
@@ -423,12 +439,34 @@ internal class SignalingClient(
         }
     }
 
+    /**
+     * Pings the gateway as a request that expects a reply. A socket can look open long after the
+     * path behind it died (a NAT or load balancer that dropped it silently); no reply within the
+     * request timeout means the connection is lost, and it is reported like a socket that closed
+     * with no close frame. Matches the JavaScript SDK.
+     */
     private fun startPingLoop() {
+        val ws = webSocket
         pingJob = scope?.launch {
             while (isActive) {
-                delay(PING_INTERVAL_MS)
+                delay(pingIntervalMs)
                 log.debug("Sending periodic ping...")
-                sendNotification("ping", json.encodeToJsonElement(EmptyParams()))
+                try {
+                    callOrTimeOut("ping", json.encodeToJsonElement(EmptyParams()))
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ReplyTimeout) {
+                    if (webSocket === ws && isConnected) {
+                        log.warn("No reply to ping within ${rpcReplyTimeoutMs}ms - the connection is lost")
+                        handleDisconnect(CLOSE_CODE_ABNORMAL)
+                        ws?.close()
+                    }
+                    return@launch
+                } catch (e: Exception) {
+                    // An error reply still proves the gateway is there; a closed socket is reported
+                    // by its own close event
+                    log.debug("Ping failed: ${e.message}")
+                }
             }
         }
     }

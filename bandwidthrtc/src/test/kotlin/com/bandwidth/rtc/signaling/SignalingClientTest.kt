@@ -4,6 +4,11 @@ import com.bandwidth.rtc.signaling.rpc.*
 import com.bandwidth.rtc.types.*
 import io.mockk.*
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.encodeToJsonElement
@@ -747,6 +752,66 @@ class SignalingClientTest {
         capturedListener.get()?.onClosed(1001, "going away")
 
         assertEquals("1001", receivedCode)
+    }
+
+    @Test
+    fun `R-08 a ping with no reply within the reply timeout is a lost connection`() = runTest {
+        client.dispatcher = StandardTestDispatcher(testScheduler)
+        client.pingIntervalMs = 60_000
+        client.rpcReplyTimeoutMs = 45_000
+        val sent = mutableListOf<String>()
+        every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
+        client.connect(authParams, defaultOptions)
+        val closeCodes = mutableListOf<String>()
+        client.onEvent("close") { closeCodes.add(it) }
+        try {
+            advanceTimeBy(60_001)
+            val ping = sent.map { json.parseToJsonElement(it).jsonObject }.single { it["method"]?.jsonPrimitive?.content == "ping" }
+            assertNotNull("the ping is a request that expects a reply", ping["id"])
+
+            advanceTimeBy(44_998)
+            assertTrue(closeCodes.isEmpty())
+            advanceTimeBy(2)
+
+            assertEquals(listOf("1006"), closeCodes)
+            assertFalse(client.isConnected)
+        } finally {
+            // Stops the ping loop, which would otherwise keep the test scheduler busy forever
+            client.closeWithoutLeave()
+        }
+    }
+
+    @Test
+    fun `R-08 an answered ping keeps the connection`() = runTest {
+        client.dispatcher = StandardTestDispatcher(testScheduler)
+        client.pingIntervalMs = 60_000
+        client.rpcReplyTimeoutMs = 45_000
+        respondTo("ping", """{"status":"ok","message":"pong"}""")
+        client.connect(authParams, defaultOptions)
+        val closeCodes = mutableListOf<String>()
+        client.onEvent("close") { closeCodes.add(it) }
+        try {
+            advanceTimeBy(3 * 60_000 + 1)
+
+            assertTrue(closeCodes.isEmpty())
+            assertTrue(client.isConnected)
+        } finally {
+            client.closeWithoutLeave()
+        }
+    }
+
+    @Test
+    fun `R-35 a request in flight when the socket is closed without a leave fails and is not sent again`() = runTest {
+        val sent = mutableListOf<String>()
+        every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
+        client.connect(authParams, defaultOptions)
+
+        val outbound = async { runCatching { client.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) } }
+        testScheduler.runCurrent()
+        client.closeWithoutLeave()
+
+        assertTrue(outbound.await().exceptionOrNull() is BandwidthRTCError.WebSocketDisconnected)
+        assertEquals(1, sent.count { it.contains("requestOutboundConnection") })
     }
 
     @Test

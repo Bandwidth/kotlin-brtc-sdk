@@ -3,6 +3,7 @@ package com.bandwidth.rtc
 import android.content.Context
 import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.signaling.rpc.OfferSdpResult
+import com.bandwidth.rtc.signaling.rpc.SdpOffer
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.LogSink
@@ -259,16 +260,15 @@ class BandwidthRTCInCallStatsTraceTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream("local-1")
         every { mockPCManager.republishLocalStream(any(), any()) } returns mockStream("local-1")
         // The session is not recovered; the fresh connection sees the call's track arrive, then
-        // fails while republishing
+        // fails before it is established. (A failed republish no longer ends it: R-28.)
         var setupCalls = 0
         coEvery { mockSignaling.setMediaPreferences() } coAnswers {
             if (++setupCalls == 2) {
                 callStreamStarts("call-1")
+                coEvery { mockSignaling.answerSdp(any(), any()) } throws RuntimeException("answer failed")
             }
-            SetMediaPreferencesResult()
+            SetMediaPreferencesResult(subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer"))
         }
-        coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer") andThenThrows
-            RuntimeException("offer failed") andThen OfferSdpResult("answer")
         brtc.connect(authParams)
         brtc.publish(audio = true)
 

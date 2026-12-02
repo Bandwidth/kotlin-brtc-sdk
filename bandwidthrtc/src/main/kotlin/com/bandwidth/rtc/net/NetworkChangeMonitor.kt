@@ -5,9 +5,12 @@ import android.net.ConnectivityManager
 import android.net.Network
 import com.bandwidth.rtc.util.Logger
 
-/** Reports a change of the device's default network: a handover, or the network going away. */
+/**
+ * Reports a new default network becoming available: a handover, or a network coming back. A
+ * network going away is not reported; the loss of the connection itself is (G6 O-7).
+ */
 internal interface NetworkChangeMonitor {
-    /** [onChange] is called with a short description each time the default network changes. */
+    /** [onChange] is called with a short description each time a new default network is available. */
     fun start(onChange: (String) -> Unit)
     fun stop()
 }
@@ -47,9 +50,11 @@ internal class AndroidNetworkChangeMonitor(private val context: Context) : Netwo
             }
 
             override fun onLost(network: Network) {
+                // Only remembered: with no network there is nothing to recover onto yet, and the
+                // socket's own failure reports the lost connection. The next network to become
+                // available is reported above.
                 if (network == current) {
                     current = null
-                    onChange("default network lost")
                 }
             }
         }

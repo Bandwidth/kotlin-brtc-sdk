@@ -110,6 +110,7 @@ class BandwidthRTCSessionRecoveryTest {
             val b = BandwidthRTC(context = ctx, signaling = s, peerConnectionManager = p, scope = this)
             b.callStatsTraceIntervalMs = 0
             b.networkMonitor = FakeNetworkMonitor()
+            b.clock = { testScheduler.currentTime }
             b.connect(authParams)
 
             h["close"]?.invoke(code)
@@ -147,6 +148,7 @@ class BandwidthRTCSessionRecoveryTest {
             val b = BandwidthRTC(context = ctx, signaling = s, peerConnectionManager = p, scope = this)
             b.callStatsTraceIntervalMs = 0
             b.networkMonitor = FakeNetworkMonitor()
+            b.clock = { testScheduler.currentTime }
             b.connect(authParams)
             var reported: Throwable? = null
             b.onError = { reported = it }
@@ -799,14 +801,453 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     // -------------------------------------------------------------------------
+    // G6 / G6a: attempt count, ready, the fresh connection's bound, wall clock
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R-50 R-92 the recover count runs on across losses and starts again only after a fresh connection`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val params = mutableListOf<RecoverSessionParams>()
+        coEvery { sig.recoverSession(capture(params)) } returns recovered
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+        coVerify(exactly = 1) { sig.connect(authParams, null, 2) }
+        assertEquals(listOf(1, 2), params.map { it.attempt })
+
+        // The third loss cannot be recovered: REC(3), then the fresh connection, a new session
+        coEvery { sig.recoverSession(capture(params)) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        coVerify(exactly = 1) { sig.connect(authParams, null, 3) }
+        coVerify(exactly = 2) { sig.connect(authParams, null, null) }
+
+        // The new session counts from 1 again
+        coEvery { sig.recoverSession(capture(params)) } returns recovered
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        coVerify(exactly = 2) { sig.connect(authParams, null, 1) }
+        assertEquals(listOf(1, 2, 3, 1), params.map { it.attempt })
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-92 connect() after a disconnect starts the recover count again`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        brtc.disconnect()
+
+        brtc.connect(authParams)
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        coVerify(exactly = 2) { sig.connect(authParams, null, 1) }
+        coVerify(exactly = 0) { sig.connect(authParams, null, 2) }
+    }
+
+    @Test
+    fun `R-20 a gateway ready on a recovery socket is not forwarded to the application`() = runTest {
+        val brtc = buildBrtc(this)
+        var readyCount = 0
+        brtc.onReady = { readyCount++ }
+        brtc.connect(authParams)
+        assertEquals(1, readyCount)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        // The gateway announces ready once the rebuilt peers connect
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1"}""")
+        advanceUntilIdle()
+
+        assertEquals("ready fires 0 times on a recovered session", 1, readyCount)
+    }
+
+    @Test
+    fun `R-56 R-96 a fresh connection whose socket has not opened within the window ends the session`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        coEvery { sig.connect(any(), any(), null) } coAnswers { awaitCancellation() }
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        coVerify(exactly = 1) { sig.connect(authParams, null, null) }
+
+        advanceTimeBy(19_999)
+        runCurrent()
+        assertTrue(reported.isEmpty())
+
+        advanceTimeBy(1)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, reported.size)
+        val error = reported.single() as BandwidthRTCError
+        assertTrue(error.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, error.errorCode)
+        assertFalse(brtc.isConnected)
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+    }
+
+    @Test
+    fun `R-85 a window that ended while the app was suspended goes straight to the fresh connection`() = runTest {
+        val brtc = buildBrtc(this)
+        val unavailable = mutableListOf<String>()
+        brtc.onStreamUnavailable = { unavailable.add(it) }
+        brtc.connect(authParams)
+        streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("offline")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        coVerify(exactly = 1) { sig.connect(any(), any(), 1) }
+
+        // The process is frozen for 25 s: elapsed real time moves on, coroutine time does not
+        suspendedMs = 25_000
+        advanceTimeBy(1_000)
+        runCurrent()
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
+        coVerify(exactly = 1) { sig.connect(authParams, null, null) }
+        assertEquals("streams are reported ended before the fresh connection", listOf("call-1"), unavailable)
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-84 heartbeat silence is judged on elapsed real time after a suspension`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        heartbeat.captured()
+
+        // Frozen for 11 s between two ticks of coroutine time
+        suspendedMs = 11_000
+        advanceTimeBy(1_000)
+        runCurrent()
+
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+    }
+
+    // -------------------------------------------------------------------------
+    // Errors: republish after the session is back, and the terminal flag
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R-28 R-96 a republish that fails after a recovery is one non-terminal error and the session stays up`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        val reported = mutableListOf<Throwable>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        brtc.onError = { reported.add(it) }
+        brtc.onStreamRecovered = { recoveredEvents.add(it) }
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        streamAvailable.captured(liveStream("call-1", "t-old"), listOf(MediaType.AUDIO), null)
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t-new"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        coEvery { sig.offerSdp(any(), "publish") } throws BandwidthRTCError.SignalingError("offer rejected")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(1, recoveredEvents.size)
+        assertEquals(1, reported.size)
+        val error = reported.single() as BandwidthRTCError
+        assertFalse(error.terminal)
+        assertEquals(BandwidthRTCErrorCode.REPUBLISH_FAILED, error.errorCode)
+        // Not a failed attempt: no second recovery connect, no fresh connection
+        coVerify(exactly = 1) { sig.offerSdp(any(), "publish") }
+        coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
+        coVerify(exactly = 0) { sig.connect(any(), any(), null) }
+    }
+
+    @Test
+    fun `R-28 R-96 a republish that fails after the fresh connection is one non-terminal error and the session stays up`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        coEvery { sig.offerSdp(any(), "publish") } throws BandwidthRTCError.SignalingError("offer rejected")
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(1, reported.size)
+        val error = reported.single() as BandwidthRTCError
+        assertFalse(error.terminal)
+        assertEquals(BandwidthRTCErrorCode.REPUBLISH_FAILED, error.errorCode)
+    }
+
+    @Test
+    fun `R-05 R-06 R-96 a reserved close code reports each call stream ended, then one terminal error`() = runTest {
+        for (code in listOf("4401", "4409")) {
+            val brtc = buildBrtc(this)
+            val events = mutableListOf<String>()
+            var error: Throwable? = null
+            brtc.onStreamUnavailable = { events.add("unavailable $it") }
+            brtc.onError = {
+                events.add("error")
+                error = it
+            }
+            brtc.connect(authParams)
+            streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+
+            handlers["close"]?.invoke(code)
+            advanceUntilIdle()
+
+            assertEquals("code $code", listOf("unavailable call-1", "error"), events)
+            val e = error as BandwidthRTCError
+            assertTrue(e.terminal)
+            assertEquals(BandwidthRTCErrorCode.CONNECTION_CLOSED, e.errorCode)
+            assertFalse(brtc.isConnected)
+        }
+    }
+
+    @Test
+    fun `R-55 R-82 R-96 offline past the window ends the streams, makes one fresh connection, then one terminal error`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        val reported = mutableListOf<Throwable>()
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onError = {
+            events.add("error")
+            reported.add(it)
+        }
+        brtc.connect(authParams)
+        streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("offline")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1", "error"), events)
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        val error = reported.single() as BandwidthRTCError
+        assertTrue(error.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, error.errorCode)
+        assertFalse(brtc.isConnected)
+    }
+
+    // -------------------------------------------------------------------------
+    // G6a: what happens to actions queued during a recovery
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R-73 queued call-bound actions are rejected after the fresh connection and never sent`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val hangup = async { runCatching { brtc.hangupConnection("x", EndpointType.CALL_ID) } }
+        val accept = async { runCatching { brtc.acceptStream() } }
+        val decline = async { runCatching { brtc.declineStream() } }
+        brtc.sendDtmf("5")
+        runCurrent()
+
+        advanceUntilIdle()
+
+        assertTrue("the fresh connection succeeded", brtc.isConnected)
+        assertTrue(hangup.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        assertTrue(accept.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        assertTrue(decline.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        coVerify(exactly = 0) { sig.hangupConnection(any(), any()) }
+        coVerify(exactly = 0) { sig.acceptStream() }
+        coVerify(exactly = 0) { sig.declineStream() }
+        verify(exactly = 0) { pcm.sendDtmf(any(), any(), any()) }
+    }
+
+    @Test
+    fun `R-68 queued session-level actions are delivered once to the new session after the fresh connection`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        coEvery { sig.requestOutboundConnection(any(), any()) } returns OutboundConnectionResult(accepted = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val outbound = async { brtc.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) }
+        val published = async { brtc.publish(audio = true) }
+        runCurrent()
+        coVerify(exactly = 0) { sig.requestOutboundConnection(any(), any()) }
+
+        advanceUntilIdle()
+
+        assertTrue(outbound.await().accepted)
+        assertEquals("local-1", published.await().streamId)
+        coVerify(exactly = 1) { sig.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) }
+        coVerifyOrder {
+            sig.connect(authParams, null, null)
+            sig.requestOutboundConnection(any(), any())
+        }
+    }
+
+    @Test
+    fun `R-69 every queued action is rejected when the session ends for good`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("offline")
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val hangup = async { runCatching { brtc.hangupConnection("x", EndpointType.CALL_ID) } }
+        val published = async { runCatching { brtc.publish(audio = true) } }
+        val outbound = async { runCatching { brtc.requestOutboundConnection("x", EndpointType.CALL_ID) } }
+        brtc.sendDtmf("5")
+
+        advanceUntilIdle()
+
+        assertTrue(hangup.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        assertTrue(published.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        assertTrue(outbound.await().exceptionOrNull() is BandwidthRTCError.NotConnected)
+        verify(exactly = 0) { pcm.sendDtmf(any(), any(), any()) }
+        verify(exactly = 0) { pcm.addLocalTracks(any()) }
+    }
+
+    @Test
+    fun `R-74 R-49 a queued action stays queued through a rebuild that fails and is delivered after the next attempt`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            waits++
+            if (waits == 1) {
+                throw BandwidthRTCError.ConnectionFailed("peers did not connect")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val hangup = async { brtc.hangupConnection("x", EndpointType.CALL_ID) }
+        brtc.sendDtmf("7")
+        runCurrent()
+
+        advanceUntilIdle()
+
+        assertEquals("ok", hangup.await().result)
+        coVerify(exactly = 1) { sig.connect(authParams, null, 2) }
+        coVerify(exactly = 1) { sig.hangupConnection("x", EndpointType.CALL_ID) }
+        verify(exactly = 1) { pcm.sendDtmf("7", 100, 50) }
+        coVerifyOrder {
+            sig.connect(authParams, null, 2)
+            sig.hangupConnection(any(), any())
+        }
+    }
+
+    @Test
+    fun `R-36 an outbound request made during the recovery is sent once the session is back`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+        coEvery { sig.requestOutboundConnection(any(), any()) } returns OutboundConnectionResult(accepted = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val outbound = async { brtc.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) }
+        runCurrent()
+        coVerify(exactly = 0) { sig.requestOutboundConnection(any(), any()) }
+
+        advanceUntilIdle()
+
+        assertTrue(outbound.await().accepted)
+        coVerify(exactly = 1) { sig.requestOutboundConnection(any(), any()) }
+        coVerifyOrder {
+            sig.recoverSession(any())
+            sig.requestOutboundConnection(any(), any())
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // G6a O-6: connect() while recovering
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R-71 connect() during a recovery starts nothing and returns when the session is back`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val second = async { runCatching { brtc.connect(authParams) } }
+        runCurrent()
+        assertFalse("connect() waits for the recovery", second.isCompleted)
+
+        advanceUntilIdle()
+
+        assertNull(second.await().exceptionOrNull())
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+    }
+
+    @Test
+    fun `R-71 connect() during a recovery that ends for good fails with the terminal error`() = runTest {
+        val brtc = buildBrtc(this)
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("offline")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val second = async { runCatching { brtc.connect(authParams) } }
+
+        advanceUntilIdle()
+
+        val error = second.await().exceptionOrNull() as BandwidthRTCError
+        assertTrue(error.terminal)
+        assertSame(reported.single(), error)
+        // Only the recovery's own fresh connection: the second connect() made none of its own
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
-    private fun buildBrtc(scope: CoroutineScope): BandwidthRTC =
+    /** How far elapsed real time has run ahead of coroutine time, as while the process is frozen. */
+    private var suspendedMs = 0L
+
+    private fun buildBrtc(scope: TestScope): BandwidthRTC =
         BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = scope).also {
             it.callStatsTraceIntervalMs = 0
             it.inCallStatsTraceIntervalMs = 0
             it.networkMonitor = network
+            it.clock = { scope.testScheduler.currentTime + suspendedMs }
         }
 
     private fun mockStream(id: String, trackIds: List<String> = emptyList()): MediaStream = mockMediaStream(id, trackIds)

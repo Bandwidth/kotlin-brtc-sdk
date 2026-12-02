@@ -1,6 +1,7 @@
 package com.bandwidth.rtc
 
 import android.content.Context
+import android.os.SystemClock
 import com.bandwidth.rtc.media.MixingAudioDevice
 import com.bandwidth.rtc.media.RemoteStreamRegistry
 import com.bandwidth.rtc.net.AndroidNetworkChangeMonitor
@@ -64,6 +65,11 @@ private const val CALL_STATS_READ_TIMEOUT_MS = 2_000L
 // recovery would only be refused the same way. Every other close is recovered.
 private val TERMINAL_CLOSE_CODES = setOf(4401, 4409)
 
+// How often a wait on the wall clock (the recovery window, the fresh connection's bound, the
+// heartbeat watchdog) looks at it: the most a deadline that passed while the process was frozen
+// can be noticed late once it resumes.
+private const val WALL_CLOCK_TICK_MS = 500L
+
 /**
  * Main entry point for the Bandwidth BRTC SDK.
  *
@@ -107,10 +113,16 @@ class BandwidthRTC(
     var onDtmfSent: ((DtmfSentEvent) -> Unit)? = null
 
     /**
-     * Called when the session fails in a way the SDK cannot recover from on its own - reconnect
-     * attempts exhausted, a handshake rejection that will not resolve on retry, or a failure to
-     * republish local media after reconnecting. The session is not usable until [connect] succeeds
-     * again, so applications should surface this rather than keep showing a connected state.
+     * Called with a [BandwidthRTCError] whose [BandwidthRTCError.terminal] says whether the session
+     * is over and whose [BandwidthRTCError.errorCode] says why (both provisional).
+     *
+     * Terminal: the session could not be recovered and the one fresh connection failed, or the
+     * gateway closed it with a reserved code. Each call stream is reported to [onStreamUnavailable]
+     * first. The session is not usable until [connect] succeeds again, so applications should
+     * surface this rather than keep showing a connected state.
+     *
+     * Not terminal: published streams could not be offered again after the session came back. The
+     * session stays up.
      */
     var onError: ((Throwable) -> Unit)? = null
 
@@ -166,18 +178,28 @@ class BandwidthRTC(
          * The remote track ids each stream's object held when the connection was lost: the tracks
          * the application last saw, which a recovered event maps from whichever attempt succeeds.
          */
-        val trackIdsAtLoss: Map<String, List<String>>
+        val trackIdsAtLoss: Map<String, List<String>>,
+        /** When new attempts stop starting, on [clock]: the window measured from the loss. */
+        val windowDeadline: Long
     ) {
         lateinit var job: Job
 
         /** Completed when the window for starting new attempts has ended. */
         val windowEnded = CompletableDeferred<Unit>()
 
-        val windowExpired: Boolean
-            get() = windowEnded.isCompleted
+        /** How the recovery ended; actions the application issued meanwhile are settled by it. */
+        val outcome = CompletableDeferred<RecoveryOutcome>()
 
-        /** True once the session is usable again, false if it will not be. */
-        val outcome = CompletableDeferred<Boolean>()
+        /** The error the session ended with, when [outcome] is FAILED because the session is over. */
+        @Volatile
+        var terminalError: BandwidthRTCError? = null
+
+        /**
+         * Completed when the current attempt's connection is lost: its socket closed or failed, or
+         * one of its new peer connections failed. Replaced for each attempt.
+         */
+        @Volatile
+        var attemptLost = CompletableDeferred<String>()
 
         /** Completed when the application calls disconnect() while this recovery runs. */
         val leaveRequested = CompletableDeferred<Unit>()
@@ -203,7 +225,10 @@ class BandwidthRTC(
         @Volatile
         var terminalCloseCode: Int? = null
 
-        /** DTMF the application sent during the recovery, delivered once the session is back. */
+        /**
+         * DTMF the application sent during the recovery: played once the session is back by
+         * recovery, dropped otherwise, because it belonged to a call on the old session.
+         */
         val pendingDtmf = CopyOnWriteArrayList<() -> Unit>()
 
         /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
@@ -216,6 +241,24 @@ class BandwidthRTC(
      */
     private class CannotRecoverException(reason: String) : Exception(reason)
 
+    /** The current attempt's connection was lost: a failed attempt, like any other (G6 O-3). */
+    private class AttemptLostException(reason: String) : Exception(reason)
+
+    /**
+     * How a recovery ended (G6a). Actions held during it are settled by this: all delivered after
+     * RECOVERED; after FRESH, session-level ones (publish, outbound request) are delivered and
+     * call-bound ones (hang-up, accept, decline, DTMF) rejected, because their call ended with the
+     * old session; all rejected after FAILED.
+     */
+    private enum class RecoveryOutcome { RECOVERED, FRESH, FAILED }
+
+    /**
+     * Counts recovery connects across the whole session: `recover=N` and `recoverSession.attempt`
+     * rise on every attempt over every loss and never restart. A new session (connect(), or the
+     * fresh connection a failed recovery makes) starts again at 1 (G6 O-4, the user's decision).
+     */
+    private var recoverAttemptCount = 0
+
     /** The stream objects handed to the application, by gateway stream id. See [RemoteStreamRegistry]. */
     private val remoteStreams = RemoteStreamRegistry()
 
@@ -225,6 +268,14 @@ class BandwidthRTC(
 
     // Overridable so tests can drive network changes without Android's ConnectivityManager
     internal var networkMonitor: NetworkChangeMonitor? = null
+
+    /**
+     * The clock the recovery window, the fresh connection's bound and the heartbeat watchdog are
+     * judged by. Elapsed real time keeps counting while the device sleeps and the process is frozen,
+     * unlike a coroutine delay, so a window that ended while the app was suspended is seen as ended
+     * when it resumes (G6 O-8). Overridable so tests can run it on the scheduler's virtual time.
+     */
+    internal var clock: () -> Long = { SystemClock.elapsedRealtime() }
 
     private var callStatsTraceJob: Job? = null
 
@@ -320,21 +371,40 @@ class BandwidthRTC(
         scope?.let { this.scope = it }
     }
 
-    /** Connect to the BRTC platform using a JWT endpoint token. */
+    /**
+     * Connect to the BRTC platform using a JWT endpoint token.
+     *
+     * Called while the session is recovering, this starts nothing new (G6a O-6): it returns once
+     * the session is back, by recovery or by the fresh connection, and throws the terminal error
+     * if the session ends instead. [authParams] and [options] are then not used.
+     */
     suspend fun connect(authParams: RtcAuthParams, options: RtcOptions? = null) {
         Logger.info("BandwidthRTC connect() called")
+        val ongoing = recovery
+        if (ongoing != null && !ongoing.leaveRequested.isCompleted) {
+            Logger.info("connect() during a recovery - waiting for its outcome instead of starting a new session")
+            val outcome = select {
+                ongoing.outcome.onAwait { it }
+                ongoing.leaveRequested.onAwait { RecoveryOutcome.FAILED }
+            }
+            if (outcome == RecoveryOutcome.FAILED) {
+                throw ongoing.terminalError ?: BandwidthRTCError.NotConnected()
+            }
+            return
+        }
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
 
-        // A recovery of the previous session may still be running in the background - stop and
-        // wait for it before starting a new session, or its attempt could finish after this one
-        // and stomp the signaling/peerConnectionManager fields with a session this call never
-        // asked for. Its retained streams belong to that session too.
+        // A recovery the application already asked to leave may still be running in the
+        // background - stop and wait for it before starting a new session, or its attempt could
+        // finish after this one and stomp the signaling/peerConnectionManager fields with a
+        // session this call never asked for. Its retained streams belong to that session too.
         recovery?.let { previous ->
             previous.job.cancelAndJoin()
             // Actions still waiting on that recovery are turned away rather than left hanging
-            previous.outcome.complete(false)
+            previous.outcome.complete(RecoveryOutcome.FAILED)
         }
         recovery = null
+        recoverAttemptCount = 0
         publishRecords.clear()
         remoteStreams.clear()
 
@@ -362,6 +432,10 @@ class BandwidthRTC(
             // reuses that dead client, which immediately throws AlreadyConnected.
             Logger.error("connect() failed, tearing down partial session: ${e.message}")
             cleanupSession()
+            if (e is BandwidthRTCError) {
+                e.terminal = true
+                e.errorCode = BandwidthRTCErrorCode.CONNECT_FAILED
+            }
             throw e
         }
         startNetworkMonitor()
@@ -373,7 +447,7 @@ class BandwidthRTC(
      * could not be recovered, which is why failure here does not itself tear down the session -
      * each caller does that in its own way.
      */
-    private suspend fun establishSession(isReconnectAttempt: Boolean = false) {
+    private suspend fun establishSession(isReconnectAttempt: Boolean = false, openWithinMs: Long? = null) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
         val options = this.options
 
@@ -384,7 +458,30 @@ class BandwidthRTC(
         registerEventHandlers(sig)
 
         Logger.info("Connecting signaling...")
-        sig.connect(authParams = authParams, options = options)
+        if (openWithinMs == null) {
+            sig.connect(authParams = authParams, options = options)
+        } else {
+            // The fresh connection after a failed recovery is bounded like the recovery itself: a
+            // socket that has not opened this long after it started ends the session (G6 O-5)
+            val deadline = clock() + openWithinMs
+            val opened = coroutineScope {
+                val connecting = async { sig.connect(authParams = authParams, options = options) }
+                val timer = async { awaitWallClock(deadline) }
+                val opened = select {
+                    connecting.onAwait { true }
+                    timer.onAwait { false }
+                }
+                if (opened) {
+                    timer.cancel()
+                } else {
+                    connecting.cancel()
+                }
+                opened
+            }
+            if (!opened) {
+                throw BandwidthRTCError.ConnectionFailed("the fresh connection's socket did not open within ${openWithinMs}ms")
+            }
+        }
 
         if (isReconnectAttempt) {
             // The peer connections are rebuilt below and the old call streams never fire
@@ -760,7 +857,7 @@ class BandwidthRTC(
     /** Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp. */
     suspend fun publish(audio: Boolean = true, alias: String? = null): RtcStream {
         Logger.info("BandwidthRTC publish() called audio=$audio alias=$alias")
-        awaitUsableSession()
+        awaitUsableSession(callBound = false)
         val pcManager = peerConnectionManager
         val signalingClient = signaling
         if (!isConnected || pcManager == null || signalingClient == null) {
@@ -910,7 +1007,7 @@ class BandwidthRTC(
     /** Request an outbound connection to a phone number, endpoint, or call ID. */
     suspend fun requestOutboundConnection(id: String, type: EndpointType): OutboundConnectionResult {
         Logger.info("BandwidthRTC requestOutboundConnection($id, $type)")
-        awaitUsableSession()
+        awaitUsableSession(callBound = false)
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         hasActiveCall = true
@@ -920,7 +1017,7 @@ class BandwidthRTC(
     /** Hang up a connection. */
     suspend fun hangupConnection(endpoint: String, type: EndpointType): HangupResult {
         Logger.info("hangupConnection called (endpoint=$endpoint, type=$type)")
-        awaitUsableSession()
+        awaitUsableSession(callBound = true)
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         val result = sig.hangupConnection(endpoint = endpoint, type = type)
@@ -932,7 +1029,7 @@ class BandwidthRTC(
     /** Accept an inbound call that was parked (not auto-accepted). */
     suspend fun acceptStream() {
         Logger.info("BandwidthRTC acceptStream() called")
-        awaitUsableSession()
+        awaitUsableSession(callBound = true)
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         sig.acceptStream()
@@ -941,7 +1038,7 @@ class BandwidthRTC(
     /** Decline an inbound call that was parked (not auto-accepted). */
     suspend fun declineStream() {
         Logger.info("BandwidthRTC declineStream() called")
-        awaitUsableSession()
+        awaitUsableSession(callBound = true)
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         sig.declineStream()
@@ -952,7 +1049,11 @@ class BandwidthRTC(
         Logger.level = level
     }
 
-    private fun registerEventHandlers(signaling: SignalingClientInterface) {
+    /**
+     * [recoverySocket] marks a recovery attempt's socket: a gateway `ready` on it is not forwarded,
+     * because a recovered session is the same session and `ready` fires once per session (G6 O-1).
+     */
+    private fun registerEventHandlers(signaling: SignalingClientInterface, recoverySocket: Boolean = false) {
         signaling.onEvent("sdpOffer") { data ->
             Logger.info("Signaling event: sdpOffer")
             scope.launch {
@@ -962,6 +1063,10 @@ class BandwidthRTC(
 
         signaling.onEvent("ready") { data ->
             Logger.info("Signaling event: ready")
+            if (recoverySocket) {
+                Logger.info("ready on a recovery socket - not forwarded, the session is the same one")
+                return@onEvent
+            }
             val metadata: ReadyMetadata = if (data.isEmpty()) {
                 ReadyMetadata()
             } else {
@@ -989,9 +1094,13 @@ class BandwidthRTC(
             val closeCode = data.toIntOrNull()
             Logger.info("Signaling event: close (code=$closeCode)")
             val r = recovery
-            if (r != null && closeCode != null && closeCode in TERMINAL_CLOSE_CODES) {
-                // An attempt's socket; the attempt fails on the close and the recovery then ends
-                r.terminalCloseCode = closeCode
+            if (r != null) {
+                // An attempt's socket (or the fresh connection's): the attempt fails on the close,
+                // and a reserved code then ends the recovery
+                if (closeCode != null && closeCode in TERMINAL_CLOSE_CODES) {
+                    r.terminalCloseCode = closeCode
+                }
+                r.attemptLost.complete("socket closed (code=$closeCode)")
             }
             onConnectionLost("socket closed (code=$closeCode)", closeCode)
         }
@@ -1025,10 +1134,12 @@ class BandwidthRTC(
                 r = null
             } else {
                 sessionState.value = SessionState.RECOVERING
+                val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
                 r = Recovery(
                     subscribeStreams = pcMgr?.remoteStreamRefs() ?: emptyList(),
                     streamsAtLoss = remoteStreams.streamIds(),
-                    trackIdsAtLoss = remoteStreams.attachedTrackIds()
+                    trackIdsAtLoss = remoteStreams.attachedTrackIds(),
+                    windowDeadline = clock() + windowMs
                 )
                 // Started below, once the old peer connections are closed
                 r.job = scope.launch(start = CoroutineStart.LAZY) { runRecovery(r) }
@@ -1045,7 +1156,10 @@ class BandwidthRTC(
 
         if (r == null) {
             Logger.error("Close code $closeCode is reserved for a session that cannot continue - not recovering")
-            endSession(BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"))
+            endSession(
+                BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                BandwidthRTCErrorCode.CONNECTION_CLOSED
+            )
             return
         }
 
@@ -1058,22 +1172,39 @@ class BandwidthRTC(
     }
 
     /**
+     * Waits until [clock] reaches [deadline]. Checked at least every [WALL_CLOCK_TICK_MS], so a
+     * deadline that passed while the process was frozen is noticed soon after it resumes, where a
+     * plain delay would still be counting the time the process slept (G6 O-8).
+     */
+    private suspend fun awaitWallClock(deadline: Long) {
+        while (true) {
+            val remaining = deadline - clock()
+            if (remaining <= 0) {
+                return
+            }
+            delay(minOf(remaining, WALL_CLOCK_TICK_MS))
+        }
+    }
+
+    private fun windowExpired(r: Recovery): Boolean = r.windowEnded.isCompleted || clock() >= r.windowDeadline
+
+    /**
      * Recovers the session: one attempt at a time, a pause between a failed attempt and the next,
      * and new attempts only while the window lasts. An attempt in flight when the window ends is
-     * allowed to finish. A session that is not recovered gets one fresh connection.
+     * allowed to finish once its socket is open. A session that is not recovered gets one fresh
+     * connection.
      */
     private suspend fun runRecovery(r: Recovery) {
         val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
         val intervalMs = options?.recoveryAttemptIntervalMs ?: RtcOptions().recoveryAttemptIntervalMs
         val window = scope.launch {
-            delay(windowMs)
+            awaitWallClock(r.windowDeadline)
             r.windowEnded.complete(Unit)
         }
         try {
-            var attempt = 0
             var giveUp = false
             while (true) {
-                attempt++
+                val attempt = ++recoverAttemptCount
                 Logger.info("Recovery attempt $attempt")
                 try {
                     recoverOnce(r, attempt)
@@ -1088,25 +1219,30 @@ class BandwidthRTC(
                     discardAttempt()
                     giveUp = true
                 } catch (e: Exception) {
-                    // A refusal before the upgrade (a bad token, a device conflict, a draining pod)
-                    // is a failed attempt like any other: the window, not the status, stops retries.
+                    // A refusal before the upgrade (a bad token, a device conflict, a draining pod),
+                    // a connection lost before the reply, or new peer connections that did not
+                    // connect: a failed attempt like any other. The window, not the cause, stops
+                    // retries. Actions the application queued stay queued (G6a).
                     Logger.warn("Recovery attempt $attempt failed: ${e.message}")
                     discardAttempt()
                 }
                 val terminalCode = r.terminalCloseCode
                 if (terminalCode != null) {
                     Logger.error("Close code $terminalCode during recovery is reserved for a session that cannot continue")
-                    finishRecovery(r, usable = false)
-                    endSession(BandwidthRTCError.ConnectionFailed("WebSocket closed with code $terminalCode"))
+                    failRecovery(
+                        r,
+                        BandwidthRTCError.ConnectionFailed("WebSocket closed with code $terminalCode"),
+                        BandwidthRTCErrorCode.CONNECTION_CLOSED
+                    )
                     return
                 }
                 if (giveUp) {
                     break
                 }
-                // The pause also follows an attempt that failed after the window ended. A network
-                // change during it starts the next attempt straight away.
+                // The pause also follows an attempt that failed after the window ended. A new
+                // network becoming available during it starts the next attempt straight away.
                 withTimeoutOrNull(intervalMs) { r.networkChanged.receive() }
-                if (r.windowExpired) {
+                if (windowExpired(r)) {
                     Logger.warn("Recovery window of ${windowMs}ms has ended")
                     break
                 }
@@ -1117,15 +1253,34 @@ class BandwidthRTC(
         onNotRecovered(r)
     }
 
-    /** One recovery connect: same uniqueId, recover=N, recoverSession first, then new peers. */
+    /**
+     * One recovery connect: same uniqueId, recover=N, recoverSession first, then new peer
+     * connections, complete once both are connected (spec 4.2). The connection of the attempt
+     * being lost at any point before that fails it (G6 O-3).
+     */
     private suspend fun recoverOnce(r: Recovery, attempt: Int) {
+        val lost = CompletableDeferred<String>()
+        r.attemptLost = lost
+        coroutineScope {
+            val work = async { runAttempt(r, attempt) }
+            select {
+                work.onAwait { }
+                lost.onAwait { reason ->
+                    work.cancel()
+                    throw AttemptLostException("the attempt's connection was lost: $reason")
+                }
+            }
+        }
+    }
+
+    private suspend fun runAttempt(r: Recovery, attempt: Int) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
         val pcMgr = peerConnectionManager ?: throw BandwidthRTCError.NotConnected()
 
         val sig: SignalingClientInterface = injectedSignaling
             ?: SignalingClient(diagnostics = diagnosticsBatcher, uniqueId = uniqueId)
         signaling = sig
-        registerEventHandlers(sig)
+        registerEventHandlers(sig, recoverySocket = true)
         // An attempt whose socket has not opened when the window ends is abandoned, and the fresh
         // connection starts at once. Once the socket is open the attempt is never abandoned: it
         // runs to the recoverSession reply however long the media server takes.
@@ -1186,12 +1341,9 @@ class BandwidthRTC(
             pcMgr.closeRetiredSubscribing()
             r.subscribingTakenOver = true
         }
-        // The recovery is complete when both new peer connections are connected
+        // The recovery is complete when both new peer connections are connected. The local
+        // streams are offered again after that, outside the attempt (G6 O-9).
         pcMgr.waitForIceConnected()
-
-        // The gateway's publish offer carries no media, so the local streams are offered again on
-        // the new publishing peer connection under their old ids, reusing the captured tracks.
-        republishStreams()
     }
 
     /** Drops an attempt that did not complete, keeping the media for the next one. */
@@ -1264,31 +1416,38 @@ class BandwidthRTC(
     /**
      * ICE on either peer connection. A transient DISCONNECTED is left for ICE to resolve: the call and
      * its streams are still there, so it clears nothing and tells the application nothing. FAILED
-     * means the peer connection will not carry media again and is handled as a lost connection.
-     * During a recovery the old peer connections are closing and the new ones are still connecting,
-     * so none of this applies.
+     * means the peer connection will not carry media again: on a connected session it is a lost
+     * connection, and during a recovery it fails the attempt whose new peer connection it is. The
+     * peer connection manager reports only its current peer connections, never a retired one.
      */
     private fun onIceStateChange(pcType: PeerConnectionType, state: PeerConnection.IceConnectionState) {
         Logger.info("$pcType ICE state changed: $state")
-        if (state == PeerConnection.IceConnectionState.FAILED && sessionState.value == SessionState.CONNECTED) {
-            onConnectionLost("$pcType ICE failed")
+        if (state != PeerConnection.IceConnectionState.FAILED) {
+            return
+        }
+        when (sessionState.value) {
+            SessionState.CONNECTED -> onConnectionLost("$pcType ICE failed")
+            SessionState.RECOVERING -> recovery?.attemptLost?.complete("$pcType ICE failed")
+            else -> {}
         }
     }
 
     /**
      * The gateway pings on the heartbeat data channel every few seconds. Once the first ping has
      * arrived, a gap longer than [RtcOptions.heartbeatTimeoutMs] means the connection is gone even
-     * if the socket has not noticed yet.
+     * if the socket has not noticed yet. The gap is judged on [clock], so a process that was frozen
+     * past it notices as soon as it resumes.
      */
     private fun onGatewayHeartbeat() {
         val timeoutMs = options?.heartbeatTimeoutMs ?: RtcOptions().heartbeatTimeoutMs
         if (timeoutMs <= 0 || sessionState.value != SessionState.CONNECTED) {
             return
         }
+        val deadline = clock() + timeoutMs
         synchronized(heartbeatLock) {
             heartbeatWatchdog?.cancel()
             heartbeatWatchdog = scope.launch {
-                delay(timeoutMs)
+                awaitWallClock(deadline)
                 onConnectionLost("no gateway heartbeat for ${timeoutMs}ms")
             }
         }
@@ -1308,7 +1467,7 @@ class BandwidthRTC(
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session recovered after disconnect() was called - leaving")
-            finishRecovery(r, usable = false)
+            finishRecovery(r, RecoveryOutcome.FAILED)
             cleanupSession()
             return
         }
@@ -1327,68 +1486,118 @@ class BandwidthRTC(
         for (event in events) {
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
         }
-        finishRecovery(r, usable = true)
-        r.pendingDtmf.forEach { it() }
+        // Before the held actions run, so a publish the application made during the recovery is
+        // offered after the streams it already had
+        republishAfterSessionBack()
+        finishRecovery(r, RecoveryOutcome.RECOVERED)
+        val next = recovery
+        if (next != null) {
+            // Lost again while republishing: the tones wait for that recovery instead
+            next.pendingDtmf.addAll(r.pendingDtmf)
+        } else {
+            r.pendingDtmf.forEach { it() }
+        }
         r.pendingDtmf.clear()
     }
 
     /**
      * The session could not be recovered: the application is told its call streams ended, then one
-     * fresh connection is made, as on a first connect. If that fails too, one terminal error.
+     * fresh connection is made, as on a first connect, bounded by the window value. If that fails
+     * too, one terminal error.
      */
     private suspend fun onNotRecovered(r: Recovery) {
         reportStreamsEnded(remoteStreams.streamIds())
         // Released in full: the fresh connection starts from nothing, like a first connect
         releaseMedia()
+        // Tones belonged to a call that ended with the old session
+        r.pendingDtmf.clear()
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session not recovered and disconnect() was called - no fresh connection")
-            finishRecovery(r, usable = false)
+            finishRecovery(r, RecoveryOutcome.FAILED)
             cleanupSession()
             return
         }
 
         Logger.info("Session not recovered - making one fresh connection")
+        // A new session: its recovery connects count from 1 again
+        recoverAttemptCount = 0
+        val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
         try {
-            establishSession(isReconnectAttempt = true)
-            republishStreams()
+            establishSession(isReconnectAttempt = true, openWithinMs = windowMs)
         } catch (e: CancellationException) {
             discardAttempt()
             throw e
         } catch (e: Exception) {
             Logger.error("Fresh connection failed - session is over: ${e.message}")
             discardAttempt()
-            finishRecovery(r, usable = false)
             if (r.leaveRequested.isCompleted) {
+                finishRecovery(r, RecoveryOutcome.FAILED)
                 cleanupSession()
             } else {
-                endSession(e)
+                failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
             }
             return
         }
 
         if (r.leaveRequested.isCompleted) {
-            finishRecovery(r, usable = false)
+            finishRecovery(r, RecoveryOutcome.FAILED)
             cleanupSession()
             return
         }
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CONNECTED
         }
-        finishRecovery(r, usable = true)
-        r.pendingDtmf.forEach { it() }
-        r.pendingDtmf.clear()
         Logger.info("Fresh connection established")
+        republishAfterSessionBack()
+        finishRecovery(r, RecoveryOutcome.FRESH)
     }
 
-    private fun finishRecovery(r: Recovery, usable: Boolean) {
+    /**
+     * Offers the published streams again once the session is back. A failure leaves the session up
+     * and is reported as one error that is not terminal (G6 O-9, R-28), unless the session was lost
+     * again meanwhile, in which case the next recovery offers them anyway.
+     */
+    private suspend fun republishAfterSessionBack() {
+        try {
+            republishStreams()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (sessionState.value != SessionState.CONNECTED) {
+                Logger.info("Republish interrupted by another loss - the next recovery offers the streams again")
+                return
+            }
+            Logger.error("Published streams could not be offered again; the session stays up: ${e.message}")
+            val error = BandwidthRTCError.PublishFailed("published streams could not be offered again after the session came back: ${e.message}")
+            error.initCause(e)
+            error.terminal = false
+            error.errorCode = BandwidthRTCErrorCode.REPUBLISH_FAILED
+            // Launched for the same reason as the terminal error in endSession()
+            scope.launch { safeCallback("onError") { onError?.invoke(error) } }
+        }
+    }
+
+    private fun finishRecovery(r: Recovery, outcome: RecoveryOutcome) {
         synchronized(lifecycleLock) {
             if (recovery === r) {
                 recovery = null
             }
         }
-        r.outcome.complete(usable)
+        r.outcome.complete(outcome)
     }
+
+    /** The recovery ends with the session: held actions and a waiting connect() get [cause]. */
+    private fun failRecovery(r: Recovery, cause: Throwable, code: BandwidthRTCErrorCode) {
+        val error = asBandwidthError(cause)
+        r.terminalError = error
+        finishRecovery(r, RecoveryOutcome.FAILED)
+        endSession(error, code)
+    }
+
+    private fun asBandwidthError(cause: Throwable): BandwidthRTCError =
+        cause as? BandwidthRTCError
+            ?: BandwidthRTCError.ConnectionFailed(cause.message ?: cause.toString()).also { it.initCause(cause) }
 
     /** Tells the application, off the recovery's own coroutine, that these streams ended. */
     private fun reportStreamsEnded(streamIds: Set<String>) {
@@ -1404,15 +1613,19 @@ class BandwidthRTC(
         }
     }
 
-    /** Ends the session for good after a failure, and tells the application once. */
-    private fun endSession(error: Throwable) {
+    /**
+     * Ends the session for good after a failure, and tells the application once: each call stream
+     * it still holds is reported ended first, then [error], marked terminal with [code].
+     */
+    private fun endSession(error: BandwidthRTCError, code: BandwidthRTCErrorCode) {
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CLOSED
         }
+        error.terminal = true
+        error.errorCode = code
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
         diagnosticsBatcher.stop()
-        // Each call stream the application still holds is reported ended before the error
         reportStreamsEnded(remoteStreams.streamIds())
         remoteStreams.clear()
         endCallStatsTraces("session ended")
@@ -1424,19 +1637,32 @@ class BandwidthRTC(
     }
 
     /**
-     * Holds an application action issued during a recovery until the session is back. Throws
-     * [BandwidthRTCError.NotConnected] if it does not come back, or if the application
-     * disconnects first.
+     * Holds an application action issued during a recovery until the recovery ends, then settles it
+     * by the outcome (G6a): delivered after a recovery; after the fresh connection, delivered if
+     * it is a session-level action and rejected if it is [callBound], because its call ended with
+     * the old session; rejected if the session ended or the application disconnected. Throws
+     * [BandwidthRTCError.NotConnected] when rejected.
      */
-    private suspend fun awaitUsableSession() {
-        val r = recovery ?: return
-        Logger.info("Session is recovering - holding the action until it is back")
-        val usable = select {
-            r.outcome.onAwait { it }
-            r.leaveRequested.onAwait { false }
-        }
-        if (!usable) {
-            throw BandwidthRTCError.NotConnected()
+    private suspend fun awaitUsableSession(callBound: Boolean) {
+        while (true) {
+            val r = recovery ?: return
+            Logger.info("Session is recovering - holding the action until it is back")
+            val outcome = select {
+                r.outcome.onAwait { it }
+                r.leaveRequested.onAwait { RecoveryOutcome.FAILED }
+            }
+            when (outcome) {
+                RecoveryOutcome.RECOVERED -> {}
+                RecoveryOutcome.FRESH -> if (callBound) {
+                    Logger.info("Rejecting an action bound to a call that ended with the old session")
+                    throw BandwidthRTCError.NotConnected()
+                }
+                RecoveryOutcome.FAILED -> throw BandwidthRTCError.NotConnected()
+            }
+            if (recovery === r) {
+                return
+            }
+            // Otherwise the session was lost again before the action ran: it waits for that recovery
         }
     }
 
