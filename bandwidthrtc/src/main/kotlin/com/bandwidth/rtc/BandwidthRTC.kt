@@ -512,6 +512,12 @@ class BandwidthRTC(
         val pcMgr: PeerConnectionManagerInterface
         if (existingPCMgr != null) {
             pcMgr = existingPCMgr
+            if (isReconnectAttempt) {
+                // The fresh connection after a failed recovery: the media was kept, the peer
+                // connections were closed, so new ones are made for the new session
+                pcMgr.setupPublishingPeerConnection()
+                pcMgr.setupSubscribingPeerConnection()
+            }
         } else {
             Logger.info("Initializing mixing device...")
             val mixing = MixingAudioDevice(context, options?.audioProcessing ?: AudioProcessingOptions())
@@ -1415,7 +1421,12 @@ class BandwidthRTC(
      * whether it is new to the application or new tracks behind a stream the application holds.
      */
     private fun onRemoteStream(native: MediaStream, mediaTypes: List<MediaType>, metadata: TrackMetadata?) {
-        val result = remoteStreams.onRemoteStream(native, mediaTypes, metadata) { streamId ->
+        // During a recovery attempt, a stream the application holds that this attempt has not yet
+        // brought back is always rewired: its tracks come from the new peer connection even when
+        // the gateway repeats the old track id, so matching ids are not a duplicate here.
+        val r = recovery
+        val fromNewPeer = r != null && !r.freshConnecting && native.id !in r.returnedStreams
+        val result = remoteStreams.onRemoteStream(native, mediaTypes, metadata, rewireEvenIfSameIds = fromNewPeer) { streamId ->
             peerConnectionManager?.createStreamContainer(streamId)
         }
         when (result) {
@@ -1511,13 +1522,22 @@ class BandwidthRTC(
         }
     }
 
+    /**
+     * The recovery succeeded. The session is marked up, the published streams are offered again
+     * and the recovery is finished (releasing the actions held during it) before any application
+     * callback runs: a handler that calls the SDK and waits for the answer would otherwise wait on
+     * the very recovery that is calling it. Then, in order: streams that did not come back are
+     * reported ended, survivors recovered, streams new to the application available, and a failed
+     * republish reported.
+     */
     private suspend fun onRecovered(r: Recovery) {
         // A stream whose call ended during the outage did not come back
-        reportStreamsEnded(r.streamsAtLoss - r.returnedStreams)
+        val ended = r.streamsAtLoss - r.returnedStreams
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session recovered after disconnect() was called - leaving")
             finishRecovery(r, RecoveryOutcome.FAILED)
+            reportStreamsEnded(ended)
             cleanupSession()
             return
         }
@@ -1532,6 +1552,20 @@ class BandwidthRTC(
         for (streamId in r.returnedStreams) {
             onCallStreamAvailable(streamId)
         }
+        // Before the held actions run, so a publish the application made during the recovery is
+        // offered after the streams it already had
+        val republishError = republishAfterSessionBack()
+        finishRecovery(r, RecoveryOutcome.RECOVERED)
+        val next = recovery
+        if (next != null) {
+            // Lost again while republishing: the tones wait for that recovery instead
+            next.pendingDtmf.addAll(r.pendingDtmf)
+        } else {
+            r.pendingDtmf.forEach { it() }
+        }
+        r.pendingDtmf.clear()
+
+        reportStreamsEnded(ended)
         val events = synchronized(r.recoveredEvents) { r.recoveredEvents.values.toList() }
         for (event in events) {
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
@@ -1542,18 +1576,7 @@ class BandwidthRTC(
             onCallStreamAvailable(stream.streamId)
             safeCallback("onStreamAvailable") { onStreamAvailable?.invoke(stream) }
         }
-        // Before the held actions run, so a publish the application made during the recovery is
-        // offered after the streams it already had
-        republishAfterSessionBack()
-        finishRecovery(r, RecoveryOutcome.RECOVERED)
-        val next = recovery
-        if (next != null) {
-            // Lost again while republishing: the tones wait for that recovery instead
-            next.pendingDtmf.addAll(r.pendingDtmf)
-        } else {
-            r.pendingDtmf.forEach { it() }
-        }
-        r.pendingDtmf.clear()
+        republishError?.let { error -> safeCallback("onError") { onError?.invoke(error) } }
     }
 
     /**
@@ -1562,9 +1585,15 @@ class BandwidthRTC(
      * too, one terminal error.
      */
     private suspend fun onNotRecovered(r: Recovery) {
+        // From here what arrives belongs to the new session, and an action bound to a call of the
+        // old one is turned away at once (R-73, R-75), also from inside the handlers below
+        r.freshConnecting = true
         reportStreamsEnded(remoteStreams.streamIds())
-        // Released in full: the fresh connection starts from nothing, like a first connect
-        releaseMedia()
+        // Only the peer connections are replaced. The media factory, the audio device and the
+        // captured microphone tracks are kept, as in the JavaScript SDK, so the streams the
+        // application published stay the same live objects on the new session.
+        peerConnectionManager?.closePeerConnections()
+        peerConnectionManager?.closeRetiredSubscribing()
         // Tones belonged to a call that ended with the old session
         r.pendingDtmf.clear()
 
@@ -1576,7 +1605,6 @@ class BandwidthRTC(
         }
 
         Logger.info("Session not recovered - making one fresh connection")
-        r.freshConnecting = true
         // A new session: its recovery connects count from 1 again
         recoverAttemptCount = 0
         val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
@@ -1606,32 +1634,34 @@ class BandwidthRTC(
             sessionState.value = SessionState.CONNECTED
         }
         Logger.info("Fresh connection established")
-        republishAfterSessionBack()
+        val republishError = republishAfterSessionBack()
         finishRecovery(r, RecoveryOutcome.FRESH)
+        republishError?.let { error -> safeCallback("onError") { onError?.invoke(error) } }
     }
 
     /**
      * Offers the published streams again once the session is back. A failure leaves the session up
-     * and is reported as one error that is not terminal (G6 O-9, R-28), unless the session was lost
-     * again meanwhile, in which case the next recovery offers them anyway.
+     * and is returned as one error that is not terminal (G6 O-9, R-28), for the caller to deliver
+     * once the recovery has finished. Null if it worked, or if the session was lost again
+     * meanwhile, in which case the next recovery offers the streams anyway.
      */
-    private suspend fun republishAfterSessionBack() {
+    private suspend fun republishAfterSessionBack(): BandwidthRTCError? {
         try {
             republishStreams()
+            return null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             if (sessionState.value != SessionState.CONNECTED) {
                 Logger.info("Republish interrupted by another loss - the next recovery offers the streams again")
-                return
+                return null
             }
             Logger.error("Published streams could not be offered again; the session stays up: ${e.message}")
             val error = BandwidthRTCError.PublishFailed("published streams could not be offered again after the session came back: ${e.message}")
             error.initCause(e)
             error.terminal = false
             error.errorCode = BandwidthRTCErrorCode.REPUBLISH_FAILED
-            // Launched for the same reason as the terminal error in endSession()
-            scope.launch { safeCallback("onError") { onError?.invoke(error) } }
+            return error
         }
     }
 
@@ -1656,7 +1686,12 @@ class BandwidthRTC(
         cause as? BandwidthRTCError
             ?: BandwidthRTCError.ConnectionFailed(cause.message ?: cause.toString()).also { it.initCause(cause) }
 
-    /** Tells the application, off the recovery's own coroutine, that these streams ended. */
+    /**
+     * Tells the application these streams ended, one after the other and before this returns, so
+     * whatever the caller does next (the fresh connection, the terminal error) comes after every
+     * one of them (R-05, R-06, R-42). Called inline, as the JavaScript SDK emits them: disconnect()
+     * from a handler returns at once during a recovery, so nothing here can wait on itself.
+     */
     private fun reportStreamsEnded(streamIds: Set<String>) {
         for (streamId in streamIds) {
             if (remoteStreams.remove(streamId) == null) {
@@ -1664,9 +1699,7 @@ class BandwidthRTC(
             }
             Logger.info("Remote stream ended during the outage: $streamId")
             onCallStreamUnavailable(streamId)
-            // Launched for the same reason as onReady on this path: an application reacting by
-            // calling disconnect() would otherwise join the very job it is running in.
-            scope.launch { safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) } }
+            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
         }
     }
 
@@ -1688,9 +1721,10 @@ class BandwidthRTC(
         endCallStatsTraces("session ended")
         releaseMedia()
         hasActiveCall = false
-        // Launched rather than invoked inline: this can run inside the recovery job, and "the
-        // session is over" is exactly what an application is likely to answer with disconnect().
-        scope.launch { safeCallback("onError") { onError?.invoke(error) } }
+        // Inline, after the stream-ended callbacks above, so it is always the last thing the
+        // application hears. The session is already closed and the recovery finished, so a
+        // handler answering with disconnect() or connect() does not wait on this call.
+        safeCallback("onError") { onError?.invoke(error) }
     }
 
     /**
@@ -1703,6 +1737,10 @@ class BandwidthRTC(
     private suspend fun awaitUsableSession(callBound: Boolean) {
         while (true) {
             val r = recovery ?: return
+            if (callBound && r.freshConnecting) {
+                Logger.info("Rejecting an action bound to a call that ended with the old session")
+                throw BandwidthRTCError.NotConnected()
+            }
             Logger.info("Session is recovering - holding the action until it is back")
             val outcome = select {
                 r.outcome.onAwait { it }
@@ -1768,11 +1806,14 @@ class BandwidthRTC(
                 continue
             }
             val mediaStream = pcManager.republishLocalStream(streamId = record.id, audio = record.audio)
-            record.stream = RtcStream(
-                mediaStream = mediaStream,
-                mediaTypes = record.stream.mediaTypes,
-                alias = record.alias
-            )
+            // The application's stream object stays as it is while its tracks are still live
+            if (mediaStream !== record.stream.mediaStream) {
+                record.stream = RtcStream(
+                    mediaStream = mediaStream,
+                    mediaTypes = record.stream.mediaTypes,
+                    alias = record.alias
+                )
+            }
         }
 
         // Mute is not reapplied here: it lives on the audio device, which establishSession()

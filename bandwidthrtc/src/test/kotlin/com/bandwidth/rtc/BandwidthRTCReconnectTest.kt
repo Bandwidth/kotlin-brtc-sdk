@@ -351,7 +351,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `repeated reconnects do not leak peer connection managers`() = runTest {
+    fun `R-54 repeated fresh connections keep one peer connection manager and close the old peers every time`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -361,8 +361,14 @@ class BandwidthRTCReconnectTest {
             advanceUntilIdle()
         }
 
-        // Every close releases the manager it was holding before a new session is built.
-        verify(exactly = 3) { mockPCManager.cleanup() }
+        // Each loss here is not recovered, so each ends in a fresh connection. As in the JS SDK the
+        // fresh connection keeps the media (factory, audio device, captured tracks) and replaces
+        // only the peer connections, so nothing is built that could leak: one manager throughout,
+        // its old peers closed, the retired subscribing one included, on every loss.
+        verify(exactly = 0) { mockPCManager.cleanup() }
+        verify(exactly = 3) { mockPCManager.closePeerConnections(retainSubscribing = true) }
+        verify(atLeast = 3) { mockPCManager.closeRetiredSubscribing() }
+        assertSame(mockPCManager, brtc.peerConnectionManager)
         assertTrue(brtc.isConnected)
     }
 

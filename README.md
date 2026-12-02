@@ -156,6 +156,15 @@ a new default network becoming available) starts a recovery instead of ending th
   cannot be offered again once the session is back, `onError` fires with `terminal = false` and the
   session stays up.
 
+**Callback threads.** Callbacks are called on an SDK thread, in the order the events happened:
+every `onStreamUnavailable` of a session that ended comes before its `onError`, and before the
+fresh connection starts. Do not block a callback on an SDK call that has to wait for the session:
+in particular, an `onStreamUnavailable` delivered just before the fresh connection must not wait
+(for example with `runBlocking`) on `publish`, `requestOutboundConnection` or `connect()`, because
+they wait for that fresh connection, which starts only once the callback returns. Launch a
+coroutine instead. Calls made from callbacks after a recovery, or from the terminal `onError`, do
+not wait on it; `disconnect()` never does.
+
 #### Methods
 
 | Method | Description |

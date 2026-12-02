@@ -15,6 +15,7 @@ import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -234,15 +235,18 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-20 a recovered session does not report itself ready again`() = runTest {
+    fun `R-20 a recovered session does not report itself ready again, even when the gateway announces it during the rebuild`() = runTest {
         val brtc = buildBrtc(this)
         var readyCount = 0
         brtc.onReady = { readyCount++ }
         brtc.connect(authParams)
+        // The gateway sends ready on the recovery socket as soon as both rebuilt peers connect
+        coEvery { pcm.waitForIceConnected() } coAnswers { handlers["ready"]?.invoke("""{"endpointId":"ep-1"}""") }
 
         handlers["close"]?.invoke("1006")
         advanceUntilIdle()
 
+        coVerify(exactly = 1) { pcm.waitForIceConnected() }
         assertEquals(1, readyCount)
     }
 
@@ -1924,6 +1928,181 @@ class BandwidthRTCSessionRecoveryTest {
         advanceTimeBy(1)
         runCurrent()
         coVerify(exactly = 1) { sig.connect(any(), any(), 1) }
+    }
+
+    @Test
+    fun `R-22 a new track that repeats the old track's id is still swapped in, and the old one is not kept`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.onStreamRecovered = { recoveredEvents.add(it) }
+        brtc.connect(authParams)
+        val original = liveStream("call-1", "gw-track")
+        streamAvailable.captured(original, listOf(MediaType.AUDIO), null)
+        val oldTrack = original.audioTracks.single()
+        // The gateway may give the new subscribe track the same msid track id (C3)
+        val rebuilt = liveStream("call-1", "gw-track")
+        val newTrack = rebuilt.audioTracks.single()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(rebuilt, listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(1, available.size)
+        assertEquals(1, recoveredEvents.size)
+        assertEquals(mapOf("gw-track" to "gw-track"), recoveredEvents.single().trackIds)
+        val held = available.single().mediaStream.audioTracks
+        assertEquals(1, held.size)
+        assertSame("the facade holds the new peer's track, not the closed one's", newTrack, held.single())
+        assertNotSame(oldTrack, held.single())
+    }
+
+    @Test
+    fun `R-42 R-54 the fresh connection keeps the media factory, the audio device and the captured track`() = runTest {
+        val local = mockStream("local-1")
+        every { pcm.addLocalTracks(any()) } returns local
+        every { pcm.republishLocalStream(any(), any()) } returns local
+        val mixing = mockk<MixingAudioDevice>(relaxed = true)
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        brtc.mixingDevice = mixing
+        val published = brtc.publish(audio = true)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        clearMocks(pcm, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        // The first connect and the fresh connection
+        coVerify(exactly = 2) { sig.connect(authParams, null, null) }
+        verify(exactly = 0) { pcm.cleanup() }
+        verify(exactly = 0) { mixing.release() }
+        assertSame(mixing, brtc.mixingDevice)
+        // New peers for the new session, and the captured track offered again: no second capture
+        verify(exactly = 1) { pcm.setupPublishingPeerConnection() }
+        verify(exactly = 1) { pcm.setupSubscribingPeerConnection() }
+        verify(exactly = 0) { pcm.addLocalTracks(any()) }
+        verify(exactly = 1) { pcm.republishLocalStream("local-1", true) }
+        assertSame("the application's published stream is still the live one", local, published.mediaStream)
+    }
+
+    @Test
+    fun `R-05 R-06 R-96 on a real dispatcher every stream is reported ended before the terminal error, every time`() {
+        repeat(20) { round ->
+            val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val done = java.util.concurrent.CountDownLatch(1)
+            val realScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+            val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = realScope).also {
+                it.callStatsTraceIntervalMs = 0
+                it.inCallStatsTraceIntervalMs = 0
+                it.networkMonitor = FakeNetworkMonitor()
+            }
+            brtc.onStreamUnavailable = { id ->
+                events.add("unavailable $id")
+                // A slow handler: nothing may overtake it
+                Thread.sleep(5)
+                events.add("unavailable $id returned")
+            }
+            brtc.onError = {
+                events.add("error")
+                done.countDown()
+            }
+            kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+            streamAvailable.captured(mockStream("call-a"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(mockStream("call-b"), listOf(MediaType.AUDIO), null)
+
+            handlers["close"]?.invoke(if (round % 2 == 0) "4401" else "4409")
+
+            assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(
+                "round $round",
+                listOf("unavailable call-a", "unavailable call-a returned", "unavailable call-b", "unavailable call-b returned", "error"),
+                events.toList()
+            )
+            realScope.cancel()
+        }
+    }
+
+    @Test
+    fun `R-42 on a real dispatcher every stream is reported ended before the fresh connection starts, every time`() {
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        repeat(20) { round ->
+            val events = java.util.Collections.synchronizedList(mutableListOf<String>())
+            val done = java.util.concurrent.CountDownLatch(1)
+            var connects = 0
+            coEvery { sig.connect(any(), any(), null) } answers {
+                if (++connects == 2) {
+                    events.add("fresh connect")
+                    done.countDown()
+                }
+            }
+            val realScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+            val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = realScope).also {
+                it.callStatsTraceIntervalMs = 0
+                it.inCallStatsTraceIntervalMs = 0
+                it.networkMonitor = FakeNetworkMonitor()
+            }
+            brtc.onStreamUnavailable = { id ->
+                events.add("unavailable $id")
+                Thread.sleep(5)
+            }
+            kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+            streamAvailable.captured(mockStream("call-a"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(mockStream("call-b"), listOf(MediaType.AUDIO), null)
+
+            handlers["close"]?.invoke("1006")
+
+            assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            Thread.sleep(50)
+            assertEquals("round $round", listOf("unavailable call-a", "unavailable call-b", "fresh connect"), events.toList())
+            realScope.cancel()
+        }
+    }
+
+    /**
+     * Stream callbacks after a recovery are delivered once the recovery has finished, so a handler
+     * that calls the SDK and waits for the answer (an app bridging with runBlocking) is not left
+     * waiting on the very recovery that is calling it.
+     */
+    @Test
+    fun `R-22 R-24 a handler that waits on an SDK call after a recovery is not deadlocked`() {
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+        val realScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = realScope).also {
+            it.callStatsTraceIntervalMs = 0
+            it.inCallStatsTraceIntervalMs = 0
+            it.networkMonitor = FakeNetworkMonitor()
+        }
+        val answers = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val done = java.util.concurrent.CountDownLatch(2)
+        brtc.onStreamRecovered = {
+            answers.add("recovered: " + kotlinx.coroutines.runBlocking { brtc.hangupConnection("a", EndpointType.CALL_ID).result })
+            done.countDown()
+        }
+        brtc.onStreamUnavailable = {
+            answers.add("unavailable: " + kotlinx.coroutines.runBlocking { brtc.hangupConnection("b", EndpointType.CALL_ID).result })
+            done.countDown()
+        }
+        kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+        streamAvailable.captured(liveStream("call-a", "a1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-b", "b1"), listOf(MediaType.AUDIO), null)
+        // call-a comes back, call-b ended during the outage
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-a", "a2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+
+        val finished = done.await(5, java.util.concurrent.TimeUnit.SECONDS)
+        realScope.cancel()
+        assertTrue("both handlers got their answer instead of waiting forever: $answers", finished)
+        assertEquals(setOf("recovered: ok", "unavailable: ok"), answers.toSet())
     }
 
     // -------------------------------------------------------------------------

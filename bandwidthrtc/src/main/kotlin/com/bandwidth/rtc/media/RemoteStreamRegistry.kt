@@ -50,13 +50,16 @@ internal class RemoteStreamRegistry {
 
     /**
      * Every remote stream notification goes through here; see [Result]. [createContainer] makes the
-     * SDK-owned container for a new stream id, or returns null once the media is released.
+     * SDK-owned container for a new stream id, or returns null once the media is released. With
+     * [rewireEvenIfSameIds], a known stream is rewired onto [native]'s tracks even when their ids
+     * are the ones it holds: a new peer connection's tracks are new objects whatever their ids.
      */
     @Synchronized
     fun onRemoteStream(
         native: MediaStream,
         mediaTypes: List<MediaType>,
         metadata: TrackMetadata?,
+        rewireEvenIfSameIds: Boolean = false,
         createContainer: (String) -> MediaStream?
     ): Result? {
         val streamId = native.id
@@ -79,15 +82,22 @@ internal class RemoteStreamRegistry {
         }
 
         val newIds = tracks.map { it.id() }
-        if (known.attached.isNotEmpty() && newIds == known.attached.map { it.id() }) {
+        if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.map { it.id() }) {
             return Result.Duplicate(known.stream)
         }
         val oldIds = known.lastTrackIds
-        // The new source goes in before the old one comes out, so the container is never empty
-        // when there was a live track to begin with
         val previous = known.attached.toList()
+        // A stream holds one track per id, so an old track whose id a new one repeats has to come
+        // out first; both steps happen here, under this object's lock, with nothing in between
+        val clashing = previous.filter { it.id() in newIds }
+        for (track in clashing) {
+            known.container.removeTrack(track)
+            known.attached.remove(track)
+        }
+        // Otherwise the new source goes in before the old one comes out, so the container is never
+        // empty when there was a live track to begin with
         attach(known, tracks)
-        for (track in previous) {
+        for (track in previous - clashing.toSet()) {
             known.container.removeTrack(track)
             known.attached.remove(track)
         }

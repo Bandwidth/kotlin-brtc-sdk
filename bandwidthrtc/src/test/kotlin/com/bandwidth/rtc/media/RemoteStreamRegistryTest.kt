@@ -32,7 +32,7 @@ class RemoteStreamRegistryTest {
     fun `a new stream id gets an SDK-owned container holding the remote track`() {
         val native = native("s1", "t1")
 
-        val result = registry.onRemoteStream(native, listOf(MediaType.AUDIO), TrackMetadata(from = "+1555"), createContainer)
+        val result = registry.onRemoteStream(native, listOf(MediaType.AUDIO), TrackMetadata(from = "+1555"), createContainer = createContainer)
 
         val stream = (result as RemoteStreamRegistry.Result.New).stream
         assertEquals("s1", stream.streamId)
@@ -44,13 +44,13 @@ class RemoteStreamRegistryTest {
 
     @Test
     fun `a known stream id on new tracks is rewired into the same facade, new track first`() {
-        val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
+        val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
         val container = first.mediaStream
         val oldTrack = container.audioTracks.single()
 
         val second = native("s1", "t2")
         val newTrack = second.audioTracks.single()
-        val result = registry.onRemoteStream(second, listOf(MediaType.AUDIO), null, createContainer)
+        val result = registry.onRemoteStream(second, listOf(MediaType.AUDIO), null, createContainer = createContainer)
 
         val rewired = result as RemoteStreamRegistry.Result.Rewired
         assertSame(first, rewired.stream)
@@ -65,12 +65,12 @@ class RemoteStreamRegistryTest {
 
     @Test
     fun `detachAll empties every container before the peers are disposed, and the map survives it`() {
-        val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
+        val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
 
         registry.detachAll()
         assertTrue(first.mediaStream.audioTracks.isEmpty())
 
-        val rewired = registry.onRemoteStream(native("s1", "t2"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.Rewired
+        val rewired = registry.onRemoteStream(native("s1", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.Rewired
         assertSame(first, rewired.stream)
         assertEquals(mapOf("t1" to "t2"), rewired.trackIds)
         assertEquals(listOf("t2"), first.mediaStream.audioTracks.map { it.id() })
@@ -78,9 +78,9 @@ class RemoteStreamRegistryTest {
 
     @Test
     fun `detachAllExcept empties only the streams that were not rewired`() {
-        val kept = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
-        val gone = (registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
-        registry.onRemoteStream(native("s1", "t1b"), listOf(MediaType.AUDIO), null, createContainer)
+        val kept = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
+        val gone = (registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
+        registry.onRemoteStream(native("s1", "t1b"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
 
         registry.detachAllExcept(setOf("s1"))
 
@@ -91,17 +91,40 @@ class RemoteStreamRegistryTest {
     }
 
     @Test
-    fun `the same tracks reported again are a duplicate`() {
-        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer)
+    fun `R-22 a new peer's track that repeats the old track id replaces it, old out first`() {
+        val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
+        val container = first.mediaStream
+        val oldTrack = container.audioTracks.single()
+        val second = native("s1", "t1")
+        val newTrack = second.audioTracks.single()
 
-        val again = registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer)
+        // Same ids: a duplicate, unless the caller knows the tracks come from a new peer connection
+        assertTrue(registry.onRemoteStream(second, listOf(MediaType.AUDIO), null, createContainer = createContainer) is RemoteStreamRegistry.Result.Duplicate)
+        val result = registry.onRemoteStream(second, listOf(MediaType.AUDIO), null, rewireEvenIfSameIds = true, createContainer = createContainer)
+
+        val rewired = result as RemoteStreamRegistry.Result.Rewired
+        assertSame(first, rewired.stream)
+        assertEquals(mapOf("t1" to "t1"), rewired.trackIds)
+        assertEquals(1, container.audioTracks.size)
+        assertSame(newTrack, container.audioTracks.single())
+        verifyOrder {
+            container.removeTrack(oldTrack)
+            container.addTrack(newTrack)
+        }
+    }
+
+    @Test
+    fun `the same tracks reported again are a duplicate`() {
+        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+
+        val again = registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
 
         assertTrue(again is RemoteStreamRegistry.Result.Duplicate)
     }
 
     @Test
     fun `remove takes the track out before disposing the container`() {
-        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer)
+        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
         val container = containers.getValue("s1")
         val track = container.audioTracks.single()
 
@@ -111,13 +134,13 @@ class RemoteStreamRegistryTest {
             container.removeTrack(track)
             container.dispose()
         }
-        assertTrue(registry.onRemoteStream(native("s1", "t2"), listOf(MediaType.AUDIO), null, createContainer) is RemoteStreamRegistry.Result.New)
+        assertTrue(registry.onRemoteStream(native("s1", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer) is RemoteStreamRegistry.Result.New)
     }
 
     @Test
     fun `clear disposes every container`() {
-        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer)
-        registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer)
+        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+        registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
 
         registry.clear()
 
@@ -145,7 +168,15 @@ class RemoteStreamRegistryTest {
         every { stream.id } returns id
         val tracks = mutableListOf<AudioTrack>()
         setTracks(stream, tracks)
-        every { stream.addTrack(any<AudioTrack>()) } answers { tracks.add(firstArg<AudioTrack>()) }
+        // As the native stream does: one track per id, a second with the same id is refused
+        every { stream.addTrack(any<AudioTrack>()) } answers {
+            val track = firstArg<AudioTrack>()
+            if (tracks.any { it.id() == track.id() }) {
+                false
+            } else {
+                tracks.add(track)
+            }
+        }
         every { stream.removeTrack(any<AudioTrack>()) } answers { tracks.remove(firstArg<AudioTrack>()) }
         return stream
     }

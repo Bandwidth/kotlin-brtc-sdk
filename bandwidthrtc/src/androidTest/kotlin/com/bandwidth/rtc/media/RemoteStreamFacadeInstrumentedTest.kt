@@ -97,7 +97,7 @@ class RemoteStreamFacadeInstrumentedTest {
         val firstTrackId = first.remoteTrack.id()
 
         val created = registry.onRemoteStream(
-            first.remoteStream, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000001"), createContainer
+            first.remoteStream, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000001"), createContainer = createContainer
         ) as RemoteStreamRegistry.Result.New
         val facade = created.stream
         val container = facade.mediaStream
@@ -114,7 +114,7 @@ class RemoteStreamFacadeInstrumentedTest {
         )
         assertEquals("the old track still plays while the new pair connects", MediaStreamTrack.State.LIVE, first.remoteTrack.state())
 
-        val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null, createContainer)
+        val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null, createContainer = createContainer)
             as RemoteStreamRegistry.Result.Rewired
         assertSame(facade, rewired.stream)
         assertSame(container, rewired.stream.mediaStream)
@@ -144,7 +144,7 @@ class RemoteStreamFacadeInstrumentedTest {
         // The next attempt takes over the empty container
         val third = connectPair("call-1")
         val thirdTrackId = third.remoteTrack.id()
-        val again = registry.onRemoteStream(third.remoteStream, listOf(MediaType.AUDIO), null, createContainer)
+        val again = registry.onRemoteStream(third.remoteStream, listOf(MediaType.AUDIO), null, createContainer = createContainer)
             as RemoteStreamRegistry.Result.Rewired
         Log.i(
             TAG,
@@ -164,6 +164,48 @@ class RemoteStreamFacadeInstrumentedTest {
         Log.i(TAG, "container facade swap passed")
     }
 
+    /**
+     * The gateway may give the rebuilt subscribe track the same msid track id as before (C3). The
+     * native stream holds one track per id and refuses a second, so the old track comes out first;
+     * the container must end up with the new peer's track, which stays live once the old pair is
+     * disposed.
+     */
+    @Test
+    fun theContainerTakesANewTrackThatRepeatsTheOldTrackId() {
+        val registry = RemoteStreamRegistry()
+        val createContainer: (String) -> MediaStream? = { id -> factory.createLocalMediaStream(id) }
+        val first = connectPair("call-1", trackId = "gw-track")
+        val facade = (registry.onRemoteStream(first.remoteStream, listOf(MediaType.AUDIO), null, createContainer = createContainer)
+            as RemoteStreamRegistry.Result.New).stream
+        val container = facade.mediaStream
+
+        val second = connectPair("call-1", trackId = "gw-track")
+        // The platform behaviour the swap has to work around
+        val sameIdAdded = container.addTrack(second.remoteTrack)
+        Log.i(TAG, "repeated id: first=${first.remoteTrack.id()} second=${second.remoteTrack.id()} addTrack(same id) -> $sameIdAdded")
+        assertEquals(false, sameIdAdded)
+
+        val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null, rewireEvenIfSameIds = true, createContainer = createContainer)
+            as RemoteStreamRegistry.Result.Rewired
+        registry.detachAllExcept(setOf("call-1"))
+        first.receiver.dispose()
+        first.sender.dispose()
+
+        Log.i(
+            TAG,
+            "repeated id after the old pair is disposed: facade same=${rewired.stream === facade} " +
+                "tracks=${container.audioTracks.map { "${it.id()}:${it.state()}" }} map=${rewired.trackIds}"
+        )
+        assertSame(facade, rewired.stream)
+        assertEquals(mapOf("gw-track" to "gw-track"), rewired.trackIds)
+        assertEquals(1, container.audioTracks.size)
+        assertEquals(MediaStreamTrack.State.LIVE, container.audioTracks.single().state())
+
+        registry.clear()
+        second.receiver.dispose()
+        second.sender.dispose()
+    }
+
     // -------------------------------------------------------------------------
     // A loopback pair: [sender] plays the gateway, [receiver] the SDK's subscribing peer
     // -------------------------------------------------------------------------
@@ -175,15 +217,15 @@ class RemoteStreamFacadeInstrumentedTest {
         val remoteTrack: AudioTrack
     )
 
-    private fun newLocalTrack(): AudioTrack {
+    private fun newLocalTrack(id: String = "local-${++trackCounter}"): AudioTrack {
         val source = factory.createAudioSource(MediaConstraints())
         localSources.add(source)
-        val track = factory.createAudioTrack("local-${++trackCounter}", source)
+        val track = factory.createAudioTrack(id, source)
         localTracks.add(track)
         return track
     }
 
-    private fun connectPair(streamId: String): Pair {
+    private fun connectPair(streamId: String, trackId: String? = null): Pair {
         val config = PeerConnection.RTCConfiguration(emptyList()).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
@@ -225,7 +267,7 @@ class RemoteStreamFacadeInstrumentedTest {
             }
         })!!
 
-        sender.addTrack(newLocalTrack(), listOf(streamId))
+        sender.addTrack(if (trackId != null) newLocalTrack(trackId) else newLocalTrack(), listOf(streamId))
 
         // No trickle, as in the SDK: each description carries all its candidates
         setLocal(sender, create(sender, offer = true))
