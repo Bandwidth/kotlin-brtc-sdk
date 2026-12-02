@@ -146,6 +146,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val newGatewayTrackId = gateway.currentSubscribeTrackId
 
         // ---- P-a: the recovery connect and its RPCs ----
+        awaitRepublishOffer("P-a")
         val calls = gateway.callsSinceLoss()
         Log.i(TAG, "P-a rpc log after loss: $calls")
         val recoverConnect = calls.indexOf("connect(recover=1)")
@@ -249,6 +250,7 @@ class RecoveryDeviceProofInstrumentedTest {
         // ---- Loss 1 and its recovery ----
         loseConnection("2L loss 1")
         assertTrue("first onStreamRecovered within 30s", awaitSize(recovered, 1, 30))
+        awaitRepublishOffer("2L loss 1")
         val calls1 = gateway.callsSinceLoss()
         val params1 = gateway.recoverParams.getOrNull(0)
         Log.i(TAG, "2L loss 1 rpc log: $calls1")
@@ -260,6 +262,7 @@ class RecoveryDeviceProofInstrumentedTest {
         assertTrue("second onStreamRecovered within 30s", awaitSize(recovered, 2, 30))
         // Lets any late onStreamAvailable/onStreamUnavailable land before they are counted
         Thread.sleep(500)
+        awaitRepublishOffer("2L loss 2")
         val calls2 = gateway.callsSinceLoss()
         val params2 = gateway.recoverParams.getOrNull(1)
         val rise2 = bytesReceivedRise(sdk, "2L after recovery 2")
@@ -297,6 +300,25 @@ class RecoveryDeviceProofInstrumentedTest {
         gateway.fire("close", "1006")
         oldPeers.forEach { it.dispose() }
         Log.i(TAG, "$label: fired close 1006, disposed ${oldPeers.size} gateway peers (gwTrack=$oldTrack)")
+    }
+
+    /**
+     * onStreamRecovered fires once the new tracks are attached; the republish offer follows it, and
+     * the spec does not order one ahead of the other. Waits up to 10 s for that offerSdp(publish)
+     * since the last loss, so the RPC log read after it is complete. Does not assert: the caller
+     * counts the offers.
+     */
+    private fun awaitRepublishOffer(label: String) {
+        val started = System.currentTimeMillis()
+        val deadline = started + 10_000
+        while (gateway.callsSinceLoss().none { it == "offerSdp(publish)" }) {
+            if (System.currentTimeMillis() >= deadline) {
+                Log.i(TAG, "$label: no offerSdp(publish) within 10 s of the recovery")
+                return
+            }
+            Thread.sleep(50)
+        }
+        Log.i(TAG, "$label: republish offerSdp(publish) seen ${System.currentTimeMillis() - started} ms after the check began")
     }
 
     private fun <T> awaitSize(list: List<T>, size: Int, seconds: Long): Boolean {
