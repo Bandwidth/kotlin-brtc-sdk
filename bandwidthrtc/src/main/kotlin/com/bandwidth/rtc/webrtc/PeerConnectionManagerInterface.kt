@@ -13,6 +13,10 @@ interface PeerConnectionManagerInterface {
     var onStreamAvailable: ((MediaStream, List<MediaType>, TrackMetadata?) -> Unit)?
     var onStreamUnavailable: ((String) -> Unit)?
     var onSubscribingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)?
+    var onPublishingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)?
+
+    /** Called for each heartbeat PING the gateway sends on a `__heartbeat__` data channel. */
+    var onHeartbeat: (() -> Unit)?
     var onDtmfSent: ((DtmfSentEvent) -> Unit)?
 
     fun setupPublishingPeerConnection(): PeerConnection
@@ -35,6 +39,12 @@ interface PeerConnectionManagerInterface {
      * still what ends the session for good.
      */
     fun closePeerConnections()
+
+    /**
+     * An empty, SDK-owned stream under [streamId], made by this manager's media factory: the
+     * container the application's remote stream object wraps. Null once the manager is cleaned up.
+     */
+    fun createStreamContainer(streamId: String): MediaStream?
     suspend fun answerInitialOffer(sdpOffer: String, pcType: PeerConnectionType): String
     fun addLocalTracks(audio: Boolean): MediaStream
     fun republishLocalStream(streamId: String, audio: Boolean): MediaStream

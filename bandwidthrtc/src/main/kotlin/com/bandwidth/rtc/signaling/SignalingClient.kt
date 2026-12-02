@@ -25,6 +25,10 @@ private const val PING_INTERVAL_MS = 60_000L
 
 private const val DIAGNOSTICS_FLUSH_INTERVAL_MS = 5 * 60 * 1_000L
 
+// A request with no reply by then fails, so a socket that is open but no longer answering cannot
+// hold a caller (a recovery attempt included) forever. Matches the JavaScript SDK.
+private const val RPC_REPLY_TIMEOUT_MS = 45_000L
+
 // OkHttp's onFailure gives no close code (no close frame was ever received), so this synthesizes
 // the code browsers/rpc-websockets use for the same case, keeping this SDK's "close" event
 // consistent for callers regardless of which failure path produced it.
@@ -55,6 +59,8 @@ internal class SignalingClient(
 
     // Overridable so tests need not wait five minutes
     internal var diagnosticsFlushIntervalMs: Long = DIAGNOSTICS_FLUSH_INTERVAL_MS
+
+    internal var rpcReplyTimeoutMs: Long = RPC_REPLY_TIMEOUT_MS
 
     var isConnected = false
         private set
@@ -272,16 +278,26 @@ internal class SignalingClient(
 
         log.debug(">>> RPC call: $method (id=$id)")
 
-        return suspendCoroutine { continuation ->
-            pendingRequests[id] = continuation
+        return try {
+            withTimeout(rpcReplyTimeoutMs) {
+                suspendCancellableCoroutine { continuation ->
+                    pendingRequests[id] = continuation
+                    continuation.invokeOnCancellation { pendingRequests.remove(id) }
 
-            if (!ws.send(message)) {
-                log.error("Failed to send RPC message for id=$id")
-                pendingRequests.remove(id)
-                continuation.resumeWithException(
-                    BandwidthRTCError.SignalingError("Failed to send message")
-                )
+                    if (!ws.send(message)) {
+                        log.error("Failed to send RPC message for id=$id")
+                        pendingRequests.remove(id)
+                        continuation.resumeWithException(
+                            BandwidthRTCError.SignalingError("Failed to send message")
+                        )
+                    }
+                }
             }
+        } catch (e: TimeoutCancellationException) {
+            // Rethrown as an ordinary failure: a timeout is a failed request, not a cancellation
+            // of the caller
+            log.error("No reply to RPC '$method' (id=$id) within ${rpcReplyTimeoutMs}ms")
+            throw BandwidthRTCError.SignalingError("No reply to $method within ${rpcReplyTimeoutMs}ms")
         }
     }
 

@@ -41,6 +41,7 @@ class BandwidthRTCResourceLifecycleTest {
         context = mockk(relaxed = true)
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -55,11 +56,7 @@ class BandwidthRTCResourceLifecycleTest {
 
     private val authParams = RtcAuthParams(endpointToken = "test-token")
 
-    private fun buildMockMediaStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun buildMockMediaStream(id: String): MediaStream = mockMediaStream(id)
 
     private suspend fun connectBrtc() {
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()

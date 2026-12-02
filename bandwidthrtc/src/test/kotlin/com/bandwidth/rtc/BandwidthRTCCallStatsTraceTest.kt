@@ -34,6 +34,7 @@ class BandwidthRTCCallStatsTraceTest {
     fun setUp() {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         scheduler = TestCoroutineScheduler()
         brtc = BandwidthRTC(
             context = mockk<Context>(relaxed = true),

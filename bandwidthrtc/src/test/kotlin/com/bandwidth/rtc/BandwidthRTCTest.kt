@@ -33,6 +33,7 @@ class BandwidthRTCTest {
         context = mockk(relaxed = true)
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -556,23 +557,41 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `ICE DISCONNECTED clears hasActiveCall`() = runTest {
+    fun `a transient ICE DISCONNECTED does not clear hasActiveCall`() = runTest {
         val iceHandler = captureIceHandler()
         assertTrue(brtc.hasActiveCall)
 
+        // ICE often recovers from DISCONNECTED on its own; the call is still there
         iceHandler?.invoke(PeerConnection.IceConnectionState.DISCONNECTED)
 
-        assertFalse(brtc.hasActiveCall)
+        assertTrue(brtc.hasActiveCall)
+        assertTrue(brtc.isConnected)
     }
 
     @Test
-    fun `ICE FAILED clears hasActiveCall`() = runTest {
+    fun `subscribe ICE FAILED is handled as a lost connection and recovered`() = runTest {
         val iceHandler = captureIceHandler()
         assertTrue(brtc.hasActiveCall)
 
         iceHandler?.invoke(PeerConnection.IceConnectionState.FAILED)
 
-        assertFalse(brtc.hasActiveCall)
+        // The recovery starts at once on this test's eager scope
+        coVerify(exactly = 1) { mockSignaling.connect(authParams, null, 1) }
+        verify(atLeast = 1) { mockSignaling.closeWithoutLeave() }
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `publish ICE FAILED is handled as a lost connection and recovered`() = runTest {
+        var publishIce: ((PeerConnection.IceConnectionState) -> Unit)? = null
+        every { mockPCManager.onPublishingIceConnectionStateChange = any() } answers { publishIce = firstArg() }
+        coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        brtc.connect(authParams)
+
+        publishIce?.invoke(PeerConnection.IceConnectionState.FAILED)
+
+        coVerify(exactly = 1) { mockSignaling.connect(authParams, null, 1) }
+        assertTrue(brtc.isConnected)
     }
 
     @Test
@@ -741,7 +760,7 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `subscribe ICE DISCONNECTED state fires onRemoteDisconnected`() = runTest {
+    fun `subscribe ICE DISCONNECTED does not fire onRemoteDisconnected`() = runTest {
         val iceHandler = captureIceHandler()
 
         var disconnected = false
@@ -749,19 +768,20 @@ class BandwidthRTCTest {
 
         iceHandler?.invoke(PeerConnection.IceConnectionState.DISCONNECTED)
 
-        assertTrue(disconnected)
+        assertFalse(disconnected)
     }
 
     @Test
-    fun `subscribe ICE FAILED state fires onRemoteDisconnected`() = runTest {
+    fun `subscribe ICE FAILED does not fire onRemoteDisconnected`() = runTest {
         val iceHandler = captureIceHandler()
 
         var disconnected = false
         brtc.onRemoteDisconnected = { disconnected = true }
 
+        // A failed peer is recovered, not reported as the far end hanging up
         iceHandler?.invoke(PeerConnection.IceConnectionState.FAILED)
 
-        assertTrue(disconnected)
+        assertFalse(disconnected)
     }
 
     @Test
@@ -825,11 +845,7 @@ class BandwidthRTCTest {
         brtc.connect(authParams)
     }
 
-    private fun buildMockMediaStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun buildMockMediaStream(id: String): MediaStream = mockMediaStream(id)
 
     /** Connects brtc and captures all event handlers registered with the signaling mock. */
     private suspend fun captureEventHandlers(): MutableMap<String, (String) -> Unit> {

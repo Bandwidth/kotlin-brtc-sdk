@@ -29,6 +29,7 @@ import org.junit.Before
 import org.junit.Test
 import org.webrtc.AudioTrack
 import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 
 /**
@@ -45,6 +46,7 @@ class BandwidthRTCSessionRecoveryTest {
     private val handlers = mutableMapOf<String, (String) -> Unit>()
     private val streamAvailable = slot<(MediaStream, List<MediaType>, TrackMetadata?) -> Unit>()
     private val subscribeIce = slot<(PeerConnection.IceConnectionState) -> Unit>()
+    private val heartbeat = slot<() -> Unit>()
     private val network = FakeNetworkMonitor()
 
     private val recovered = RecoverSessionResult(
@@ -59,6 +61,7 @@ class BandwidthRTCSessionRecoveryTest {
         context = mockk(relaxed = true)
         sig = mockk(relaxed = true)
         pcm = mockk(relaxed = true)
+        pcm.stubStreamContainers()
         every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
         coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
         coEvery { sig.offerSdp(any(), any()) } returns OfferSdpResult("answer")
@@ -67,6 +70,7 @@ class BandwidthRTCSessionRecoveryTest {
         coEvery { pcm.answerInitialOffer(any(), any()) } returns "answer"
         every { pcm.onStreamAvailable = capture(streamAvailable) } just Runs
         every { pcm.onSubscribingIceConnectionStateChange = capture(subscribeIce) } just Runs
+        every { pcm.onHeartbeat = capture(heartbeat) } just Runs
     }
 
     @After
@@ -419,9 +423,144 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(1, recoveredEvents.size)
         assertSame(available.single(), recoveredEvents.single().stream)
         assertEquals(mapOf("old-track" to "new-track"), recoveredEvents.single().trackIds)
-        verify { original.removeTrack(any<AudioTrack>()) }
-        verify { original.addTrack(any<AudioTrack>()) }
+        assertEquals("call-1", recoveredEvents.single().streamId)
+        // The facade is the SDK's container, never the peer's own stream, and now holds the new track
+        val facade = available.single().mediaStream
+        assertNotSame(original, facade)
+        assertEquals(listOf("new-track"), facade.audioTracks.map { it.id() })
         assertTrue(unavailable.isEmpty())
+    }
+
+    /**
+     * The proof the facade holds: an endpoint in a call loses its connection and is recovered on
+     * new peer connections, and the application sees nothing but one recovered event per stream.
+     */
+    @Test
+    fun `in a call, a recovery on new peers keeps every stream facade and reports each recovered once`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        val unavailable = mutableListOf<String>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.onStreamUnavailable = { unavailable.add(it) }
+        brtc.onStreamRecovered = { recoveredEvents.add(it) }
+        brtc.connect(authParams)
+
+        // In a call with two remote streams
+        val callA = liveStream("call-a", "a-old")
+        val callB = liveStream("call-b", "b-old")
+        streamAvailable.captured(callA, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000001"))
+        streamAvailable.captured(callB, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000002"))
+        val facadeA = available[0]
+        val facadeB = available[1]
+        assertTrue(brtc.hasActiveCall)
+
+        // The new subscribing peer connection delivers both streams again, on new tracks
+        val newA = liveStream("call-a", "a-new")
+        val newB = liveStream("call-b", "b-new")
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(newA, listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(newB, listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        // Recovered on new peers, not by a fresh connection: the only plain connect is the first one
+        verify(exactly = 1) { pcm.closePeerConnections() }
+        verify(exactly = 1) { pcm.setupSubscribingPeerConnection() }
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        assertTrue(brtc.isConnected)
+        assertTrue(brtc.hasActiveCall)
+
+        assertEquals("onStreamAvailable exactly once per stream in total", 2, available.size)
+        assertTrue("no onStreamUnavailable", unavailable.isEmpty())
+        assertEquals("one recovered event per stream", listOf("call-a", "call-b"), recoveredEvents.map { it.stream.streamId })
+        assertSame(facadeA, recoveredEvents[0].stream)
+        assertSame(facadeB, recoveredEvents[1].stream)
+        assertEquals(mapOf("a-old" to "a-new"), recoveredEvents[0].trackIds)
+        assertEquals(mapOf("b-old" to "b-new"), recoveredEvents[1].trackIds)
+
+        // The application's objects are the SDK's containers and now carry the new, live tracks
+        assertNotSame(callA, facadeA.mediaStream)
+        assertEquals(listOf("a-new"), facadeA.mediaStream.audioTracks.map { it.id() })
+        assertEquals(listOf("b-new"), facadeB.mediaStream.audioTracks.map { it.id() })
+        assertTrue(facadeA.mediaStream.audioTracks.all { it.state() == MediaStreamTrack.State.LIVE })
+    }
+
+    @Test
+    fun `a known stream renegotiated onto new tracks outside a recovery is rewired silently`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.onStreamRecovered = { recoveredEvents.add(it) }
+        brtc.connect(authParams)
+        val original = liveStream("call-1", "t-old")
+        streamAvailable.captured(original, listOf(MediaType.AUDIO), null)
+
+        val renegotiated = liveStream("call-1", "t-new")
+        streamAvailable.captured(renegotiated, listOf(MediaType.AUDIO), null)
+        // The same tracks reported again change nothing
+        streamAvailable.captured(renegotiated, listOf(MediaType.AUDIO), null)
+
+        // As in the JavaScript SDK: no second onStreamAvailable and no event, the facade just
+        // carries the new track
+        assertEquals(1, available.size)
+        assertTrue(recoveredEvents.isEmpty())
+        assertEquals(listOf("t-new"), available.single().mediaStream.audioTracks.map { it.id() })
+    }
+
+    // -------------------------------------------------------------------------
+    // Heartbeat watchdog
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `the heartbeat watchdog is not armed before the first gateway PING`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+
+        advanceTimeBy(60_000)
+        runCurrent()
+
+        coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `steady PINGs keep the session and silence after the last PING is a lost connection`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+
+        repeat(10) {
+            heartbeat.captured()
+            advanceTimeBy(3_000)
+            runCurrent()
+        }
+        coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
+
+        // The last PING came 3 s ago; the watchdog fires 10 s after it
+        advanceTimeBy(6_999)
+        runCurrent()
+        coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
+        advanceTimeBy(1)
+        runCurrent()
+
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+        verify(atLeast = 1) { sig.closeWithoutLeave() }
+    }
+
+    @Test
+    fun `a heartbeat timeout of zero turns the watchdog off`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams, RtcOptions(heartbeatTimeoutMs = 0))
+
+        heartbeat.captured()
+        advanceTimeBy(60_000)
+        runCurrent()
+
+        coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
     }
 
     @Test
@@ -594,16 +733,21 @@ class BandwidthRTCSessionRecoveryTest {
             it.networkMonitor = network
         }
 
-    private fun mockStream(id: String, trackIds: List<String> = emptyList()): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        val tracks = trackIds.map { trackId ->
-            mockk<AudioTrack>(relaxed = true).also { every { it.id() } returns trackId }
-        }
-        // audioTracks is a public final Java field, which a mock leaves unset
-        val field = MediaStream::class.java.getDeclaredField("audioTracks")
-        field.isAccessible = true
-        field.set(stream, tracks.toMutableList())
+    private fun mockStream(id: String, trackIds: List<String> = emptyList()): MediaStream = mockMediaStream(id, trackIds)
+
+    /**
+     * A stream whose removeTrack/addTrack really change its track list, holding one live track, so a
+     * test can see which tracks end up behind the application's object.
+     */
+    private fun liveStream(id: String, trackId: String): MediaStream {
+        val stream = mockStream(id, trackIds = listOf(trackId))
+        @Suppress("UNCHECKED_CAST")
+        val tracks = MediaStream::class.java.getDeclaredField("audioTracks")
+            .also { it.isAccessible = true }
+            .get(stream) as MutableList<AudioTrack>
+        tracks.forEach { every { it.state() } returns MediaStreamTrack.State.LIVE }
+        every { stream.removeTrack(any<AudioTrack>()) } answers { tracks.remove(firstArg<AudioTrack>()) }
+        every { stream.addTrack(any<AudioTrack>()) } answers { tracks.add(firstArg<AudioTrack>()) }
         return stream
     }
 

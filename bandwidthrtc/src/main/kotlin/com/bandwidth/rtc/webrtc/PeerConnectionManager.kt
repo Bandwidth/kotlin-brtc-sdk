@@ -58,6 +58,8 @@ class PeerConnectionManager(
     override var onStreamAvailable: ((MediaStream, List<MediaType>, TrackMetadata?) -> Unit)? = null
     override var onStreamUnavailable: ((String) -> Unit)? = null
     override var onSubscribingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
+    override var onPublishingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
+    override var onHeartbeat: (() -> Unit)? = null
     override var onDtmfSent: ((DtmfSentEvent) -> Unit)? = null
 
     @Volatile
@@ -228,6 +230,9 @@ class PeerConnectionManager(
             log.info("Peer connections closed; factory, audio device and local tracks kept")
         }
     }
+
+    override fun createStreamContainer(streamId: String): MediaStream? =
+        useNative { factory.createLocalMediaStream(streamId) }
 
     private fun closeDataChannelsAndPeerConnections() {
         listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
@@ -603,7 +608,9 @@ class PeerConnectionManager(
 
     override fun removeLocalTracks(streamId: String) {
         useNative {
-            val pc = publishingPC ?: return@useNative
+            // No publishing peer connection during a recovery; the captured tracks are still
+            // released, so an unpublish then takes effect at once.
+            val pc = publishingPC
             val stream = publishedStreams[streamId]
             if (stream == null) {
                 log.warn("removeLocalTracks: stream $streamId not found")
@@ -611,9 +618,9 @@ class PeerConnectionManager(
             }
 
             for (track in stream.audioTracks) {
-                val matchingSenders = pc.senders.filter { it.track()?.id() == track.id() }
+                val matchingSenders = pc?.senders?.filter { it.track()?.id() == track.id() } ?: emptyList()
                 for (sender in matchingSenders) {
-                    pc.removeTrack(sender)
+                    pc?.removeTrack(sender)
                     log.debug("Removed sender for track ${track.id()}")
                 }
                 track.setEnabled(false)
@@ -889,6 +896,7 @@ class PeerConnectionManager(
                 ) {
                     publishIceConnected = true
                 }
+                state?.let { onPublishingIceConnectionStateChange?.invoke(it) }
             } else if (pcType == PeerConnectionType.SUBSCRIBE) {
                 subscribeIceConnected = state == PeerConnection.IceConnectionState.CONNECTED ||
                     state == PeerConnection.IceConnectionState.COMPLETED
@@ -996,6 +1004,7 @@ class PeerConnectionManager(
                 val pong = DataChannel.Buffer(ByteBuffer.wrap("PONG".toByteArray(Charsets.UTF_8)), false)
                 dataChannel.send(pong)
                 log.debug("Heartbeat PONG sent")
+                onHeartbeat?.invoke()
             }
         }
     }

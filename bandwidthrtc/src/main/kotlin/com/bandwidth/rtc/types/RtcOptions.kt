@@ -41,5 +41,11 @@ data class RtcOptions(
      */
     val recoveryWindowMs: Long = 20_000,
     /** The pause between a failed recovery attempt and the next one starting. */
-    val recoveryAttemptIntervalMs: Long = 1_000
+    val recoveryAttemptIntervalMs: Long = 1_000,
+    /**
+     * Once the gateway's first heartbeat PING has arrived, a gap longer than this between PINGs is
+     * treated as a lost connection. The gateway sends one every 3 s and gives up on a device after
+     * 10 s of silence; this mirrors that. Zero or less turns the watchdog off.
+     */
+    val heartbeatTimeoutMs: Long = 10_000
 )

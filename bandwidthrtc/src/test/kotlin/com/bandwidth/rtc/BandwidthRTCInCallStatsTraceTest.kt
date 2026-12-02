@@ -47,6 +47,7 @@ class BandwidthRTCInCallStatsTraceTest {
     fun setUp() {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         scheduler = TestCoroutineScheduler()
         brtc = BandwidthRTC(
             context = mockk<Context>(relaxed = true),
@@ -81,11 +82,7 @@ class BandwidthRTCInCallStatsTraceTest {
         streamAvailable(mockStream(id), listOf(MediaType.AUDIO), null)
     }
 
-    private fun mockStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun mockStream(id: String): MediaStream = mockMediaStream(id)
 
     private fun logCount(prefix: String) = logged.count { it.startsWith(prefix) }
 
