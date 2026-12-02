@@ -8,7 +8,7 @@ import org.junit.Test
 class RemoteStreamRefsTest {
 
     @Test
-    fun `reads stream id and mid of every section still sending to us`() {
+    fun `R-29 reads stream id and mid of every section still sending to us`() {
         val sdp = listOf(
             "v=0",
             "o=- 1 2 IN IP4 127.0.0.1",
@@ -32,6 +32,10 @@ class RemoteStreamRefsTest {
             "a=mid:4",
             "a=sendrecv",
             "a=msid:call-2 track-d",
+            // No mid: the gateway could not rebuild it, so it is not presented (G6)
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+            "a=sendonly",
+            "a=msid:call-no-mid track-e",
             ""
         ).joinToString("\r\n")
 

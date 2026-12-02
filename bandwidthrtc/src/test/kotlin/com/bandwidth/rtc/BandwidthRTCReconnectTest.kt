@@ -78,7 +78,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `reconnect republishes retained streams with a single renegotiation`() = runTest {
+    fun `R-21 R-23 reconnect republishes retained streams with a single renegotiation`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -101,7 +101,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `unpublished streams are not replayed on reconnect`() = runTest {
+    fun `R-62 unpublished streams are not replayed on reconnect`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -121,7 +121,7 @@ class BandwidthRTCReconnectTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `server initiated close reconnects`() = runTest {
+    fun `R-01 server initiated close reconnects`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -136,7 +136,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `close code 1001 reconnects`() = runTest {
+    fun `R-03 close code 1001 reconnects`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -148,37 +148,37 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `close code 1000 is recovered`() = runTest {
+    fun `R-02 close code 1000 is recovered`() = runTest {
         assertRecoveredCloseCode(this, "1000")
     }
 
     @Test
-    fun `close code 4409 (reserved for displacement by another device) does not reconnect and surfaces an error`() = runTest {
+    fun `R-06 close code 4409 (reserved for displacement by another device) does not reconnect and surfaces an error`() = runTest {
         assertNonRetryableCloseCode(this, "4409")
     }
 
     @Test
-    fun `close code 4401 (reserved for an auth failure) does not reconnect and surfaces an error`() = runTest {
+    fun `R-05 close code 4401 (reserved for an auth failure) does not reconnect and surfaces an error`() = runTest {
         assertNonRetryableCloseCode(this, "4401")
     }
 
     @Test
-    fun `close code 1011 (internal gateway error) is recovered`() = runTest {
+    fun `R-04 close code 1011 (internal gateway error) is recovered`() = runTest {
         assertRecoveredCloseCode(this, "1011")
     }
 
     @Test
-    fun `unrecognized close code is recovered`() = runTest {
+    fun `R-04 unrecognized close code is recovered`() = runTest {
         assertRecoveredCloseCode(this, "9999")
     }
 
     @Test
-    fun `missing close code is recovered`() = runTest {
+    fun `R-04 missing close code is recovered`() = runTest {
         assertRecoveredCloseCode(this, "")
     }
 
     @Test
-    fun `abnormal closure with no close frame (1006) is recovered`() = runTest {
+    fun `R-01 abnormal closure with no close frame (1006) is recovered`() = runTest {
         // OkHttp's onFailure carries no close code; SignalingClient synthesizes 1006 for it
         // (see CLOSE_CODE_ABNORMAL), matching the browser/rpc-websockets convention.
         assertRecoveredCloseCode(this, "1006")
@@ -263,7 +263,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `no reconnect after application initiated disconnect`() = runTest {
+    fun `R-13 no reconnect after application initiated disconnect`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -277,7 +277,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `a fresh connection refused for a bad token reports the error`() = runTest {
+    fun `R-51 R-55 a fresh connection refused for a bad token reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -295,7 +295,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `a fresh connection refused because the endpoint is already connected reports the error`() = runTest {
+    fun `R-52 R-55 a fresh connection refused because the endpoint is already connected reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -313,7 +313,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `a failed fresh connection reports an error instead of failing silently`() = runTest {
+    fun `R-55 a failed fresh connection reports an error instead of failing silently`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -331,7 +331,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `republish failure surfaces an error`() = runTest {
+    fun `R-28 republish failure surfaces an error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)

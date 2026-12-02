@@ -283,18 +283,22 @@ class BandwidthRTCInCallStatsTraceTest {
     }
 
     @Test
-    fun `a call stream reported before the recovery rebuilds the peer connections ends as reconnect`() = runTest {
+    fun `R-26 a call stream reported during a recovery that does not succeed is never announced or traced`() = runTest {
+        var announced = 0
+        brtc.onStreamAvailable = { announced++ }
         brtc.connect(authParams)
         handlers["close"]?.invoke("1001")
 
-        // A late callback from the closed session, before the recovery attempt runs. The old peer
-        // connections are already gone, so the trace ends when the attempt is discarded.
-        callStreamStarts("stale-call")
+        // Reported while the session is down. A stream new to the application is announced only
+        // once a recovery succeeds; this one cannot (the gateway answers "not recovered"), so the
+        // attempt takes it away and the fresh connection starts from nothing.
+        callStreamStarts("call-during-recovery")
         advance(10_000)
-
-        assertEquals(1, logCount("Final in-call stats (reconnect)"))
         advance(inCallIntervalMs * 3)
+
+        assertEquals(0, announced)
         assertEquals(0, logCount("In-call stats:"))
+        assertEquals(0, logCount("Final in-call stats"))
     }
 
     @Test

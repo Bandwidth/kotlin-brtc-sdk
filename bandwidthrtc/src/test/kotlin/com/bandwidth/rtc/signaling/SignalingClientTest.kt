@@ -96,7 +96,7 @@ class SignalingClientTest {
         Regex("[?&]uniqueId=([^&]+)").find(url)!!.groupValues[1]
 
     @Test
-    fun `uniqueId is stable across connect calls on the same client`() = runTest {
+    fun `R-90 uniqueId is stable across connect calls on the same client`() = runTest {
         val urls = mutableListOf<String>()
         every { mockWebSocket.connect(capture(urls), any()) } answers {
             secondArg<WebSocketEventListener>().onOpen()
@@ -115,7 +115,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `uniqueId passed to the constructor is used by a replacement client`() = runTest {
+    fun `R-90 uniqueId passed to the constructor is used by a replacement client`() = runTest {
         val urls = mutableListOf<String>()
         every { mockWebSocket.connect(capture(urls), any()) } answers {
             secondArg<WebSocketEventListener>().onOpen()
@@ -315,7 +315,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `setMediaPreferences opts in to session recovery`() = runTest {
+    fun `R-93 setMediaPreferences opts in to session recovery`() = runTest {
         client.connect(authParams, defaultOptions)
         val sentMessages = respondTo("setMediaPreferences", """{"endpointId":"ep-1"}""")
 
@@ -329,7 +329,7 @@ class SignalingClientTest {
     // =========================================================================
 
     @Test
-    fun `a recovery connect adds recover=N to the URL`() = runTest {
+    fun `R-92 a recovery connect adds recover=N to the URL`() = runTest {
         val urls = mutableListOf<String>()
         every { mockWebSocket.connect(capture(urls), any()) } answers {
             capturedListener.set(secondArg())
@@ -342,7 +342,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `a first connect has no recover param`() = runTest {
+    fun `R-92 a first connect has no recover param`() = runTest {
         val urls = mutableListOf<String>()
         every { mockWebSocket.connect(capture(urls), any()) } answers {
             capturedListener.set(secondArg())
@@ -355,7 +355,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `recoverSession sends the attempt and stream ids and parses the result`() = runTest {
+    fun `R-20 recoverSession sends the attempt and stream ids and parses the result`() = runTest {
         client.connect(authParams, defaultOptions)
         val sentMessages = respondTo(
             "recoverSession",
@@ -381,7 +381,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `recoverSession parses cannotRecover`() = runTest {
+    fun `R-42 recoverSession parses cannotRecover`() = runTest {
         client.connect(authParams, defaultOptions)
         respondTo("recoverSession", """{"recovered":false,"reason":"cannotRecover"}""")
 
@@ -704,7 +704,7 @@ class SignalingClientTest {
     }
 
     @Test(expected = BandwidthRTCError.NotConnected::class)
-    fun `RPC call throws NotConnected when not connected`() = runTest {
+    fun `R-70 RPC call throws NotConnected when not connected`() = runTest {
         client.setMediaPreferences()
     }
 
@@ -713,7 +713,7 @@ class SignalingClientTest {
     // =========================================================================
 
     @Test
-    fun `disconnect fails pending requests with WebSocketDisconnected`() = runTest {
+    fun `R-35 disconnect fails pending requests with WebSocketDisconnected`() = runTest {
         client.connect(authParams, defaultOptions)
 
         // Don't respond to RPC - leave it pending
@@ -801,6 +801,46 @@ class SignalingClientTest {
     }
 
     @Test
+    fun `R-94 the endpoint token is in no log line and no diagnostics batch, on a first or a recovery connect`() = runTest {
+        val token = "eyJ-secret-endpoint-token-R94"
+        val logged = mutableListOf<String>()
+        val sink = com.bandwidth.rtc.util.LogSink { _, _, message -> logged.add(message) }
+        val sent = mutableListOf<String>()
+        val urls = mutableListOf<String>()
+        every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
+        every { mockWebSocket.connect(any(), any()) } answers {
+            urls.add(firstArg())
+            capturedListener.set(secondArg())
+            secondArg<WebSocketEventListener>().onOpen()
+        }
+        com.bandwidth.rtc.util.Logger.addSink(sink)
+        val batcher = DiagnosticsBatcher()
+        batcher.start()
+        try {
+            com.bandwidth.rtc.util.Logger.level = com.bandwidth.rtc.util.LogLevel.TRACE
+            val first = SignalingClient(webSocketFactory = { mockWebSocket }, diagnostics = batcher, uniqueId = "id-1")
+            first.connect(RtcAuthParams(endpointToken = token), defaultOptions)
+            capturedListener.get()?.onMessage("""{"jsonrpc":"2.0","method":"ready","params":{}}""")
+            first.closeWithoutLeave()
+            val recovery = SignalingClient(webSocketFactory = { mockWebSocket }, diagnostics = batcher, uniqueId = "id-1")
+            recovery.connect(RtcAuthParams(endpointToken = token), defaultOptions, recoverAttempt = 1)
+            // Sends the final diagnostics batch over the socket
+            recovery.disconnect()
+        } finally {
+            batcher.stop()
+            com.bandwidth.rtc.util.Logger.removeSink(sink)
+            com.bandwidth.rtc.util.Logger.level = com.bandwidth.rtc.util.LogLevel.WARN
+        }
+
+        // The token does go to the gateway, on the URL only
+        assertTrue(urls.all { it.contains("endpointToken=$token") })
+        assertTrue("the run logged something", logged.isNotEmpty())
+        assertEquals(emptyList<String>(), logged.filter { it.contains(token) })
+        assertTrue("a diagnostics batch was sent", sent.any { it.contains("deviceDiagnostics") })
+        assertEquals(emptyList<String>(), sent.filter { it.contains(token) })
+    }
+
+    @Test
     fun `R-35 a request in flight when the socket is closed without a leave fails and is not sent again`() = runTest {
         val sent = mutableListOf<String>()
         every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
@@ -815,7 +855,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `websocket failure after connect triggers disconnect`() = runTest {
+    fun `R-07 websocket failure after connect triggers disconnect`() = runTest {
         client.connect(authParams, defaultOptions)
         assertTrue(client.isConnected)
 
@@ -825,7 +865,7 @@ class SignalingClientTest {
     }
 
     @Test
-    fun `websocket failure with no close frame synthesizes abnormal close code 1006`() = runTest {
+    fun `R-07 websocket failure with no close frame synthesizes abnormal close code 1006`() = runTest {
         // OkHttp's onFailure carries no WebSocket close code (no close frame was ever received).
         // Synthesize 1006, the browser/rpc-websockets convention for an abnormal closure, so
         // callers of the "close" event see a consistent code regardless of failure path.
