@@ -82,51 +82,85 @@ class RemoteStreamFacadeInstrumentedTest {
         assertTrue("addTrack should throw: $addTrack", addTrack.exceptionOrNull() is IllegalStateException)
     }
 
-    /** The facade: an SDK-owned container that outlives the peer connection and takes the new track. */
+    /**
+     * The facade as a recovery drives it (facade contract point 7). The old receiving peer stays
+     * alive and playing while a second pair connects; the new track goes into the SDK-owned
+     * container before the old one comes out, and only then is the old peer disposed. Then an
+     * attempt that swapped its track and failed is undone, and a third pair takes over the empty
+     * container. Two live pairs share one factory and its audio device module throughout.
+     */
     @Test
-    fun theContainerFacadeKeepsItsObjectsAcrossADisposedAndRebuiltPeer() {
+    fun theContainerFacadeKeepsItsObjectsWhileTheOldPeerPlaysOnUntilTheNewOneHasDeliveredItsTrack() {
         val registry = RemoteStreamRegistry()
+        val createContainer: (String) -> MediaStream? = { id -> factory.createLocalMediaStream(id) }
         val first = connectPair("call-1")
         val firstTrackId = first.remoteTrack.id()
 
         val created = registry.onRemoteStream(
-            first.remoteStream, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000001")
-        ) { id -> factory.createLocalMediaStream(id) } as RemoteStreamRegistry.Result.New
+            first.remoteStream, listOf(MediaType.AUDIO), TrackMetadata(from = "+15550000001"), createContainer
+        ) as RemoteStreamRegistry.Result.New
         val facade = created.stream
         val container = facade.mediaStream
         assertEquals("call-1", container.id)
         assertEquals(listOf(firstTrackId), container.audioTracks.map { it.id() })
 
-        // The loss: tracks out of the container, then the old peers are disposed
-        registry.detachAll()
-        first.receiver.dispose()
-        first.sender.dispose()
-        assertEquals("the container survives its peer", "call-1", container.id)
-        assertTrue(container.audioTracks.isEmpty())
-
-        // The recovery: new peers deliver the same stream id on a new track
+        // The loss: the first pair stays up. A second pair connects alongside it
         val second = connectPair("call-1")
         val secondTrackId = second.remoteTrack.id()
-        val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null) { id ->
-            factory.createLocalMediaStream(id)
-        } as RemoteStreamRegistry.Result.Rewired
-
         Log.i(
             TAG,
-            "facade same=${rewired.stream === facade} container same=${rewired.stream.mediaStream === container} " +
-                "tracks=${container.audioTracks.map { "${it.id()}:${it.state()}" }} map=${rewired.trackIds}"
+            "two live pairs: first=${first.receiver.iceConnectionState()} second=${second.receiver.iceConnectionState()} " +
+                "old track=${first.remoteTrack.state()}"
         )
+        assertEquals("the old track still plays while the new pair connects", MediaStreamTrack.State.LIVE, first.remoteTrack.state())
+
+        val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null, createContainer)
+            as RemoteStreamRegistry.Result.Rewired
         assertSame(facade, rewired.stream)
         assertSame(container, rewired.stream.mediaStream)
-        assertEquals("+15550000001", rewired.stream.from)
+        assertEquals(listOf(secondTrackId), container.audioTracks.map { it.id() })
+        assertEquals(mapOf(firstTrackId to secondTrackId), rewired.trackIds)
+
+        // Only now is the old pair closed: the container keeps the new, live track
+        registry.detachAllExcept(setOf("call-1"))
+        first.receiver.dispose()
+        first.sender.dispose()
+        Log.i(
+            TAG,
+            "after the old pair is disposed: facade same=${rewired.stream === facade} container same=${rewired.stream.mediaStream === container} " +
+                "id=${container.id} tracks=${container.audioTracks.map { "${it.id()}:${it.state()}" }} map=${rewired.trackIds}"
+        )
+        assertEquals("call-1", container.id)
         assertEquals(listOf(secondTrackId), container.audioTracks.map { it.id() })
         assertEquals(MediaStreamTrack.State.LIVE, container.audioTracks.single().state())
-        assertEquals(mapOf(firstTrackId to secondTrackId), rewired.trackIds)
+
+        // An attempt that swapped its track and then failed: its track comes out before its pair is disposed
+        registry.detachAll()
+        second.receiver.dispose()
+        second.sender.dispose()
+        assertEquals("the container survives its peers", "call-1", container.id)
+        assertTrue(container.audioTracks.isEmpty())
+
+        // The next attempt takes over the empty container
+        val third = connectPair("call-1")
+        val thirdTrackId = third.remoteTrack.id()
+        val again = registry.onRemoteStream(third.remoteStream, listOf(MediaType.AUDIO), null, createContainer)
+            as RemoteStreamRegistry.Result.Rewired
+        Log.i(
+            TAG,
+            "after a failed attempt and a third pair: facade same=${again.stream === facade} container same=${again.stream.mediaStream === container} " +
+                "tracks=${container.audioTracks.map { "${it.id()}:${it.state()}" }}"
+        )
+        assertSame(facade, again.stream)
+        assertSame(container, again.stream.mediaStream)
+        assertEquals("+15550000001", again.stream.from)
+        assertEquals(listOf(thirdTrackId), container.audioTracks.map { it.id() })
+        assertEquals(MediaStreamTrack.State.LIVE, container.audioTracks.single().state())
 
         // The call ends: the container is disposed without touching the receiver's track
         registry.clear()
-        second.receiver.dispose()
-        second.sender.dispose()
+        third.receiver.dispose()
+        third.sender.dispose()
         Log.i(TAG, "container facade swap passed")
     }
 

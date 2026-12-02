@@ -77,6 +77,20 @@ class RemoteStreamRegistryTest {
     }
 
     @Test
+    fun `detachAllExcept empties only the streams that were not rewired`() {
+        val kept = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
+        val gone = (registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer) as RemoteStreamRegistry.Result.New).stream
+        registry.onRemoteStream(native("s1", "t1b"), listOf(MediaType.AUDIO), null, createContainer)
+
+        registry.detachAllExcept(setOf("s1"))
+
+        assertEquals(listOf("t1b"), kept.mediaStream.audioTracks.map { it.id() })
+        assertTrue(gone.mediaStream.audioTracks.isEmpty())
+        assertEquals(setOf("s1", "s2"), registry.streamIds())
+        assertEquals(mapOf("s1" to listOf("t1b"), "s2" to emptyList<String>()), registry.attachedTrackIds())
+    }
+
+    @Test
     fun `the same tracks reported again are a duplicate`() {
         registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer)
 

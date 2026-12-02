@@ -236,7 +236,7 @@ class BandwidthRTCInCallStatsTraceTest {
 
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.closePeerConnections()
+            mockPCManager.closePeerConnections(retainSubscribing = true)
         }
         assertEquals(1, logCount("Final in-call stats (connection lost):"))
     }

@@ -16,10 +16,11 @@ import org.webrtc.MediaStream
  *
  * The facade's MediaStream is an SDK-owned container made by the media factory, not the stream the
  * peer connection delivers: that one belongs to its peer connection and is disposed with it. The
- * remote audio tracks are attached to the container and moved when their source changes. A
+ * remote audio tracks are attached to the container and moved when their source changes: the new
+ * track goes in before the old one comes out, so a stream that had a live track always has one. A
  * container must lose its remote tracks before the peer connection that owns them is disposed
- * ([detachAll]), and is disposed only once it holds no remote track ([remove], [clear]), so no
- * track is ever disposed twice. The media factory has to outlive every container.
+ * ([detachAll], [detachAllExcept]), and is disposed only once it holds no remote track ([remove],
+ * [clear]), so no track is ever disposed twice. The media factory has to outlive every container.
  *
  * The audio device plays every remote track whatever stream holds it, so the container never
  * affects what the user hears.
@@ -106,6 +107,30 @@ internal class RemoteStreamRegistry {
             entry.attached.clear()
         }
     }
+
+    /**
+     * Takes the remote tracks out of every container except those of [keep]. A recovery calls it
+     * once the new subscribing peer connection has delivered its tracks: the streams in [keep] were
+     * rewired onto them, and the rest still hold tracks of the old connection, which is about to be
+     * closed.
+     */
+    @Synchronized
+    fun detachAllExcept(keep: Set<String>) {
+        for ((streamId, entry) in entries) {
+            if (streamId in keep) {
+                continue
+            }
+            for (track in entry.attached) {
+                entry.container.removeTrack(track)
+            }
+            entry.attached.clear()
+        }
+    }
+
+    /** The ids of the remote tracks attached to each stream now, by stream id. */
+    @Synchronized
+    fun attachedTrackIds(): Map<String, List<String>> =
+        entries.mapValues { (_, entry) -> entry.attached.map { it.id() } }
 
     /** Forgets a stream whose call ended and disposes its container. Returns it, or null if not held. */
     @Synchronized

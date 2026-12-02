@@ -217,7 +217,7 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         verify(exactly = 0) { pcm.cleanup() }
-        verify(exactly = 1) { pcm.closePeerConnections() }
+        verify(exactly = 1) { pcm.closePeerConnections(retainSubscribing = true) }
         // New peer connections, offers answered, both connected, local stream offered again
         verify(exactly = 1) { pcm.setupPublishingPeerConnection() }
         verify(exactly = 1) { pcm.setupSubscribingPeerConnection() }
@@ -468,7 +468,7 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         // Recovered on new peers, not by a fresh connection: the only plain connect is the first one
-        verify(exactly = 1) { pcm.closePeerConnections() }
+        verify(exactly = 1) { pcm.closePeerConnections(retainSubscribing = true) }
         verify(exactly = 1) { pcm.setupSubscribingPeerConnection() }
         coVerify(exactly = 1) { sig.connect(any(), any(), null) }
         assertTrue(brtc.isConnected)
@@ -487,6 +487,82 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(listOf("a-new"), facadeA.mediaStream.audioTracks.map { it.id() })
         assertEquals(listOf("b-new"), facadeB.mediaStream.audioTracks.map { it.id() })
         assertTrue(facadeA.mediaStream.audioTracks.all { it.state() == MediaStreamTrack.State.LIVE })
+    }
+
+    /**
+     * Facade contract point 7: the old subscribing peer keeps feeding the facade through the outage,
+     * and its track leaves only once the new peer's track is in.
+     */
+    @Test
+    fun `R-22 the facade keeps the old track until the new subscribing peer has delivered its own`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t-old"), listOf(MediaType.AUDIO), null)
+        val facade = available.single().mediaStream
+
+        var tracksWhenNewPeerAnswered: List<String>? = null
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            tracksWhenNewPeerAnswered = facade.audioTracks.map { it.id() }
+            streamAvailable.captured(liveStream("call-1", "t-new"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        var tracksWhenOldPeerClosed: List<String>? = null
+        every { pcm.closeRetiredSubscribing() } answers { tracksWhenOldPeerClosed = facade.audioTracks.map { it.id() } }
+        // The recovery socket takes a moment to open, so there is an outage to look into
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals("the outage does not empty the facade", listOf("t-old"), facade.audioTracks.map { it.id() })
+
+        advanceUntilIdle()
+
+        assertEquals(listOf("t-old"), tracksWhenNewPeerAnswered)
+        assertEquals("the old peer is closed only once the new track is in", listOf("t-new"), tracksWhenOldPeerClosed)
+        verify(exactly = 1) { pcm.closePeerConnections(retainSubscribing = true) }
+        verify(exactly = 1) { pcm.closeRetiredSubscribing() }
+        assertEquals(listOf("t-new"), facade.audioTracks.map { it.id() })
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-49 an attempt that fails after swapping a track is undone, and the next maps from the track the app last saw`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        brtc.onStreamAvailable = { available.add(it) }
+        brtc.onStreamRecovered = { recoveredEvents.add(it) }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val facade = available.single().mediaStream
+
+        var attempt = 0
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            attempt++
+            streamAvailable.captured(liveStream("call-1", "t${attempt + 1}"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        // recovered: true on the first attempt, but its peers never connect
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            waits++
+            if (waits == 1) {
+                throw BandwidthRTCError.ConnectionFailed("peers did not connect")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+        coVerify(exactly = 1) { sig.connect(authParams, null, 2) }
+        assertEquals(1, available.size)
+        assertEquals("one recovered event, from the successful attempt", 1, recoveredEvents.size)
+        assertSame(available.single(), recoveredEvents.single().stream)
+        assertEquals("from the track the app last saw to the newest", mapOf("t1" to "t3"), recoveredEvents.single().trackIds)
+        assertEquals(listOf("t3"), facade.audioTracks.map { it.id() })
     }
 
     @Test

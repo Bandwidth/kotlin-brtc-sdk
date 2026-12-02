@@ -161,7 +161,12 @@ class BandwidthRTC(
      */
     private class Recovery(
         val subscribeStreams: List<SubscribeStreamRef>,
-        val streamsAtLoss: Set<String>
+        val streamsAtLoss: Set<String>,
+        /**
+         * The remote track ids each stream's object held when the connection was lost: the tracks
+         * the application last saw, which a recovered event maps from whichever attempt succeeds.
+         */
+        val trackIdsAtLoss: Map<String, List<String>>
     ) {
         lateinit var job: Job
 
@@ -179,6 +184,14 @@ class BandwidthRTC(
 
         /** Remote streams the current attempt's subscribing peer connection brought back. */
         val returnedStreams: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+        /**
+         * Whether the current attempt's subscribing peer connection has taken over the stream
+         * objects from the old one, which is then closed. Until it has, the old connection keeps
+         * playing through them and a failed attempt leaves them alone.
+         */
+        @Volatile
+        var subscribingTakenOver = false
 
         /**
          * Recovered-stream events of the current attempt, in arrival order, sent only once the
@@ -1014,7 +1027,8 @@ class BandwidthRTC(
                 sessionState.value = SessionState.RECOVERING
                 r = Recovery(
                     subscribeStreams = pcMgr?.remoteStreamRefs() ?: emptyList(),
-                    streamsAtLoss = remoteStreams.streamIds()
+                    streamsAtLoss = remoteStreams.streamIds(),
+                    trackIdsAtLoss = remoteStreams.attachedTrackIds()
                 )
                 // Started below, once the old peer connections are closed
                 r.job = scope.launch(start = CoroutineStart.LAZY) { runRecovery(r) }
@@ -1035,11 +1049,11 @@ class BandwidthRTC(
             return
         }
 
-        // The remote tracks leave the application's stream objects before their peer connections
-        // are disposed. The factory, the audio device and the captured local tracks stay for the
-        // new peer connections, so those stream objects are never freed during a recovery.
-        remoteStreams.detachAll()
-        pcMgr?.closePeerConnections()
+        // The subscribing peer connection is retired, not closed: its tracks keep playing from the
+        // application's stream objects until a new one has delivered their replacements (facade
+        // contract point 7). The factory, the audio device and the captured local tracks stay for
+        // the new peer connections, so those stream objects are never freed during a recovery.
+        pcMgr?.closePeerConnections(retainSubscribing = true)
         r.job.start()
     }
 
@@ -1159,9 +1173,18 @@ class BandwidthRTC(
             val answer = pcMgr.answerInitialOffer(sdpOffer = offer, pcType = PeerConnectionType.PUBLISH)
             sig.answerSdp(sdpAnswer = answer, peerType = "publish")
         }
-        result.subscribeSdpOffer?.sdpOffer?.let { offer ->
-            val answer = pcMgr.answerInitialOffer(sdpOffer = offer, pcType = PeerConnectionType.SUBSCRIBE)
-            sig.answerSdp(sdpAnswer = answer, peerType = "subscribe")
+        try {
+            result.subscribeSdpOffer?.sdpOffer?.let { offer ->
+                val answer = pcMgr.answerInitialOffer(sdpOffer = offer, pcType = PeerConnectionType.SUBSCRIBE)
+                sig.answerSdp(sdpAnswer = answer, peerType = "subscribe")
+            }
+        } finally {
+            // Applying the new subscribe offer delivered its tracks, and each was added to its
+            // stream object before the old one came out. Whatever still holds a track of the old
+            // connection was not brought back; it is emptied, then the old connection is closed.
+            remoteStreams.detachAllExcept(r.returnedStreams)
+            pcMgr.closeRetiredSubscribing()
+            r.subscribingTakenOver = true
         }
         // The recovery is complete when both new peer connections are connected
         pcMgr.waitForIceConnected()
@@ -1184,7 +1207,13 @@ class BandwidthRTC(
         endInCallStatsTrace("reconnect")
         signaling?.closeWithoutLeave()
         signaling = null
-        remoteStreams.detachAll()
+        val r = recovery
+        if (r == null || r.subscribingTakenOver) {
+            // The stream objects hold this attempt's tracks: out before its connections close
+            remoteStreams.detachAll()
+        }
+        r?.subscribingTakenOver = false
+        // A subscribing connection still retired from the loss is kept for the next attempt
         peerConnectionManager?.closePeerConnections()
     }
 
@@ -1210,10 +1239,14 @@ class BandwidthRTC(
                 val r = recovery
                 Logger.info("Remote stream rewired onto new tracks: ${stream.streamId}")
                 if (r != null) {
-                    // Reported once the recovery has succeeded, not by an attempt that may yet fail
+                    // Reported once the recovery has succeeded, not by an attempt that may yet fail.
+                    // Mapped from the tracks the application last saw: an earlier failed attempt
+                    // may have swapped them already.
+                    val newTrackIds = native.audioTracks.map { it.id() }
+                    val trackIds = (r.trackIdsAtLoss[stream.streamId] ?: emptyList()).zip(newTrackIds).toMap()
                     r.returnedStreams.add(stream.streamId)
                     synchronized(r.recoveredEvents) {
-                        r.recoveredEvents[stream.streamId] = StreamRecoveredEvent(stream.streamId, stream, result.trackIds)
+                        r.recoveredEvents[stream.streamId] = StreamRecoveredEvent(stream.streamId, stream, trackIds)
                     }
                 } else {
                     // A known stream renegotiated onto new tracks on the live session: the

@@ -37,8 +37,17 @@ interface PeerConnectionManagerInterface {
      * Closes both peer connections but keeps the factory, the audio device and the captured local
      * tracks, so a recovery can build new peer connections around the same media. [cleanup] is
      * still what ends the session for good.
+     *
+     * With [retainSubscribing], the subscribing peer connection is retired instead of closed: it
+     * stays alive, so its remote tracks keep playing from the application's stream objects until
+     * a new subscribing peer connection has delivered their replacements, and every event it raises
+     * from then on is ignored. A retired peer connection is closed by [closeRetiredSubscribing] or
+     * by [cleanup]. One that is already retired is kept as it is.
      */
-    fun closePeerConnections()
+    fun closePeerConnections(retainSubscribing: Boolean = false)
+
+    /** Closes and disposes the retired subscribing peer connection, if there is one. */
+    fun closeRetiredSubscribing()
 
     /**
      * An empty, SDK-owned stream under [streamId], made by this manager's media factory: the

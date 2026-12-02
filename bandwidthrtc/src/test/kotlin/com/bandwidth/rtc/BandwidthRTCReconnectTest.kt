@@ -258,7 +258,7 @@ class BandwidthRTCReconnectTest {
 
         handlers["close"]?.invoke("")
 
-        verify(exactly = 1) { mockPCManager.closePeerConnections() }
+        verify(exactly = 1) { mockPCManager.closePeerConnections(retainSubscribing = true) }
         verify(exactly = 0) { mockPCManager.cleanup() }
     }
 

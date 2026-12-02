@@ -134,7 +134,7 @@ class BandwidthRTCCallStatsTraceTest {
         // follows starts a trace of its own, so only the read taken at the loss is checked here.
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.closePeerConnections()
+            mockPCManager.closePeerConnections(retainSubscribing = true)
         }
         verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
     }
