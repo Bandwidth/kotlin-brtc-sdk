@@ -410,6 +410,57 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "LA bytes PASS")
     }
 
+    /**
+     * The recovery's subscribe peer sends the stream on the same msid track id as before
+     * ("gw-track-1"). It is still a new track on a new peer connection, so the facade must swap to it.
+     */
+    @Test
+    fun aRecoveryThatRepeatsTheMsidTrackIdStillSwapsTheTrack() {
+        gateway.reuseTrackIdsOnRecovery = true
+        val call = startCall("RT", gateway)
+        val facade = call.available.single()
+        val media = facade.mediaStream
+        val oldTrack = media.audioTracks.single()
+        val before = bytesReceivedRise(call.sdk, "RT before loss")
+        assertTrue("bytesReceived rises before the loss: $before", before.received1 > before.received0)
+
+        loseConnection("RT loss")
+        // Not asserted here: whether it fires at all is part of what this test checks
+        awaitSize(call.recovered, 1, 15)
+        awaitRecovery("RT")
+        val tracks = media.audioTracks.toList()
+        // A track the facade still holds may already be disposed, so every read here is guarded
+        val trackStates = tracks.map { describeTrack(it) }
+        Log.i(
+            TAG,
+            "RT after recovery: gwTrack=${gateway.currentSubscribeTrackId} facade tracks=$trackStates " +
+                "sameJavaTrackObjectAsBefore=${tracks.map { it === oldTrack }}"
+        )
+        val usable = tracks.size == 1 && runCatching { tracks.single().id() }.isSuccess
+        val sink = if (usable) {
+            sampleTrack(tracks.single(), "RT after recovery")
+        } else {
+            null
+        }
+        val after = bytesReceivedRise(call.sdk, "RT after recovery")
+        Log.i(
+            TAG,
+            "RT events: onStreamAvailable=${call.available.size} onStreamUnavailable=${call.unavailable.size} " +
+                "onStreamRecovered=${call.recovered.size} trackIds=${call.recovered.map { it.trackIds }} " +
+                "sameFacade=${call.recovered.map { it.stream === facade }} rpc=${gateway.callsSinceLoss()}"
+        )
+
+        assertEquals("onStreamRecovered once", 1, call.recovered.size)
+        assertSame("the same RtcStream", facade, call.recovered.single().stream)
+        assertEquals("trackIds maps the repeated id onto itself", mapOf("gw-track-1" to "gw-track-1"), call.recovered.single().trackIds)
+        assertEquals("one track on the facade", 1, tracks.size)
+        assertEquals("the facade's track is LIVE", "gw-track-1:LIVE", trackStates.single())
+        Log.i(TAG, "RT events PASS")
+        assertTrue("decoded audio reaches the facade's track: $sink", (sink?.calls ?: 0) > 0)
+        assertTrue("bytesReceived rises after recovery: $after", after.received1 > after.received0)
+        Log.i(TAG, "RT audio PASS")
+    }
+
     // -------------------------------------------------------------------------
     // Shared steps
     // -------------------------------------------------------------------------
@@ -462,6 +513,10 @@ class RecoveryDeviceProofInstrumentedTest {
         )
         return Call(sdk, published, available, unavailable, recovered)
     }
+
+    /** "id:state", or what reading it threw (a disposed native track throws IllegalStateException). */
+    private fun describeTrack(track: MediaStreamTrack): String =
+        runCatching { "${track.id()}:${track.state()}" }.getOrElse { e -> "<${e.javaClass.simpleName}: ${e.message}>" }
 
     /** Waits for the republish offer that ends a recovery, then lets late callbacks land. */
     private fun awaitRecovery(label: String) {
@@ -627,6 +682,16 @@ class RecoveryDeviceProofInstrumentedTest {
         @Volatile
         var failConnectForRecover: Set<Int> = emptySet()
 
+        /**
+         * A recovery's subscribe peer sends each stream on the same msid track id as the first
+         * session's peer did, as a gateway that derives track ids from the call may.
+         */
+        @Volatile
+        var reuseTrackIdsOnRecovery = false
+
+        // Stream id -> the track id the first (setMediaPreferences) peer sent it on
+        private val firstTrackIds = LinkedHashMap<String, String>()
+
         /** Every connect: its label and when it was made, on SystemClock.elapsedRealtime(). */
         val connects: MutableList<kotlin.Pair<String, Long>> = Collections.synchronizedList(mutableListOf())
 
@@ -689,7 +754,7 @@ class RecoveryDeviceProofInstrumentedTest {
             calls.add("recoverSession")
             recoverParams.add(params)
             // A different pod: new peers; the old ones are disposed by the test, not here
-            val (publishOffer, subscribeOffer) = buildPeers()
+            val (publishOffer, subscribeOffer) = buildPeers(recovery = true)
             return RecoverSessionResult(
                 endpointId = "endpoint-1",
                 deviceId = "device-1",
@@ -709,7 +774,7 @@ class RecoveryDeviceProofInstrumentedTest {
 
         override suspend fun setMediaPreferences(autoAccept: Boolean): SetMediaPreferencesResult {
             calls.add("setMediaPreferences")
-            val (publishOffer, subscribeOffer) = buildPeers()
+            val (publishOffer, subscribeOffer) = buildPeers(recovery = false)
             return SetMediaPreferencesResult(
                 endpointId = "endpoint-1",
                 deviceId = "device-1",
@@ -758,8 +823,9 @@ class RecoveryDeviceProofInstrumentedTest {
         /**
          * A new publish peer (receives the SDK's audio) and subscribe peer (sends one new audio track
          * per stream in [streamIds]); returns their offers once ICE gathering is complete (no trickle).
+         * A [recovery] peer reuses the first session's track ids when [reuseTrackIdsOnRecovery] is set.
          */
-        private fun buildPeers(): kotlin.Pair<String, String> {
+        private fun buildPeers(recovery: Boolean): kotlin.Pair<String, String> {
             val publishGathered = CountDownLatch(1)
             val subscribeGathered = CountDownLatch(1)
             val publish = factory.createPeerConnection(config(), GatheringObserver(publishGathered))!!
@@ -773,7 +839,16 @@ class RecoveryDeviceProofInstrumentedTest {
                 val source = factory.createAudioSource(MediaConstraints())
                 val track = synchronized(lock) {
                     sources.add(source)
-                    factory.createAudioTrack("gw-track-${++trackCounter}", source).also { tracks.add(it) }
+                    val reused = if (recovery && reuseTrackIdsOnRecovery) {
+                        firstTrackIds[streamId]
+                    } else {
+                        null
+                    }
+                    val trackId = reused ?: "gw-track-${++trackCounter}"
+                    if (!recovery) {
+                        firstTrackIds.putIfAbsent(streamId, trackId)
+                    }
+                    factory.createAudioTrack(trackId, source).also { tracks.add(it) }
                 }
                 subscribe.addTrack(track, listOf(streamId))
                 sent[streamId] = track.id()
