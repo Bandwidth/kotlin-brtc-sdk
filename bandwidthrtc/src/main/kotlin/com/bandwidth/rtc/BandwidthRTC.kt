@@ -137,10 +137,14 @@ class BandwidthRTC(
     var onStreamRecovered: ((StreamRecoveredEvent) -> Unit)? = null
 
     /**
-     * Identifies this SDK instance to the gateway. Generated once and sent on every connect(),
-     * including reconnects (which build a fresh SignalingClient), matching the JS SDK.
+     * Identifies this device to the gateway. Generated with the instance and sent on every connect:
+     * the application's own connect() calls and every recovery connect keep it. Only the fresh
+     * connection after a failed recovery replaces it, once at the start of that phase, so the
+     * gateway admits it as a new device while it may still hold the old one (user decision G18).
+     * An application's connect() after disconnect() keeps it (lead default, on the user's list).
      */
-    private val uniqueId: String = UUID.randomUUID().toString()
+    @Volatile
+    private var uniqueId: String = UUID.randomUUID().toString()
 
     internal var signaling: SignalingClientInterface? = null
     internal var peerConnectionManager: PeerConnectionManagerInterface? = null
@@ -222,6 +226,13 @@ class BandwidthRTC(
 
         /** Completed when the application calls disconnect() while this recovery runs. */
         val leaveRequested = CompletableDeferred<Unit>()
+
+        /**
+         * Whether the current fresh-connection try's socket has opened. Before it has, a failure is
+         * tried again within the fresh window; after, it ends the session (G17, G18).
+         */
+        @Volatile
+        var freshSocketOpened = false
 
         /** Remote streams the current attempt's subscribing peer connection brought back. */
         val returnedStreams: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -509,8 +520,8 @@ class BandwidthRTC(
         if (openWithinMs == null) {
             sig.connect(authParams = authParams, options = options)
         } else {
-            // The fresh connection after a failed recovery is bounded like the recovery itself: a
-            // socket that has not opened this long after it started ends the session (G6 O-5)
+            // A fresh-connection try: one whose socket has not opened when the fresh window ends is
+            // abandoned (G18; the rule of G3 for recovery attempts)
             val deadline = clock() + openWithinMs
             val opened = coroutineScope {
                 val connecting = async { sig.connect(authParams = authParams, options = options) }
@@ -529,6 +540,10 @@ class BandwidthRTC(
             if (!opened) {
                 throw BandwidthRTCError.ConnectionFailed("the fresh connection's socket did not open within ${openWithinMs}ms")
             }
+        }
+        if (isReconnectAttempt) {
+            // From here a failure of this fresh try ends the session instead of being tried again
+            recovery?.freshSocketOpened = true
         }
 
         if (isReconnectAttempt) {
@@ -1742,26 +1757,72 @@ class BandwidthRTC(
             return
         }
 
-        Logger.info("Session not recovered - making one fresh connection")
+        // The fresh connection phase (G18). The fresh connection is a new device: one new uniqueId
+        // for the whole phase, made here and kept by every try (a refused try leaves no state on
+        // the gateway, and a new id per try could collide with a half-open earlier one), by later
+        // recovery connects and by the application's later connect() calls.
+        Logger.info("Session not recovered - starting the fresh connection as a new device")
+        uniqueId = UUID.randomUUID().toString()
         // A new session: its recovery connects count from 1 again
         recoverAttemptCount = 0
-        val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
-        // The fresh connection's own: a loss of its socket or peers completes it
-        r.attemptLost = CompletableDeferred()
-        try {
-            establishSession(isReconnectAttempt = true, openWithinMs = windowMs)
-        } catch (e: CancellationException) {
-            discardAttempt()
-            throw e
-        } catch (e: Exception) {
-            Logger.error("Fresh connection failed - session is over: ${e.message}")
-            discardAttempt()
-            if (r.leaveRequested.isCompleted) {
-                leaveAfterRecovery(r)
-            } else {
-                failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
+        val freshWindowMs = options?.freshConnectionWindowMs ?: RtcOptions().freshConnectionWindowMs
+        val intervalMs = options?.recoveryAttemptIntervalMs ?: RtcOptions().recoveryAttemptIntervalMs
+        val freshDeadline = clock() + freshWindowMs
+        var freshTry = 0
+        while (true) {
+            freshTry++
+            Logger.info("Fresh connection try $freshTry")
+            // This try's own: a loss of its socket or peers completes it
+            r.attemptLost = CompletableDeferred()
+            r.freshSocketOpened = false
+            try {
+                establishSession(isReconnectAttempt = true, openWithinMs = (freshDeadline - clock()).coerceAtLeast(0))
+                break
+            } catch (e: CancellationException) {
+                discardAttempt()
+                throw e
+            } catch (e: Exception) {
+                discardAttempt()
+                if (r.leaveRequested.isCompleted) {
+                    // Silence after disconnect() (G16); a leave went out only if a socket had opened
+                    leaveAfterRecovery(r)
+                    return
+                }
+                val code = r.terminalCloseCode
+                if (code != null) {
+                    Logger.error("Close code $code on the fresh connection is reserved for a session that cannot continue")
+                    failRecovery(r, BandwidthRTCError.ConnectionFailed("WebSocket closed with code $code"), BandwidthRTCErrorCode.CONNECTION_CLOSED)
+                    return
+                }
+                if (!isRetriedFreshFailure(r)) {
+                    Logger.error("Fresh connection lost after its socket opened - session is over: ${e.message}")
+                    failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
+                    return
+                }
+                if (clock() >= freshDeadline) {
+                    Logger.error("Fresh connection window of ${freshWindowMs}ms has ended - session is over: ${e.message}")
+                    failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
+                    return
+                }
+                Logger.warn("Fresh connection try $freshTry failed before its socket opened, trying again: ${e.message}")
+                // The pause, never past the window's end. A new network becoming available cuts it
+                // short; disconnect() ends the phase at once.
+                withTimeoutOrNull(minOf(intervalMs, (freshDeadline - clock()).coerceAtLeast(0))) {
+                    select<Unit> {
+                        r.networkChanged.onReceive { }
+                        r.leaveRequested.onAwait { }
+                    }
+                }
+                if (r.leaveRequested.isCompleted) {
+                    leaveAfterRecovery(r)
+                    return
+                }
+                if (clock() >= freshDeadline) {
+                    Logger.error("Fresh connection window of ${freshWindowMs}ms has ended - session is over: ${e.message}")
+                    failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
+                    return
+                }
             }
-            return
         }
 
         beforeSessionUp?.invoke()
@@ -1801,6 +1862,15 @@ class BandwidthRTC(
             safeCallback("onError") { onError?.invoke(republishError) }
         }
     }
+
+    /**
+     * Which failures of a fresh-connection try are tried again: every failure before the try's
+     * socket opened, whatever its cause (409 while the gateway still holds the old device, 503, no
+     * network, and 403 too, for parity with the browser, which cannot see the HTTP status of a
+     * refused WebSocket). After the socket opened, none: a loss before the session is established
+     * ends it (G17). Lead ruling on G18; the user may narrow it, and this is the one place to do so.
+     */
+    private fun isRetriedFreshFailure(r: Recovery): Boolean = !r.freshSocketOpened
 
     /**
      * Offers the published streams again once the session is back. A failure leaves the session up

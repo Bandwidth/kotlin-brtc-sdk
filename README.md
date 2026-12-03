@@ -123,7 +123,7 @@ val brtc = BandwidthRTC(context: Context, logLevel: LogLevel = LogLevel.WARN)
 | `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered. Use `onStreamUnavailable` and `onError` |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 remote playout samples (for visualization) |
-| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered and the one fresh connection failed, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered and the fresh connection was not admitted within its window or was lost before it was established, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
 | `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
 
 ### Session recovery
@@ -150,13 +150,18 @@ a new default network becoming available) starts a recovery instead of ending th
   `declineStream`, `sendDtmf`) are rejected with `NotConnected`. `unpublish` releases the stream's
   media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
   starts nothing new: it returns when the session is back and throws if it ends.
-- If the session cannot be recovered, the SDK reports its call streams ended and makes one fresh
-  connection itself, bounded by the window value. If that fails, or its connection is lost before
-  it is established (its setup done and its peer connections built), each remaining call stream
-  gets `onStreamUnavailable`, then `onError` fires once with `terminal = true`. Once established
-  it is a normal session, and a later loss starts a normal recovery. If published streams cannot
-  be offered again once the session is back, `onError` fires with `terminal = false` and the
-  session stays up.
+- If the session cannot be recovered, the SDK reports its call streams ended and makes a fresh
+  connection itself, as a new device: a new `uniqueId`, made once for this phase and kept from then
+  on. A try refused before its socket opens (for example 409 while the gateway still holds the old
+  device, 503, 403 or no network) is tried again every `RtcOptions.recoveryAttemptIntervalMs` until
+  `RtcOptions.freshConnectionWindowMs` (default 50 s: 25 s gateway hold + 20 s takeover + 5 s
+  re-invite wait) has passed. The app hears nothing per try. If no try is admitted in time, or a
+  try's connection is lost after its socket opened but before it is established (its setup done
+  and its peer connections built), each remaining call stream gets `onStreamUnavailable`, then
+  `onError` fires once with `terminal = true`. Once established it is a normal session, with one
+  `onReady`, and a later loss starts a normal recovery. If published streams cannot be offered
+  again once the session is back, `onError` fires with `terminal = false` and the session stays
+  up.
 - Once the app has called `disconnect()`, it hears nothing more about that session: no
   `onStreamUnavailable`, `onStreamRecovered` or `onStreamAvailable`, and no `onError`. This holds
   whether `disconnect()` was called during a recovery, while the streams were offered again, or

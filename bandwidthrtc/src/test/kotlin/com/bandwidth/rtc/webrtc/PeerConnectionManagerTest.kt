@@ -423,6 +423,44 @@ class PeerConnectionManagerTest {
         assertEquals(5, manager.subscribeSdpRevision)
     }
 
+    /**
+     * R-38 (lead ruling): an offer whose revision is not higher than the last one applied on that
+     * peer connection is dropped, an equal one as well as an older one. A subscribing connection
+     * rebuilt by a recovery starts again, so the first offer from a new gateway pod, whose counter
+     * starts fresh, is applied whatever its revision.
+     */
+    @Test
+    fun `R-38 an offer whose revision is not newer is dropped, and a rebuilt subscribing connection starts again`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.handleSubscribeSdpOffer("offer1", sdpRevision = 5, metadata = null)
+
+        for (stale in listOf(5L, 3L)) {
+            try {
+                manager.handleSubscribeSdpOffer("offer-$stale", sdpRevision = stale, metadata = null)
+                fail("Expected SdpNegotiationFailed for revision $stale")
+            } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
+                assertTrue(e.message!!.contains("Stale"))
+            }
+        }
+        assertEquals(5, manager.subscribeSdpRevision)
+
+        // A recovery retires the subscribing connection and builds a new one
+        manager.closePeerConnections(retainSubscribing = true)
+        assertEquals(0, manager.subscribeSdpRevision)
+        val rebuiltSubscribePc = mockk<PeerConnection>(relaxed = true)
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>())
+        } returnsMany listOf(mockPublishPc, rebuiltSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(rebuiltSubscribePc, buildRealSdp("sub-answer-2"))
+
+        manager.handleSubscribeSdpOffer("offer-new-pod", sdpRevision = 2, metadata = null)
+        assertEquals(2, manager.subscribeSdpRevision)
+    }
+
     @Test
     fun `handleSubscribeSdpOffer rejects stale offer after first is accepted`() = runTest {
         manager.setupPublishingPeerConnection()

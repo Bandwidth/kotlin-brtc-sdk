@@ -265,7 +265,7 @@ class BandwidthRTCSessionRecoveryTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `R-45 R-51 refusals during recovery are retried once per interval until the window ends`() = runTest {
+    fun `R-45 R-51 G18 refusals during recovery are retried once per interval until the window ends`() = runTest {
         val brtc = buildBrtc(this)
         val reported = mutableListOf<Throwable>()
         brtc.onError = { reported.add(it) }
@@ -290,8 +290,9 @@ class BandwidthRTCSessionRecoveryTest {
             coVerify(exactly = 1) { sig.connect(any(), any(), n) }
         }
         coVerify(exactly = 0) { sig.connect(any(), any(), 6) }
-        // Then exactly one fresh connection, refused the same way: one terminal error
-        coVerify(exactly = 2) { sig.connect(any(), any(), null) }
+        // Then the fresh phase, refused the same way: a try every second for the 50 s fresh
+        // window (G18), then one terminal error. The first connect also had no recover value.
+        coVerify(exactly = 51) { sig.connect(any(), any(), null) }
         val error = reported.single() as BandwidthRTCError
         assertTrue(error.terminal)
         assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, error.errorCode)
@@ -905,7 +906,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-56 R-96 a fresh connection whose socket has not opened within the window ends the session`() = runTest {
+    fun `R-56 R-96 G18 a fresh try whose socket has not opened when the fresh window ends is abandoned and ends the session`() = runTest {
         val brtc = buildBrtc(this)
         brtc.connect(authParams)
         coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
@@ -918,7 +919,8 @@ class BandwidthRTCSessionRecoveryTest {
         runCurrent()
         coVerify(exactly = 1) { sig.connect(authParams, null, null) }
 
-        advanceTimeBy(19_999)
+        // Bounded by the fresh window (G18), not the recovery window
+        advanceTimeBy(49_999)
         runCurrent()
         assertTrue(reported.isEmpty())
 
@@ -1060,7 +1062,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-55 R-82 R-96 offline past the window ends the streams, makes one fresh connection, then one terminal error`() = runTest {
+    fun `R-82 R-96 G18 offline past the recovery window and the fresh window ends the streams, then one terminal error`() = runTest {
         val brtc = buildBrtc(this)
         val events = mutableListOf<String>()
         val reported = mutableListOf<Throwable>()
@@ -1078,7 +1080,8 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         assertEquals(listOf("unavailable call-1", "error"), events)
-        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        // Offline for the recovery window and then the 50 s fresh window: a fresh try every second (G18)
+        coVerify(exactly = 50) { sig.connect(any(), any(), null) }
         val error = reported.single() as BandwidthRTCError
         assertTrue(error.terminal)
         assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, error.errorCode)
@@ -1249,7 +1252,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-71 connect() during a recovery that ends for good fails with the terminal error`() = runTest {
+    fun `R-71 G18 connect() during a recovery that ends for good fails with the terminal error`() = runTest {
         val brtc = buildBrtc(this)
         val reported = mutableListOf<Throwable>()
         brtc.onError = { reported.add(it) }
@@ -1267,7 +1270,8 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(error.terminal)
         assertSame(reported.single(), error)
         // Only the recovery's own fresh connection: the second connect() made none of its own
-        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        // The fresh phase's tries for its 50 s window (G18)
+        coVerify(exactly = 50) { sig.connect(any(), any(), null) }
     }
 
 
@@ -1582,6 +1586,33 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(brtc.isConnected)
     }
 
+    /**
+     * R-38 at the session level: an offer the subscribing connection drops as not newer gets no
+     * answer and changes nothing for the application. The revision check itself is
+     * PeerConnectionManagerTest's R-38.
+     */
+    @Test
+    fun `R-38 an offer the subscribing connection drops as not newer gets no answer and no stream event`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available") }
+        brtc.onStreamUnavailable = { events.add("unavailable") }
+        brtc.onStreamRecovered = { events.add("recovered") }
+        brtc.onError = { events.add("error") }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } throws BandwidthRTCError.SdpNegotiationFailed("Stale SDP offer")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 again","sdpRevision":3}""")
+        advanceUntilIdle()
+
+        coVerify(exactly = 0) { sig.answerSdp(any(), "subscribe") }
+        assertEquals(emptyList<String>(), events)
+        assertTrue(brtc.isConnected)
+    }
+
     @Test
     fun `R-31 R-64 accepting a prompt during the recovery is sent once the session is back`() = runTest {
         val brtc = buildBrtc(this)
@@ -1764,7 +1795,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-52 recovery connects refused with 409 are retried until the window ends, then one fresh connection`() = runTest {
+    fun `R-52 G18 recovery connects refused with 409 are retried until the window ends, then the fresh phase`() = runTest {
         val brtc = buildBrtc(this)
         val reported = mutableListOf<Throwable>()
         brtc.onError = { reported.add(it) }
@@ -1779,7 +1810,8 @@ class BandwidthRTCSessionRecoveryTest {
             coVerify(exactly = 1) { sig.connect(any(), any(), n) }
         }
         coVerify(exactly = 0) { sig.connect(any(), any(), 4) }
-        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        // Then the fresh phase (G18): refused the same way, a try every second for the 50 s window
+        coVerify(exactly = 50) { sig.connect(any(), any(), null) }
         val error = reported.single() as BandwidthRTCError
         assertTrue(error.terminal)
         assertFalse(brtc.isConnected)
@@ -1914,7 +1946,7 @@ class BandwidthRTCSessionRecoveryTest {
     // -------------------------------------------------------------------------
 
     @Test
-    fun `R-90 the same uniqueId goes to the first connect, every recovery connect, the fresh connection and a later connect`() = runTest {
+    fun `R-90 G18 the uniqueId is kept by every recovery connect, replaced once by the fresh connection, and kept by a later connect`() = runTest {
         val ids = mutableListOf<String>()
         val brtc = BandwidthRTC(context = context, signaling = null, peerConnectionManager = pcm, scope = this).also {
             it.callStatsTraceIntervalMs = 0
@@ -1935,9 +1967,12 @@ class BandwidthRTCSessionRecoveryTest {
         brtc.disconnect()
         brtc.connect(RtcAuthParams(endpointToken = "a-new-token"))
 
-        // First connect, REC(1), REC(2), the fresh connection, the later connect
+        // First connect, REC(1), REC(2), then the fresh connection with a new id (G18), which the
+        // later connect keeps (lead default: an app connect() keeps the instance's id)
         assertEquals(5, ids.size)
-        assertEquals(1, ids.toSet().size)
+        assertEquals(1, ids.take(3).toSet().size)
+        assertNotEquals(ids[2], ids[3])
+        assertEquals(ids[3], ids[4])
     }
 
     @Test
@@ -2958,6 +2993,246 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(e.terminal)
         assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, e.errorCode)
         assertFalse(brtc.isConnected)
+    }
+
+    // -------------------------------------------------------------------------
+    // G18: the fresh connection is a new device, tried again while refused for the fresh window
+    // -------------------------------------------------------------------------
+
+    /** Builds an instance whose every signaling client is made by the factory, recording its id. */
+    private fun buildBrtcRecordingIds(scope: TestScope, ids: MutableList<String>): BandwidthRTC =
+        BandwidthRTC(context = context, signaling = null, peerConnectionManager = pcm, scope = scope).also {
+            it.callStatsTraceIntervalMs = 0
+            it.inCallStatsTraceIntervalMs = 0
+            it.networkMonitor = network
+            it.clock = { scope.testScheduler.currentTime + suspendedMs }
+            it.signalingClientFactory = { id ->
+                ids.add(id)
+                sig
+            }
+        }
+
+    /** Fresh-connection tries (recover absent) are refused [refusals] times, then admitted. */
+    private fun refuseFreshTries(refusals: Int): () -> Int {
+        var tries = 0
+        coEvery { sig.connect(any(), any(), null) } answers {
+            tries++
+            if (tries <= refusals) {
+                throw BandwidthRTCError.ConnectionFailed("HTTP 409: the device is still connected")
+            }
+        }
+        return { tries }
+    }
+
+    @Test
+    fun `R-97 G18 one new uniqueId for the whole fresh phase, the same on every try and not the recovery connects' id`() = runTest {
+        val ids = mutableListOf<String>()
+        val brtc = buildBrtcRecordingIds(this, ids)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(2)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        // First connect, REC(1), then three fresh tries
+        assertEquals(3, freshTries())
+        assertEquals(5, ids.size)
+        val (first, rec, fresh1, fresh2, fresh3) = ids
+        assertEquals(first, rec)
+        assertNotEquals(rec, fresh1)
+        assertEquals(fresh1, fresh2)
+        assertEquals(fresh1, fresh3)
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-58 G18 fresh tries refused with 409 are tried again every pause with nothing for the app, then one onReady when admitted`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        advanceUntilIdle()
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val events = mutableListOf<String>()
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onStreamAvailable = { events.add("available ${it.streamId}") }
+        brtc.onError = { events.add("error") }
+        brtc.onReady = { events.add("ready") }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(2)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(1, freshTries())
+        advanceTimeBy(999)
+        runCurrent()
+        assertEquals(1, freshTries())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(2, freshTries())
+        assertEquals("nothing per refused try", listOf("unavailable call-1"), events)
+        advanceTimeBy(1_000)
+        advanceUntilIdle()
+
+        assertEquals(3, freshTries())
+        assertEquals(listOf("unavailable call-1", "ready"), events)
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-57 G18 fresh tries refused for the whole fresh window give one terminal error when it ends, and no try at or after it`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams, RtcOptions(freshConnectionWindowMs = 5_000))
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(Int.MAX_VALUE)
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(4_999)
+        runCurrent()
+        assertEquals("tries at 0, 1, 2, 3 and 4 s", 5, freshTries())
+        assertTrue(reported.isEmpty())
+
+        advanceTimeBy(1)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(5, freshTries())
+        assertEquals(1, reported.size)
+        val e = reported.single() as BandwidthRTCError
+        assertTrue(e.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, e.errorCode)
+        assertFalse(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-95 G18 the fresh window defaults to 25 s + 20 s + 5 s and ends the session when it has passed`() = runTest {
+        assertEquals(25_000L, RtcOptions.GATEWAY_RECOVERY_HOLD_MS)
+        assertEquals(20_000L, RtcOptions.GATEWAY_TAKEOVER_MS)
+        assertEquals(5_000L, RtcOptions.GATEWAY_REINVITE_WAIT_MS)
+        assertEquals(50_000L, RtcOptions.DEFAULT_FRESH_CONNECTION_WINDOW_MS)
+        assertEquals(50_000L, RtcOptions().freshConnectionWindowMs)
+
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(Int.MAX_VALUE)
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(49_999)
+        runCurrent()
+        assertTrue(reported.isEmpty())
+        assertEquals(50, freshTries())
+        advanceTimeBy(1)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, reported.size)
+        assertEquals(50, freshTries())
+    }
+
+    @Test
+    fun `R-55 G17 G18 a fresh try whose socket opened and then failed ends the session at once with no further try`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(0)
+        coEvery { sig.setMediaPreferences(any()) } throws BandwidthRTCError.ConnectionFailed("socket closed")
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+
+        assertEquals(1, freshTries())
+        assertEquals(1, reported.size)
+        assertTrue((reported.single() as BandwidthRTCError).terminal)
+        advanceUntilIdle()
+        assertEquals(1, freshTries())
+        assertFalse(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-59 G16 G18 disconnect() in the pause between fresh tries stops the phase with no further try and nothing for the app`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val events = mutableListOf<String>()
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onError = { events.add("error") }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(Int.MAX_VALUE)
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val disconnect = launch { brtc.disconnect() }
+        runCurrent()
+        assertTrue("disconnect() returns at once", disconnect.isCompleted)
+        advanceUntilIdle()
+
+        assertEquals(1, freshTries())
+        assertEquals(listOf("unavailable call-1"), events)
+        // No socket opened, so no leave
+        coVerify(exactly = 0) { sig.disconnect() }
+        assertFalse(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-59 G16 G18 disconnect() while a fresh try is opening ends the phase, with a leave only if its socket opened`() = runTest {
+        for (opens in listOf(true, false)) {
+            val brtc = buildBrtc(this)
+            brtc.connect(authParams)
+            val events = mutableListOf<String>()
+            brtc.onError = { events.add("error") }
+            brtc.onReady = { events.add("ready") }
+            coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+            var tries = 0
+            coEvery { sig.connect(any(), any(), null) } coAnswers {
+                tries++
+                delay(500)
+                if (!opens) {
+                    throw BandwidthRTCError.ConnectionFailed("HTTP 409: the device is still connected")
+                }
+            }
+            clearMocks(sig, answers = false, recordedCalls = true)
+
+            handlers["close"]?.invoke("1006")
+            runCurrent()
+            brtc.disconnect()
+            advanceUntilIdle()
+
+            assertEquals("opens=$opens", 1, tries)
+            assertEquals("opens=$opens", emptyList<String>(), events)
+            coVerify(exactly = if (opens) 1 else 0) { sig.disconnect() }
+            assertFalse(brtc.isConnected)
+        }
+    }
+
+    @Test
+    fun `R-16 G18 a loss once the fresh connection is established starts REC(1) with the new uniqueId`() = runTest {
+        val ids = mutableListOf<String>()
+        val recovers = mutableListOf<Int?>()
+        val brtc = buildBrtcRecordingIds(this, ids)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), any()) } answers { recovers.add(thirdArg()) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        assertTrue(brtc.isConnected)
+
+        coEvery { sig.recoverSession(any()) } returns recovered
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        // REC(1) of the old session, the fresh connection, then REC(1) of the new session
+        assertEquals(listOf<Int?>(1, null, 1), recovers)
+        assertEquals(4, ids.size)
+        assertNotEquals(ids[1], ids[2])
+        assertEquals(ids[2], ids[3])
+        assertTrue(brtc.isConnected)
     }
 
     // -------------------------------------------------------------------------

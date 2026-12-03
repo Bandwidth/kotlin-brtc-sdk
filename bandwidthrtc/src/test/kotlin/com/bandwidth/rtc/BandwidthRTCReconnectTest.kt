@@ -284,7 +284,7 @@ class BandwidthRTCReconnectTest {
     }
 
     @Test
-    fun `R-51 R-55 a fresh connection refused for a bad token reports the error`() = runTest {
+    fun `R-51 R-57 G18 a fresh connection refused for a bad token is tried again for the fresh window, then reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -296,13 +296,14 @@ class BandwidthRTCReconnectTest {
         handlers["close"]?.invoke("1001")
         advanceUntilIdle()
 
-        // The initial connect and the one fresh connection; recovery attempts carry recover=N
-        coVerify(exactly = 2) { mockSignaling.connect(any(), any()) }
+        // The initial connect, then a fresh try every second for the 50 s fresh window, 403 included
+        // (G18, lead ruling); recovery attempts carry recover=N
+        coVerify(exactly = 51) { mockSignaling.connect(any(), any()) }
         assertTrue(reported is BandwidthRTCError.InvalidToken)
     }
 
     @Test
-    fun `R-52 R-55 a fresh connection refused because the endpoint is already connected reports the error`() = runTest {
+    fun `R-52 R-57 G18 a fresh connection refused because the endpoint is already connected is tried again for the fresh window, then reports the error`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         val brtc = buildBrtc(this, handlers)
         brtc.connect(authParams)
@@ -315,7 +316,7 @@ class BandwidthRTCReconnectTest {
         handlers["close"]?.invoke("1001")
         advanceUntilIdle()
 
-        coVerify(exactly = 2) { mockSignaling.connect(any(), any()) }
+        coVerify(exactly = 51) { mockSignaling.connect(any(), any()) }
         assertEquals(409, (reported as BandwidthRTCError.RpcError).code)
     }
 
@@ -400,6 +401,9 @@ class BandwidthRTCReconnectTest {
         ).also {
             // A periodic trace would keep advanceUntilIdle() and runTest from ever finishing
             it.callStatsTraceIntervalMs = 0
+            // Time-bounded phases (the recovery window, the fresh window) are judged on this clock;
+            // the default reads SystemClock, which is 0 in a unit test, so they would never end
+            (scope as? kotlinx.coroutines.test.TestScope)?.let { test -> it.clock = { test.testScheduler.currentTime } }
         }
     }
 
