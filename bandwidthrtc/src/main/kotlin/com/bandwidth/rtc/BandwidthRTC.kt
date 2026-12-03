@@ -25,6 +25,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
@@ -170,10 +171,26 @@ class BandwidthRTC(
     private var recovery: Recovery? = null
 
     /**
+     * The application's own session, from its connect() to its disconnect(). A recovery and the one
+     * fresh connection belong to it; only the application's next connect() starts a new one. Once
+     * [left], nothing more is said about it: no stream callback and no terminal error, wherever
+     * disconnect() was called from, a handler of that session's own callbacks included (G16).
+     */
+    private class AppSession {
+        @Volatile
+        var left = false
+    }
+
+    @Volatile
+    private var appSession = AppSession()
+
+    /**
      * Everything one recovery needs, captured when the connection was lost: the stream ids the
      * gateway rebuilds the peer connections from, and the remote streams the application holds.
      */
     private class Recovery(
+        /** The application's session this recovery belongs to. */
+        val session: AppSession,
         val subscribeStreams: List<SubscribeStreamRef>,
         val streamsAtLoss: Set<String>,
         /**
@@ -422,6 +439,9 @@ class BandwidthRTC(
             return
         }
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
+        // A new session of the application's: what is still said about an earlier one it left
+        // stays unsaid, whatever this one does
+        appSession = AppSession()
 
         // A recovery the application already asked to leave may still be running in the
         // background - stop and wait for it before starting a new session, or its attempt could
@@ -586,6 +606,8 @@ class BandwidthRTC(
             Logger.debug("Initial subscribe SDP answer sent")
         }
 
+        // Set when the recovery's fresh connection was lost before it was established
+        var lostBeforeEstablished: String? = null
         val leaving = synchronized(lifecycleLock) {
             when (sessionState.value) {
                 SessionState.CONNECTING -> {
@@ -594,10 +616,27 @@ class BandwidthRTC(
                 }
                 // The recovery's fresh connection: the recovery marks the session connected once
                 // its streams are published again. It may also have been asked to leave meanwhile.
-                SessionState.RECOVERING -> recovery?.leaveRequested?.isCompleted == true
+                SessionState.RECOVERING -> {
+                    val r = recovery
+                    // Its setup is done and its peers are built here: this is where it is
+                    // established (G17). A loss before this point, which could only be noted while
+                    // it was being set up, ends the session; one after it is a loss of a normal
+                    // session and starts a normal recovery once the session is marked up.
+                    val lost = r?.attemptLost
+                    if (r != null && !r.leaveRequested.isCompleted && lost != null && lost.isCompleted) {
+                        @OptIn(ExperimentalCoroutinesApi::class)
+                        lostBeforeEstablished = lost.getCompleted()
+                    }
+                    r?.leaveRequested?.isCompleted == true
+                }
                 // disconnect() came in while this connect was under way
                 else -> true
             }
+        }
+        lostBeforeEstablished?.let { reason ->
+            // Thrown before anything of the session is started or announced; the fresh connection's
+            // caller ends the session with one terminal error, as for a refused fresh connection
+            throw BandwidthRTCError.ConnectionFailed("the fresh connection was lost before it was established: $reason")
         }
         hasActiveCall = true
         Logger.info("Connected to BRTC (endpoint=${mediaResult.endpointId ?: "unknown"})")
@@ -644,6 +683,9 @@ class BandwidthRTC(
     /** Disconnect from the BRTC platform. */
     suspend fun disconnect() {
         Logger.info("BandwidthRTC disconnect() called")
+        // First: a callback of this session still being delivered, on this thread or another, is
+        // the last one (G16)
+        appSession.left = true
         val r = recoveryInProgress()
         if (r != null) {
             // The session is recovering. Local media stops now, actions still waiting for the
@@ -1170,6 +1212,7 @@ class BandwidthRTC(
         val lostSignaling: SignalingClientInterface?
         val pcMgr: PeerConnectionManagerInterface?
         val r: Recovery?
+        val session: AppSession
         synchronized(lifecycleLock) {
             if (sessionState.value != SessionState.CONNECTED) {
                 Logger.info("Connection lost ($reason) while ${sessionState.value} - nothing to recover")
@@ -1178,6 +1221,7 @@ class BandwidthRTC(
             lostSignaling = signaling
             signaling = null
             pcMgr = peerConnectionManager
+            session = appSession
             if (terminal) {
                 sessionState.value = SessionState.CLOSED
                 r = null
@@ -1185,6 +1229,7 @@ class BandwidthRTC(
                 sessionState.value = SessionState.RECOVERING
                 val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
                 r = Recovery(
+                    session = session,
                     subscribeStreams = pcMgr?.remoteStreamRefs() ?: emptyList(),
                     streamsAtLoss = remoteStreams.streamIds(),
                     trackIdsAtLoss = remoteStreams.attachedTrackIds(),
@@ -1207,7 +1252,8 @@ class BandwidthRTC(
             Logger.error("Close code $closeCode is reserved for a session that cannot continue - not recovering")
             endSession(
                 BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
-                BandwidthRTCErrorCode.CONNECTION_CLOSED
+                BandwidthRTCErrorCode.CONNECTION_CLOSED,
+                session
             )
             return
         }
@@ -1568,7 +1614,7 @@ class BandwidthRTC(
      * callback runs: a handler that calls the SDK and waits for the answer would otherwise wait on
      * the very recovery that is calling it. Then, in order: streams that did not come back are
      * reported ended, survivors recovered, streams new to the application available, and a failed
-     * republish reported.
+     * republish reported. A disconnect() from one of those handlers makes it the last (G16, R-78).
      */
     private suspend fun onRecovered(r: Recovery) {
         // A stream whose call ended during the outage did not come back
@@ -1576,7 +1622,7 @@ class BandwidthRTC(
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session recovered after disconnect() was called - leaving")
-            leaveAfterRecovery(r, ended)
+            leaveAfterRecovery(r)
             return
         }
 
@@ -1616,7 +1662,9 @@ class BandwidthRTC(
         }
         r.pendingDtmf.clear()
 
-        reportStreamsEnded(ended)
+        // Each callback below is skipped once the application has left, from one of these handlers
+        // or from another thread: disconnect() has then already released the streams (G16)
+        reportStreamsEnded(ended, r.session)
         // The map runs to the tracks each stream holds now: a renegotiation since the attempt
         // completed may already have moved it on
         val held = remoteStreams.attachedTrackIds()
@@ -1625,15 +1673,30 @@ class BandwidthRTC(
             event.copy(trackIds = (r.trackIdsAtLoss[event.streamId] ?: emptyList()).zip(now).toMap())
         }
         for (event in events) {
+            if (r.session.left) {
+                return
+            }
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
         }
         val newStreams = synchronized(r.newStreams) { r.newStreams.values.toList() }
         for (stream in newStreams) {
+            // The in-call trace is started under lifecycleLock against a disconnect(), as above:
+            // one that came first is seen here, one that comes later ends the trace
+            val left = synchronized(lifecycleLock) {
+                if (!r.session.left) {
+                    onCallStreamAvailable(stream.streamId)
+                }
+                r.session.left
+            }
+            if (left) {
+                return
+            }
             Logger.info("onStreamAvailable: ${stream.streamId}")
-            onCallStreamAvailable(stream.streamId)
             safeCallback("onStreamAvailable") { onStreamAvailable?.invoke(stream) }
         }
-        republishError?.let { error -> safeCallback("onError") { onError?.invoke(error) } }
+        if (republishError != null && !r.session.left) {
+            safeCallback("onError") { onError?.invoke(republishError) }
+        }
     }
 
     /**
@@ -1647,10 +1710,12 @@ class BandwidthRTC(
         r.freshConnecting = true
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session not recovered and disconnect() was called - no fresh connection")
-            leaveAfterRecovery(r, remoteStreams.streamIds())
+            leaveAfterRecovery(r)
             return
         }
-        reportStreamsEnded(remoteStreams.streamIds())
+        // A disconnect() from one of these handlers makes it the last, and the leave check below
+        // then makes no fresh connection (G16)
+        reportStreamsEnded(remoteStreams.streamIds(), r.session)
         // Only the peer connections are replaced. The media factory, the audio device and the
         // captured microphone tracks are kept, as in the JavaScript SDK, so the streams the
         // application published stay the same live objects on the new session.
@@ -1661,7 +1726,7 @@ class BandwidthRTC(
 
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session not recovered and disconnect() was called - no fresh connection")
-            leaveAfterRecovery(r, emptySet())
+            leaveAfterRecovery(r)
             return
         }
 
@@ -1680,7 +1745,7 @@ class BandwidthRTC(
             Logger.error("Fresh connection failed - session is over: ${e.message}")
             discardAttempt()
             if (r.leaveRequested.isCompleted) {
-                leaveAfterRecovery(r, emptySet())
+                leaveAfterRecovery(r)
             } else {
                 failRecovery(r, e, BandwidthRTCErrorCode.CONNECTION_LOST)
             }
@@ -1689,7 +1754,7 @@ class BandwidthRTC(
 
         beforeSessionUp?.invoke()
         if (r.leaveRequested.isCompleted) {
-            leaveAfterRecovery(r, emptySet())
+            leaveAfterRecovery(r)
             return
         }
         val lostAsItOpened = synchronized(lifecycleLock) {
@@ -1704,7 +1769,9 @@ class BandwidthRTC(
         }
         val republishError = republishAfterSessionBack()
         finishRecovery(r, RecoveryOutcome.FRESH)
-        republishError?.let { error -> safeCallback("onError") { onError?.invoke(error) } }
+        if (republishError != null && !r.session.left) {
+            safeCallback("onError") { onError?.invoke(republishError) }
+        }
     }
 
     /**
@@ -1735,14 +1802,13 @@ class BandwidthRTC(
 
     /**
      * Ends a recovery the application asked to leave: sends the leave on the session if there is one
-     * and releases everything. The teardown runs first and cannot be cancelled half way, then the
-     * recovery is finished, then [ended] streams are reported. A connect() from that callback, or
-     * racing it, therefore builds a session nothing of the old one touches afterwards. The stream
-     * objects and the media factory behind them are released last, so each stays valid until its
-     * onStreamUnavailable returns.
+     * and releases everything, its stream objects included, quietly: the application hears nothing
+     * more about a session it left (G16, R-66, R-67, R-76). The teardown runs first and cannot be
+     * cancelled half way, then the recovery is finished, so a connect() racing it builds a session
+     * nothing of the old one touches afterwards. The stream objects and the media factory behind
+     * them are released last.
      */
-    private suspend fun leaveAfterRecovery(r: Recovery, ended: Set<String>) {
-        var reported: List<String> = emptyList()
+    private suspend fun leaveAfterRecovery(r: Recovery) {
         var containers: List<MediaStream> = emptyList()
         var pcMgrToRelease: PeerConnectionManagerInterface? = null
         var mixingToRelease: MixingAudioDevice? = null
@@ -1752,11 +1818,6 @@ class BandwidthRTC(
             }
             stopNetworkMonitor()
             stopHeartbeatWatchdog()
-            val held = remoteStreams.streamIds()
-            reported = ended.filter { it in held }
-            for (streamId in reported) {
-                onCallStreamUnavailable(streamId)
-            }
             endCallStatsTraces("session cleanup")
             containers = remoteStreams.takeAll()
             signaling?.disconnect()
@@ -1774,10 +1835,6 @@ class BandwidthRTC(
             hasActiveCall = false
         }
         finishRecovery(r, RecoveryOutcome.FAILED)
-        for (streamId in reported) {
-            Logger.info("Remote stream ended during the outage: $streamId")
-            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
-        }
         for (container in containers) {
             container.dispose()
         }
@@ -1799,7 +1856,7 @@ class BandwidthRTC(
         val error = asBandwidthError(cause)
         r.terminalError = error
         finishRecovery(r, RecoveryOutcome.FAILED)
-        endSession(error, code)
+        endSession(error, code, r.session)
     }
 
     private fun asBandwidthError(cause: Throwable): BandwidthRTCError =
@@ -1811,10 +1868,17 @@ class BandwidthRTC(
      * whatever the caller does next (the fresh connection, the terminal error) comes after every
      * one of them (R-05, R-06, R-42). Called inline, as the JavaScript SDK emits them: disconnect()
      * from a handler returns at once during a recovery, so nothing here can wait on itself.
+     *
+     * Stops once the application has left [session], from one of these handlers or from another
+     * thread: the stream objects not yet reported are then released quietly by the disconnect()
+     * (G16, R-78).
      */
-    private fun reportStreamsEnded(streamIds: Set<String>) {
+    private fun reportStreamsEnded(streamIds: Set<String>, session: AppSession) {
         val held = remoteStreams.streamIds()
         for (streamId in streamIds) {
+            if (session.left) {
+                return
+            }
             if (streamId !in held) {
                 continue
             }
@@ -1829,13 +1893,15 @@ class BandwidthRTC(
 
     /**
      * Ends the session for good after a failure, and tells the application once: each call stream
-     * it still held is reported ended, then [error], marked terminal with [code].
+     * it still held is reported ended, then [error], marked terminal with [code]. Nothing is said
+     * once the application has left [session], before this or from one of these handlers: the
+     * streams are then released quietly and there is no terminal error (G16, R-79).
      *
      * The teardown finishes before any of those callbacks runs, so a handler that starts a new
      * session at once (connect() from onStreamUnavailable or onError) builds it on a clean slate
      * that nothing of the old session touches afterwards.
      */
-    private fun endSession(error: BandwidthRTCError, code: BandwidthRTCErrorCode) {
+    private fun endSession(error: BandwidthRTCError, code: BandwidthRTCErrorCode, session: AppSession) {
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CLOSED
         }
@@ -1872,10 +1938,17 @@ class BandwidthRTC(
 
         // Inline and in order, after the teardown: every stream ended, then the one terminal error
         for (streamId in ended) {
+            if (session.left) {
+                break
+            }
             Logger.info("Remote stream ended with the session: $streamId")
             safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
         }
-        safeCallback("onError") { onError?.invoke(error) }
+        if (session.left) {
+            Logger.info("Session ended after disconnect() was called - no terminal error")
+        } else {
+            safeCallback("onError") { onError?.invoke(error) }
+        }
 
         for (container in containers) {
             container.dispose()

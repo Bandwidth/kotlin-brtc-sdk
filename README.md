@@ -151,10 +151,17 @@ a new default network becoming available) starts a recovery instead of ending th
   media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
   starts nothing new: it returns when the session is back and throws if it ends.
 - If the session cannot be recovered, the SDK reports its call streams ended and makes one fresh
-  connection itself, bounded by the window value. If that fails, each remaining call stream gets
-  `onStreamUnavailable`, then `onError` fires once with `terminal = true`. If published streams
-  cannot be offered again once the session is back, `onError` fires with `terminal = false` and the
+  connection itself, bounded by the window value. If that fails, or its connection is lost before
+  it is established (its setup done and its peer connections built), each remaining call stream
+  gets `onStreamUnavailable`, then `onError` fires once with `terminal = true`. Once established
+  it is a normal session, and a later loss starts a normal recovery. If published streams cannot
+  be offered again once the session is back, `onError` fires with `terminal = false` and the
   session stays up.
+- Once the app has called `disconnect()`, it hears nothing more about that session: no
+  `onStreamUnavailable`, `onStreamRecovered` or `onStreamAvailable`, and no `onError`. This holds
+  whether `disconnect()` was called during a recovery, while the streams were offered again, or
+  from inside one of the session's own callbacks; the callback in progress finishes and none
+  follows it. The session's `RtcStream` objects are released without a callback.
 
 **Callback threads.** Callbacks are called on an SDK thread, in the order the events happened:
 every `onStreamUnavailable` of a session that ended comes before its `onError`, and before the
