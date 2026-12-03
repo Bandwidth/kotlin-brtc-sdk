@@ -1041,10 +1041,15 @@ class BandwidthRTCSessionRecoveryTest {
         assertFalse("the app reads disconnected at once", brtc.isConnected)
 
         assertTrue(hangup.exceptionOrNull() is BandwidthRTCError.NotConnected)
-        verify { mixing.setMicrophoneMute(true) }
+        // R-129: the media goes with the return, not when the quiet attempts end
+        verifyOrder {
+            pcm.cleanup()
+            mixing.release()
+        }
 
         advanceUntilIdle()
         disconnect.join()
+        verify(exactly = 1) { mixing.release() }
 
         // The second attempt was answered recovered; the leave then went out on it
         coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
@@ -1834,7 +1839,7 @@ class BandwidthRTCSessionRecoveryTest {
 
     /** R-110 (b): call 1 is still held, so an offer that carries it again is a duplicate (as R-27). */
     @Test
-    fun `R-110 (b) an offer that still carries call 1 before its streamUnavailable is answered, call 1 is not shown again and call 2 is`() = runTest {
+    fun `R-110 (b) an offer that still carries call 1 before its streamUnavailable is answered, call 1 is not shown again (RemoteStreamRegistry, as R-27) and call 2 is`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         val fromOf = recordCallers(brtc)
@@ -1977,7 +1982,7 @@ class BandwidthRTCSessionRecoveryTest {
      * offered while the connection was being rebuilt.
      */
     @Test
-    fun `onReconnecting once per loss and onReconnected after the recovered streams, before a call offered during the rebuild`() = runTest {
+    fun `R-120 R-124 onReconnecting once per loss, not per attempt, and onReconnected after the recovered streams, before a call offered during the rebuild`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams)
@@ -2001,7 +2006,7 @@ class BandwidthRTCSessionRecoveryTest {
 
     /** With R-105: no stream came back; the session goes on and onReconnected follows the ends. */
     @Test
-    fun `R-105 onReconnected also when no stream came back, after their onStreamUnavailable`() = runTest {
+    fun `R-121 (b) R-105 onReconnected also when no stream came back, after their onStreamUnavailable`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams)
@@ -2017,7 +2022,7 @@ class BandwidthRTCSessionRecoveryTest {
 
     /** With R-43: the ordinary setup on a gateway without recoverSession completes a recovery too. */
     @Test
-    fun `R-43 onReconnected after the ordinary setup on a gateway without recoverSession`() = runTest {
+    fun `R-121 (c) R-43 onReconnected after the ordinary setup on a gateway without recoverSession`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams)
@@ -2038,7 +2043,7 @@ class BandwidthRTCSessionRecoveryTest {
 
     /** A recovery that fails ends with the terminal error and no onReconnected. */
     @Test
-    fun `a failed recovery gives the terminal error and no onReconnected`() = runTest {
+    fun `R-122 a failed recovery gives the terminal error and no onReconnected`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000))
@@ -2055,7 +2060,7 @@ class BandwidthRTCSessionRecoveryTest {
 
     /** Neither callback after disconnect(), although the background leave is delivered on a recovered answer. */
     @Test
-    fun `neither onReconnecting nor onReconnected after disconnect()`() = runTest {
+    fun `R-123 (b) neither callback after disconnect() during a recovery, and the new session's first connect fires neither`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams)
@@ -2071,11 +2076,20 @@ class BandwidthRTCSessionRecoveryTest {
 
         coVerify(exactly = 1) { sig.recoverSession(any()) }
         assertEquals("nothing after disconnect() returned", listOf("reconnecting"), events)
+
+        // (e) The new session's first connect fires neither; a loss of it gives one onReconnecting
+        coEvery { sig.connect(any(), any(), any()) } returns Unit
+        brtc.connect(authParams)
+        advanceUntilIdle()
+        assertEquals(listOf("reconnecting"), events)
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        assertEquals(listOf("reconnecting", "reconnecting", "reconnected"), events)
     }
 
     /** Each loss is its own recovery, with its own pair of callbacks. */
     @Test
-    fun `a second loss gives a second onReconnecting and onReconnected`() = runTest {
+    fun `R-121 (d) R-125 (b) idle, a loss after onReconnected gives a second onReconnecting and onReconnected`() = runTest {
         val brtc = buildBrtc(this)
         val events = recordEvents(brtc)
         brtc.connect(authParams)
@@ -2086,6 +2100,440 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         assertEquals(listOf("reconnecting", "reconnected", "reconnecting", "reconnected"), events)
+    }
+
+    /**
+     * R-120: onReconnecting fires only when a loss starts a recovery: not on connect(), not for an
+     * ICE blip (R-12), not for a reserved close while connected (R-05), not on disconnect() (R-13).
+     */
+    @Test
+    fun `R-120 no onReconnecting on connect(), an ICE blip, a reserved close or disconnect()`() = runTest {
+        for (case in listOf("ICE blip", "reserved close", "disconnect")) {
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+            val brtc = buildBrtc(this)
+            val events = recordEvents(brtc)
+            brtc.connect(authParams)
+            when (case) {
+                "ICE blip" -> {
+                    subscribeIce.captured(PeerConnection.IceConnectionState.DISCONNECTED)
+                    subscribeIce.captured(PeerConnection.IceConnectionState.CONNECTED)
+                }
+                "reserved close" -> handlers["close"]?.invoke("4401")
+                else -> brtc.disconnect()
+            }
+            advanceUntilIdle()
+
+            assertTrue("$case: ${events}", events.none { it == "reconnecting" || it == "reconnected" })
+            if (case == "ICE blip") {
+                brtc.disconnect()
+            }
+        }
+    }
+
+    /** R-121 (e) with R-28: the rebuild's republish fails; onReconnected still fires once and the error is reported. */
+    @Test
+    fun `R-121 (e) R-28 onReconnected once when the republish fails, and the error is the non-terminal publish error`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        streamAvailable.captured(liveStream("call-1", "t-old"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t-new"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        coEvery { sig.offerSdp(any(), "publish") } throws BandwidthRTCError.SignalingError("offer rejected")
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "error"), events)
+    }
+
+    /** R-123 (c): disconnect() from inside onReconnecting; the callback finishes and none follows. */
+    @Test
+    fun `R-123 (c) disconnect() from inside onReconnecting, and nothing follows`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        brtc.onReconnecting = {
+            events.add("reconnecting")
+            launch { brtc.disconnect() }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertFalse(brtc.isConnected)
+        assertEquals(listOf("reconnecting"), events)
+    }
+
+    /** R-123 (d): disconnect() while the new peers are rebuilt after recovered:true: no onReconnected. */
+    @Test
+    fun `R-123 (d) disconnect() during the rebuild gives no onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.waitForIceConnected() } coAnswers { delay(1_000) }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        brtc.disconnect()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.disconnect() }
+        assertEquals(listOf("reconnecting"), events)
+    }
+
+    /**
+     * R-124: a call offered during the rebuild is applied and answered at once, but announced only
+     * once the recovery completes; one whose stream ends before then is never announced, and gets
+     * no onStreamUnavailable either.
+     */
+    @Test
+    fun `R-124 a call offered during the rebuild that ends before completion is never announced`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            // The new call ends while the peers are still connecting
+            streamUnavailableSlot.captured("call-9")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected"), events)
+    }
+
+    /** R-124: an action made from inside onReconnected or the held onStreamAvailable is sent. */
+    @Test
+    fun `R-124 an action made from inside onReconnected or the held onStreamAvailable is sent`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams, RtcOptions(autoAccept = false))
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), TrackMetadata(autoAccepted = false))
+            "answer"
+        }
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+        val results = mutableListOf<Result<Any>>()
+        brtc.onReconnected = {
+            events.add("reconnected")
+            launch { results.add(runCatching { brtc.hangupConnection("call-1", EndpointType.CALL_ID) }) }
+        }
+        brtc.onStreamAvailable = { stream ->
+            events.add("available ${stream.streamId}")
+            launch { results.add(runCatching { brtc.acceptStream() }) }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "available call-9"), events)
+        assertTrue("$results", results.size == 2 && results.all { it.isSuccess })
+        coVerify(exactly = 1) { sig.hangupConnection("call-1", EndpointType.CALL_ID) }
+        coVerify(exactly = 1) { sig.acceptStream() }
+    }
+
+    /** R-125 (a): a loss before the recovery completes is a failed attempt of the same recovery. */
+    @Test
+    fun `R-125 (a) a loss before completion gives no second onReconnecting, and one onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            waits++
+            if (waits == 1) {
+                // The new peers do not connect: the attempt fails, as a loss before completion
+                throw BandwidthRTCError.ConnectionFailed("peers did not connect")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
+        assertEquals(listOf("reconnecting", "reconnected"), events)
+    }
+
+    // -------------------------------------------------------------------------
+    // Mobile only: what a native dialer relies on
+    // -------------------------------------------------------------------------
+
+    /** R-126 (unit level; the device test asserts the platform's state): a recovery leaves the audio device alone. */
+    @Test
+    fun `R-126 a recovery never releases, rebuilds or reroutes the audio device, also via R-43 and R-105`() = runTest {
+        for (path in listOf("recovered", "R-105", "R-43")) {
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+            coEvery { sig.recoverSession(any()) } returns recovered
+            val mixing = mockk<MixingAudioDevice>(relaxed = true)
+            val brtc = buildBrtc(this)
+            brtc.connect(authParams)
+            brtc.mixingDevice = mixing
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            when (path) {
+                "recovered" -> coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+                    streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+                    "answer"
+                }
+                "R-105" -> coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } returns "answer"
+                else -> coEvery { sig.recoverSession(any()) } throws BandwidthRTCError.RpcError(-32601, "method not found")
+            }
+
+            handlers["close"]?.invoke("1006")
+            advanceUntilIdle()
+
+            assertTrue(path, brtc.isConnected)
+            assertSame(path, mixing, brtc.mixingDevice)
+            verify(exactly = 0) { mixing.release() }
+            verify(exactly = 0) { mixing.restoreAudioRouting() }
+            verify(exactly = 0) { mixing.setSpeakerphoneOn(any()) }
+            verify(exactly = 0) { mixing.setMicrophoneMute(any()) }
+            verify(exactly = 0) { pcm.cleanup() }
+            brtc.disconnect()
+        }
+    }
+
+    /** R-127: no audio state changes because a stream arrives or ends, or because the app hangs up. */
+    @Test
+    fun `R-127 no audio change because a stream arrives or ends or the app hangs up`() = runTest {
+        val mixing = mockk<MixingAudioDevice>(relaxed = true)
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        brtc.mixingDevice = mixing
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        brtc.hangupConnection("call-1", EndpointType.CALL_ID)
+        streamUnavailableSlot.captured("call-1")
+        gatewayOffer(5, "answer", Triple("call-2", "u1", null))
+        advanceUntilIdle()
+
+        verify(exactly = 0) { mixing.release() }
+        verify(exactly = 0) { mixing.restoreAudioRouting() }
+        verify(exactly = 0) { mixing.setSpeakerphoneOn(any()) }
+        verify(exactly = 0) { mixing.setMicrophoneMute(any()) }
+    }
+
+    /** R-128: after the app's own hang-up, the removal offer is answered and onStreamUnavailable fires once; call 2 follows. */
+    @Test
+    fun `R-128 after the app's hang-up the removal offer is answered and onStreamUnavailable fires exactly once`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+
+        brtc.hangupConnection("call-1", EndpointType.CALL_ID)
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 5L, any()) } answers {
+            streamUnavailableSlot.captured("call-1")
+            "answer-removal"
+        }
+        handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 removal","sdpRevision":5}""")
+        advanceUntilIdle()
+        gatewayOffer(6, "answer-call-2", Triple("call-2", "u1", null))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer-removal", "subscribe") }
+        coVerify(exactly = 1) { sig.answerSdp("answer-call-2", "subscribe") }
+        assertEquals(listOf("unavailable call-1", "available call-2"), events)
+    }
+
+    /**
+     * R-129: disconnect() during a recovery releases the media with its return, not
+     * when the quiet attempts end: the peer connections first, then the audio device (which
+     * restores the audio mode from before connect() and clears the communication device). The
+     * leave is still delivered, in the background, on a recovered answer; also when disconnect()
+     * comes during the rebuild.
+     */
+    @Test
+    fun `R-129 disconnect() during a recovery releases the media with its return, and the leave still goes out`() = runTest {
+        for (point in listOf("a pause", "the rebuild")) {
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+            coEvery { sig.connect(any(), any(), any()) } returns Unit
+            coEvery { pcm.waitForIceConnected() } returns Unit
+            val mixing = mockk<MixingAudioDevice>(relaxed = true)
+            val brtc = buildBrtc(this)
+            brtc.connect(authParams)
+            brtc.mixingDevice = mixing
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            if (point == "a pause") {
+                coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+            } else {
+                coEvery { pcm.waitForIceConnected() } coAnswers { delay(1_000) }
+            }
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+
+            handlers["close"]?.invoke("1006")
+            runCurrent()
+            brtc.disconnect()
+
+            // With the return, before anything else runs
+            verifyOrder {
+                pcm.cleanup()
+                mixing.release()
+            }
+            assertNull(point, brtc.mixingDevice)
+
+            advanceUntilIdle()
+            coVerify(exactly = 1) { sig.disconnect() }
+            verify(exactly = 1) { mixing.release() }
+        }
+    }
+
+    /**
+     * R-130 (Kotlin only): hasActiveCall keeps main's values and gates nothing: true from connect()
+     * (with no call at all) and from requestOutboundConnection(), false after a successful
+     * hang-up and at the session's end. Only these four points here; an ICE
+     * blip and a recovery are tested separately.
+     */
+    @Test
+    fun `R-130 hasActiveCall keeps main's values at connect(), the outbound request, a hang-up and the session's end`() = runTest {
+        val brtc = buildBrtc(this)
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+        assertFalse("before connect()", brtc.hasActiveCall)
+
+        brtc.connect(authParams)
+        assertTrue("from connect(), with no call held", brtc.hasActiveCall)
+        brtc.hangupConnection("+15550001111", EndpointType.PHONE_NUMBER)
+        assertFalse("after a successful hang-up", brtc.hasActiveCall)
+        brtc.requestOutboundConnection("+15550001111", EndpointType.PHONE_NUMBER)
+        assertTrue("from the outbound request", brtc.hasActiveCall)
+        brtc.disconnect()
+        assertFalse("at the session's end", brtc.hasActiveCall)
+    }
+
+    /**
+     * R-130: a recovery does not change hasActiveCall: after a completed recovery it
+     * reads what it read before the loss, also when that was false after a hang-up.
+     */
+    @Test
+    fun `R-130 a recovery leaves hasActiveCall as it was before the loss`() = runTest {
+        for (before in listOf(true, false)) {
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+            coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+            val brtc = buildBrtc(this)
+            brtc.connect(authParams)
+            if (!before) {
+                brtc.hangupConnection("+15550001111", EndpointType.PHONE_NUMBER)
+            }
+            assertEquals(before, brtc.hasActiveCall)
+
+            handlers["close"]?.invoke("1006")
+            advanceUntilIdle()
+
+            assertTrue(brtc.isConnected)
+            assertEquals("after the recovery, as before the loss", before, brtc.hasActiveCall)
+            brtc.disconnect()
+        }
+    }
+
+    /**
+     * R-124: the held announcement and its order hold for every way a stream becomes
+     * new during a recovery: (i) a call offered on the recovery socket during the rebuild (R-100);
+     * (ii) a new stream id in the recovery's own answer (R-26, the R-120 R-124 test above); (iii) a
+     * call in the setup answer after a method-not-found (R-43, R-119).
+     */
+    @Test
+    fun `R-124 (i) (iii) a call offered during the rebuild, or carried by the R-43 setup answer, is announced after onReconnected`() = runTest {
+        for (way in listOf("offered during the rebuild", "in the R-43 setup answer")) {
+            clearMocks(sig, pcm, answers = false, recordedCalls = true)
+            coEvery { sig.recoverSession(any()) } returns recovered
+            coEvery { pcm.waitForIceConnected() } returns Unit
+            coEvery { pcm.answerInitialOffer(any(), any()) } returns "answer"
+            val brtc = buildBrtc(this)
+            val events = recordEvents(brtc)
+            brtc.connect(authParams)
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            events.clear()
+            if (way == "offered during the rebuild") {
+                coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+                    streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+                    "answer"
+                }
+                coEvery { pcm.handleSubscribeSdpOffer(any(), 7L, any()) } answers {
+                    streamAvailable.captured(liveStream("call-7", "s1"), listOf(MediaType.AUDIO), null)
+                    "answer-call-7"
+                }
+                coEvery { pcm.waitForIceConnected() } coAnswers {
+                    handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 call 7","sdpRevision":7}""")
+                }
+            } else {
+                coEvery { sig.recoverSession(any()) } throws BandwidthRTCError.RpcError(-32601, "method not found")
+                coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+                    publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer-2"),
+                    subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer-2")
+                )
+                coEvery { pcm.answerInitialOffer("sub-offer-2", PeerConnectionType.SUBSCRIBE, any(), any()) } answers {
+                    streamAvailable.captured(liveStream("call-7", "s1"), listOf(MediaType.AUDIO), null)
+                    "answer"
+                }
+            }
+
+            handlers["close"]?.invoke("1006")
+            advanceUntilIdle()
+
+            assertTrue(way, brtc.isConnected)
+            val expected = if (way == "offered during the rebuild") {
+                listOf("reconnecting", "recovered call-1", "reconnected", "available call-7")
+            } else {
+                listOf("reconnecting", "unavailable call-1", "reconnected", "available call-7")
+            }
+            assertEquals(way, expected, events)
+            brtc.disconnect()
+        }
+    }
+
+    /** R-131: onRemoteDisconnected stays declared and is never called. */
+    @Suppress("DEPRECATION")
+    @Test
+    fun `R-131 onRemoteDisconnected is never called for an ICE blip, a recovery, a failed recovery or a call ending`() = runTest {
+        val brtc = buildBrtc(this)
+        var called = 0
+        brtc.onRemoteDisconnected = { called++ }
+        brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000))
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+
+        // An ICE blip on the subscribing peer
+        subscribeIce.captured(PeerConnection.IceConnectionState.DISCONNECTED)
+        subscribeIce.captured(PeerConnection.IceConnectionState.CONNECTED)
+        // A peer fails and the recovery completes
+        subscribeIce.captured(PeerConnection.IceConnectionState.FAILED)
+        advanceUntilIdle()
+        assertTrue(brtc.isConnected)
+        // A call ends
+        streamUnavailableSlot.captured("call-1")
+        // A loss and a recovery that fails
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("network down")
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertFalse(brtc.isConnected)
+        assertEquals(0, called)
     }
 
     // -------------------------------------------------------------------------
@@ -3725,7 +4173,7 @@ class BandwidthRTCSessionRecoveryTest {
     // R-100 to R-102: a gateway offer that arrives between the recovery's answers and the end of the
     // rebuild (as the JavaScript SDK). The offer is applied to the new peer
     // and answered, and the recovered callback waits until it has been. R-103 (the same window on a
-    // first connect, with the hasActiveCall gate) is not covered here.
+    // first connect) has its own test, with the stateless offer rule.
     // -------------------------------------------------------------------------
 
     /** A subscribe offer for a new call, as the gateway sends it right after it gets our answers. */

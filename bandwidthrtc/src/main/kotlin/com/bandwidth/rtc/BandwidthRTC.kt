@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -406,9 +407,10 @@ class BandwidthRTC(
         get() = sessionState.value == SessionState.CONNECTED
 
     /**
-     * Set by connect(), requestOutboundConnection() and a completed recovery; cleared by a
-     * successful hangupConnection() and when the session ends. Its values are unchanged, but it no
-     * longer gates anything and does not say whether a call is up: every gateway offer is applied and
+     * Set by connect() and requestOutboundConnection(); cleared by a successful hangupConnection()
+     * and when the session ends, as on main. Unlike main, a subscribe ICE disconnect or failure does
+     * not clear it (that starts a recovery instead), and a recovery leaves it as it was before the
+     * loss (R-130). It no longer gates anything and does not say whether a call is up: every gateway offer is applied and
      * answered, and every new stream is shown (VAPI-4678).
      * onStreamAvailable can fire at any time, including just after hangupConnection(): present or
      * hang up every stream. Kept so apps that read it still compile; not deprecated, so an app that
@@ -567,10 +569,20 @@ class BandwidthRTC(
             onRemoteStream(stream, mediaTypes, metadata)
         }
         pcMgr.onStreamUnavailable = { streamId ->
-            Logger.info("onStreamUnavailable: $streamId")
+            // A call offered during a recovery is announced only once the recovery completes. One
+            // that ends before then was never shown: it gets neither onStreamAvailable nor
+            // onStreamUnavailable (R-124)
+            val unannounced = recovery?.let { r ->
+                synchronized(r.newStreams) { r.newStreams.remove(streamId) != null }
+            } ?: false
             remoteStreams.remove(streamId)
-            onCallStreamUnavailable(streamId)
-            safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+            if (unannounced) {
+                Logger.info("Stream $streamId ended before the recovery completed - never announced")
+            } else {
+                Logger.info("onStreamUnavailable: $streamId")
+                onCallStreamUnavailable(streamId)
+                safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+            }
         }
         pcMgr.onDtmfSent = { event -> safeCallback("onDtmfSent") { onDtmfSent?.invoke(event) } }
         pcMgr.onSubscribingIceConnectionStateChange = { state ->
@@ -650,12 +662,17 @@ class BandwidthRTC(
             // what is left of the window, so the leave can be delivered once a recoverSession is
             // answered recovered; nothing is rebuilt for it, and a recovery that fails ends
             // quietly (R-66, R-67, R-115). A connect() meanwhile stops them (R-114).
-            mixingDevice?.setMicrophoneMute(true)
             for (record in publishRecords) {
                 peerConnectionManager?.removeLocalTracks(record.id)
             }
             publishRecords.clear()
             r.leaveRequested.complete(Unit)
+            // The leave needs the socket, not the media: the peer connections (the old subscribing
+            // one still playing included) and the audio device are released now, with the return,
+            // restoring the audio mode from before connect() and clearing the communication
+            // device, as at every session end (R-129). An attempt still running reads
+            // the media only to rebuild, which it no longer does.
+            releaseMedia()
             Logger.info("Disconnect requested during recovery - leaving once the session is back")
             return
         }
@@ -1398,7 +1415,6 @@ class BandwidthRTC(
 
     private suspend fun runAttempt(r: Recovery, attempt: Int) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
-        val pcMgr = peerConnectionManager ?: throw BandwidthRTCError.NotConnected()
 
         val sig: SignalingClientInterface = injectedSignaling ?: signalingClientFactory(uniqueId)
         signaling = sig
@@ -1468,44 +1484,64 @@ class BandwidthRTC(
             throw recoveryRefused("recoverSession rejected: ${e.message}")
         }
 
+        // Read only now: until the rebuild an attempt needs only its socket, and a disconnect()
+        // during the recovery has already released the media (R-129)
+        val pcMgr = peerConnectionManager
+        if (r.leaveRequested.isCompleted) {
+            Logger.info("disconnect() before the rebuild - leaving on this socket without one")
+            return
+        }
+        if (pcMgr == null) {
+            throw BandwidthRTCError.NotConnected()
+        }
+
         // The rebuild, raced against disconnect(): once the app has left, the leave goes out on
         // this socket at once rather than after the new peers are built (R-66). A leave that
         // wins cancels the rebuild; the recovery then ends with the leave and nothing rebuilt.
         val rebuilt = coroutineScope {
             val rebuild = async {
-                // New peer connections, never an ICE restart: the old DTLS keys belong to the
-                // connection that negotiated them. The gateway stays the offerer.
-                pcMgr.setupPublishingPeerConnection()
-                pcMgr.setupSubscribingPeerConnection()
-                publishOffer?.sdpOffer?.let { offer ->
-                    val answer = pcMgr.answerInitialOffer(sdpOffer = offer, pcType = PeerConnectionType.PUBLISH)
-                    // A native SDP step cannot be interrupted: nothing goes out once the app has left
-                    ensureActive()
-                    sig.answerSdp(sdpAnswer = answer, peerType = "publish")
-                }
                 try {
-                    subscribeOffer?.sdpOffer?.let { offer ->
-                        // With the details of any call it presents (R-26)
-                        val answer = pcMgr.answerInitialOffer(
-                            sdpOffer = offer,
-                            pcType = PeerConnectionType.SUBSCRIBE,
-                            metadata = subscribeOffer.trackMetadata,
-                            streamMetadata = subscribeOffer.streamMetadata
-                        )
+                    // New peer connections, never an ICE restart: the old DTLS keys belong to the
+                    // connection that was lost. The gateway stays the offerer.
+                    pcMgr.setupPublishingPeerConnection()
+                    pcMgr.setupSubscribingPeerConnection()
+                    publishOffer?.sdpOffer?.let { offer ->
+                        val answer = pcMgr.answerInitialOffer(sdpOffer = offer, pcType = PeerConnectionType.PUBLISH)
+                        // A native SDP step cannot be interrupted: nothing goes out once the app has left
                         ensureActive()
-                        sig.answerSdp(sdpAnswer = answer, peerType = "subscribe")
+                        sig.answerSdp(sdpAnswer = answer, peerType = "publish")
                     }
-                } finally {
-                    // Applying the new subscribe offer delivered its tracks, and each was added to its
-                    // stream object before the old one came out. Whatever still holds a track of the old
-                    // connection was not brought back; it is emptied, then the old connection is closed.
-                    remoteStreams.detachAllExcept(r.returnedStreams)
-                    pcMgr.closeRetiredSubscribing()
-                    r.subscribingTakenOver = true
+                    try {
+                        subscribeOffer?.sdpOffer?.let { offer ->
+                            // With the details of any call it presents (R-26)
+                            val answer = pcMgr.answerInitialOffer(
+                                sdpOffer = offer,
+                                pcType = PeerConnectionType.SUBSCRIBE,
+                                metadata = subscribeOffer.trackMetadata,
+                                streamMetadata = subscribeOffer.streamMetadata
+                            )
+                            ensureActive()
+                            sig.answerSdp(sdpAnswer = answer, peerType = "subscribe")
+                        }
+                    } finally {
+                        // Applying the new subscribe offer delivered its tracks, and each was added to its
+                        // stream object before the old one came out. Whatever still holds a track of the old
+                        // connection was not brought back; it is emptied, then the old connection is closed.
+                        remoteStreams.detachAllExcept(r.returnedStreams)
+                        pcMgr.closeRetiredSubscribing()
+                        r.subscribingTakenOver = true
+                    }
+                    // The recovery is complete when both new peer connections are connected. The local
+                    // streams are offered again after that, outside the attempt.
+                    pcMgr.waitForIceConnected()
+                } catch (e: Exception) {
+                    if (e is CancellationException || !r.leaveRequested.isCompleted) {
+                        throw e
+                    }
+                    // disconnect() released the media under the rebuild (R-129): not a failed
+                    // attempt; the leave below wins
+                    awaitCancellation()
                 }
-                // The recovery is complete when both new peer connections are connected. The local
-                // streams are offered again after that, outside the attempt.
-                pcMgr.waitForIceConnected()
             }
             select<Boolean> {
                 rebuild.onAwait { true }
@@ -1676,7 +1712,8 @@ class BandwidthRTC(
             return
         }
 
-        // Already marked up by markSessionUpAfterAttempt(). As on a connect, hasActiveCall reads true again (its value only; it gates nothing)
+        // Already marked up by markSessionUpAfterAttempt(). hasActiveCall is left as it was before
+        // the loss: a recovery does not change it (R-130)
         Logger.info("Session recovered")
         // Decided under lifecycleLock, where cleanupSession() marks the session ended before it
         // ends the traces: a disconnect() from another thread, or a new loss, that got in after
@@ -1685,7 +1722,6 @@ class BandwidthRTC(
         // session a connect() has started since.
         synchronized(lifecycleLock) {
             if (sessionState.value == SessionState.CONNECTED && !r.leaveRequested.isCompleted) {
-                hasActiveCall = true
                 startCallStatsTrace()
                 for (streamId in r.returnedStreams) {
                     onCallStreamAvailable(streamId)
