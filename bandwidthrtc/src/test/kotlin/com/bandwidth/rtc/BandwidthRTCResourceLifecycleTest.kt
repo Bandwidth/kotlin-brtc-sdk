@@ -197,7 +197,7 @@ class BandwidthRTCResourceLifecycleTest {
         coEvery { mockPCManager.waitForPublishIceConnected() } just Runs
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         repeat(3) { i ->
             val mockStream = buildMockMediaStream("stream-$i")
@@ -221,7 +221,7 @@ class BandwidthRTCResourceLifecycleTest {
         every { mockPCManager.addLocalTracks(any()) } returns buildMockMediaStream("s1")
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         val stream = brtc.publish(audio = true, alias = "my-mic")
         assertEquals("my-mic", stream.alias)

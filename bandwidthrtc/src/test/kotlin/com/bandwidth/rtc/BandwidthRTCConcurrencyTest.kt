@@ -248,7 +248,7 @@ class BandwidthRTCConcurrencyTest {
         every { mockPCManager.addLocalTracks(any()) } returns buildMockMediaStream("already-published")
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         // A stream already published before the concurrent publish()/unpublish() below race.
         val existing = brtc.publish(audio = true)

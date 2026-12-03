@@ -56,10 +56,15 @@ class PeerConnectionManagerTest {
 
     @Test
     fun `setupPublishingPeerConnection returns the created peer connection`() {
+        val configSlot = slot<PeerConnection.RTCConfiguration>()
+        every {
+            mockFactory.createPeerConnection(capture(configSlot), any<PeerConnection.Observer>())
+        } returns mockPublishPc
+
         val pc = manager.setupPublishingPeerConnection()
 
         assertEquals(mockPublishPc, pc)
-        verify { mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>()) }
+        assertTrue("enableImplicitRollback should be enabled unconditionally", configSlot.captured.enableImplicitRollback)
     }
 
     @Test(expected = BandwidthRTCError.ConnectionFailed::class)
@@ -103,6 +108,46 @@ class PeerConnectionManagerTest {
 
         // Should complete without looping
         manager.waitForPublishIceConnected()
+    }
+
+    @Test
+    fun `publish ICE state resets publishIceConnected on DISCONNECTED, fails fast on FAILED and CLOSED, and notifies callback`() = runTest {
+        val observerSlot = slot<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observerSlot))
+        } returns mockPublishPc
+
+        val observedStates = mutableListOf<PeerConnection.IceConnectionState>()
+        manager.onPublishingIceConnectionStateChange = { observedStates.add(it) }
+        manager.setupPublishingPeerConnection()
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+        manager.waitForPublishIceConnected() // returns immediately
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.DISCONNECTED)
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.FAILED)
+
+        val failedErr = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        assertTrue("Expected PublishFailed on FAILED, got $failedErr", failedErr is BandwidthRTCError.PublishFailed)
+
+        // Recovering clears failed flag
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.COMPLETED)
+        manager.waitForPublishIceConnected()
+
+        observerSlot.captured.onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+        val closedErr = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        assertTrue("Expected PublishFailed on CLOSED, got $closedErr", closedErr is BandwidthRTCError.PublishFailed)
+
+        assertEquals(
+            listOf(
+                PeerConnection.IceConnectionState.CONNECTED,
+                PeerConnection.IceConnectionState.DISCONNECTED,
+                PeerConnection.IceConnectionState.FAILED,
+                PeerConnection.IceConnectionState.COMPLETED,
+                PeerConnection.IceConnectionState.CLOSED,
+            ),
+            observedStates
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -284,20 +329,18 @@ class PeerConnectionManagerTest {
     }
 
     @Test
-    fun `createPublishOffer returns offer SDP`() = runTest {
+    fun `createPublishOffer returns offer SDP without calling setLocalDescription`() = runTest {
         manager.setupPublishingPeerConnection()
 
         val mockOffer = buildRealSdp("offer-sdp-content")
         every { mockPublishPc.createOffer(any(), any()) } answers {
             firstArg<SdpObserver>().onCreateSuccess(mockOffer)
         }
-        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
-            firstArg<SdpObserver>().onSetSuccess()
-        }
 
         val result = manager.createPublishOffer()
 
         assertEquals("offer-sdp-content", result)
+        verify(exactly = 0) { mockPublishPc.setLocalDescription(any(), any()) }
     }
 
     @Test
@@ -338,36 +381,72 @@ class PeerConnectionManagerTest {
 
     @Test(expected = BandwidthRTCError.PublishFailed::class)
     fun `applyPublishAnswer throws PublishFailed when publishing PC not set up`() = runTest {
-        manager.applyPublishAnswer("answer")
+        manager.applyPublishAnswer("local-offer", "answer")
     }
 
     @Test
-    fun `applyPublishAnswer calls setRemoteDescription on publishing PC`() = runTest {
+    fun `applyPublishAnswer sets local offer then remote answer on publishing PC`() = runTest {
         manager.setupPublishingPeerConnection()
 
+        val order = mutableListOf<String>()
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            val sdp = secondArg<SessionDescription>()
+            order.add("local:${sdp.type}:${sdp.description}")
+            firstArg<SdpObserver>().onSetSuccess()
+        }
         every { mockPublishPc.setRemoteDescription(any(), any()) } answers {
+            val sdp = secondArg<SessionDescription>()
+            order.add("remote:${sdp.type}:${sdp.description}")
             firstArg<SdpObserver>().onSetSuccess()
         }
 
-        manager.applyPublishAnswer("remote-answer")
+        manager.applyPublishAnswer("local-offer", "remote-answer")
 
-        verify { mockPublishPc.setRemoteDescription(any(), any()) }
+        assertEquals(
+            listOf("local:OFFER:local-offer", "remote:ANSWER:remote-answer"),
+            order
+        )
     }
 
     @Test
-    fun `applyPublishAnswer throws on setRemoteDescription failure`() = runTest {
+    fun `applyPublishAnswer rolls back local offer when setRemoteDescription fails`() = runTest {
         manager.setupPublishingPeerConnection()
 
+        val localTypes = mutableListOf<SessionDescription.Type>()
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            localTypes.add(secondArg<SessionDescription>().type)
+            firstArg<SdpObserver>().onSetSuccess()
+        }
         every { mockPublishPc.setRemoteDescription(any(), any()) } answers {
             firstArg<SdpObserver>().onSetFailure("apply answer error")
         }
 
         try {
-            manager.applyPublishAnswer("remote-answer")
+            manager.applyPublishAnswer("local-offer", "remote-answer")
             fail("Expected SdpNegotiationFailed")
         } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
             assertTrue(e.message!!.contains("apply answer error"))
         }
+
+        assertEquals(listOf(SessionDescription.Type.OFFER, SessionDescription.Type.ROLLBACK), localTypes)
+    }
+
+    @Test
+    fun `applyPublishAnswer does not call setRemoteDescription when setLocalDescription fails`() = runTest {
+        manager.setupPublishingPeerConnection()
+
+        every { mockPublishPc.setLocalDescription(any(), any()) } answers {
+            firstArg<SdpObserver>().onSetFailure("local offer error")
+        }
+
+        try {
+            manager.applyPublishAnswer("local-offer", "remote-answer")
+            fail("Expected SdpNegotiationFailed")
+        } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
+            assertTrue(e.message!!.contains("local offer error"))
+        }
+
+        verify(exactly = 0) { mockPublishPc.setRemoteDescription(any(), any()) }
     }
 
     // -------------------------------------------------------------------------
@@ -1230,6 +1309,77 @@ class PeerConnectionManagerTest {
         manager.cleanup()
 
         manager.createPublishOffer()
+    }
+
+    @Test
+    fun `resetPeerConnections replaces PCs on same factory without disposing factory and ignores stale callbacks`() = runTest {
+        val pubObservers = mutableListOf<PeerConnection.Observer>()
+        val subObservers = mutableListOf<PeerConnection.Observer>()
+        val freshPubPc = mockk<PeerConnection>(relaxed = true)
+        val freshSubPc = mockk<PeerConnection>(relaxed = true)
+        var createCount = 0
+
+        every {
+            mockFactory.createPeerConnection(
+                any<PeerConnection.RTCConfiguration>(),
+                any<PeerConnection.Observer>()
+            )
+        } answers {
+            val observer = secondArg<PeerConnection.Observer>()
+            when (createCount++) {
+                0 -> { pubObservers.add(observer); mockPublishPc }
+                1 -> { subObservers.add(observer); mockSubscribePc }
+                2 -> { pubObservers.add(observer); freshPubPc }
+                else -> { subObservers.add(observer); freshSubPc }
+            }
+        }
+
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+
+        // Advance subscribe revision and connect publish ICE on the original PCs.
+        val answerSdp = buildRealSdp("v=0\r\n")
+        stubSdpAnswerFlow(mockSubscribePc, answerSdp)
+        manager.handleSubscribeSdpOffer("offer", sdpRevision = 5, metadata = null)
+        pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+
+        val pubStates = mutableListOf<PeerConnection.IceConnectionState>()
+        val subStates = mutableListOf<PeerConnection.IceConnectionState>()
+        val removedStreams = mutableListOf<String>()
+        manager.onPublishingIceConnectionStateChange = { pubStates.add(it) }
+        manager.onSubscribingIceConnectionStateChange = { subStates.add(it) }
+        manager.onStreamUnavailable = { removedStreams.add(it) }
+
+        // Simulate old PC firing CLOSED synchronously during close().
+        every { mockPublishPc.close() } answers {
+            pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+        }
+        every { mockSubscribePc.close() } answers {
+            subObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.CLOSED)
+            subObservers[0].onRemoveStream(mockk(relaxed = true))
+        }
+
+        manager.resetPeerConnections()
+
+        // Old PCs closed/disposed, factory NOT disposed, revisions reset, stale callbacks dropped.
+        verify(exactly = 1) { mockPublishPc.close() }
+        verify(exactly = 1) { mockPublishPc.dispose() }
+        verify(exactly = 1) { mockSubscribePc.close() }
+        verify(exactly = 1) { mockSubscribePc.dispose() }
+        verify(exactly = 0) { mockFactory.dispose() }
+        assertEquals(0L, manager.subscribeSdpRevision)
+        assertEquals(0L, manager.publishSdpRevision)
+        assertTrue("stale CLOSED from old publish PC must be ignored", pubStates.isEmpty())
+        assertTrue("stale CLOSED from old subscribe PC must be ignored", subStates.isEmpty())
+        assertTrue("stale onRemoveStream from old subscribe PC must be ignored", removedStreams.isEmpty())
+
+        // Late callback on old observer is still dropped, while new observer delivers normally.
+        pubObservers[0].onIceConnectionChange(PeerConnection.IceConnectionState.FAILED)
+        pubObservers[1].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+        subObservers[1].onIceConnectionChange(PeerConnection.IceConnectionState.CONNECTED)
+
+        assertEquals(listOf(PeerConnection.IceConnectionState.CONNECTED), pubStates)
+        assertEquals(listOf(PeerConnection.IceConnectionState.CONNECTED), subStates)
     }
 
     private fun buildRealSdp(description: String): SessionDescription =

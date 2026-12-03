@@ -34,5 +34,6 @@ data class RtcOptions(
     val iceServers: List<PeerConnection.IceServer>? = null,
     val iceTransportPolicy: PeerConnection.IceTransportsType? = null,
     val audioProcessing: AudioProcessingOptions = AudioProcessingOptions(),
-    val autoAccept: Boolean = true
+    val autoAccept: Boolean = true,
+    val resilience: ResilienceOptions = ResilienceOptions()
 )

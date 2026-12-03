@@ -210,7 +210,7 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(audio = true) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         val stream = brtc.publish(audio = true)
 
@@ -227,7 +227,7 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         val stream = brtc.publish(audio = true, alias = "my-alias")
 
@@ -243,13 +243,13 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "local-offer"
         coEvery { mockSignaling.offerSdp("local-offer", "publish") } returns OfferSdpResult("remote-answer")
-        coEvery { mockPCManager.applyPublishAnswer("remote-answer") } just Runs
+        coEvery { mockPCManager.applyPublishAnswer("local-offer", "remote-answer") } just Runs
 
         brtc.publish(audio = true)
 
         coVerify { mockPCManager.waitForPublishIceConnected() }
         coVerify { mockSignaling.offerSdp("local-offer", "publish") }
-        coVerify { mockPCManager.applyPublishAnswer("remote-answer") }
+        coVerify { mockPCManager.applyPublishAnswer("local-offer", "remote-answer") }
     }
 
     @Test
@@ -261,11 +261,54 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(audio = false) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         val stream = brtc.publish(audio = false)
 
         assertFalse(stream.mediaTypes.contains(MediaType.AUDIO))
+    }
+
+    @Test
+    fun `publish removes local tracks when offerSdp fails with RPC, timeout, disconnect, or cancellation`() = runTest {
+        connectBrtc()
+
+        val failures = listOf(
+            BandwidthRTCError.RpcError(500, "server error"),
+            BandwidthRTCError.SignalingError("RPC 'offerSdp' timed out after 15000ms"),
+            BandwidthRTCError.WebSocketDisconnected(),
+            kotlinx.coroutines.CancellationException("cancelled")
+        )
+
+        failures.forEachIndexed { idx, failure ->
+            val streamId = "failed-stream-$idx"
+            val mockStream = buildMockMediaStream(streamId)
+            coEvery { mockPCManager.waitForPublishIceConnected() } just Runs
+            every { mockPCManager.addLocalTracks(audio = true) } returns mockStream
+            coEvery { mockPCManager.createPublishOffer() } returns "local-offer"
+            coEvery { mockSignaling.offerSdp("local-offer", "publish") } throws failure
+
+            val thrown = runCatching { brtc.publish(audio = true) }.exceptionOrNull()
+            assertSame(failure, thrown)
+            verify(exactly = 1) { mockPCManager.removeLocalTracks(streamId) }
+        }
+        coVerify(exactly = 0) { mockPCManager.applyPublishAnswer(any(), any()) }
+    }
+
+    @Test
+    fun `publish removes local tracks when applyPublishAnswer fails`() = runTest {
+        connectBrtc()
+
+        val mockStream = buildMockMediaStream("failed-apply-stream")
+        coEvery { mockPCManager.waitForPublishIceConnected() } just Runs
+        every { mockPCManager.addLocalTracks(audio = true) } returns mockStream
+        coEvery { mockPCManager.createPublishOffer() } returns "local-offer"
+        coEvery { mockSignaling.offerSdp("local-offer", "publish") } returns OfferSdpResult("bad-answer")
+        coEvery { mockPCManager.applyPublishAnswer("local-offer", "bad-answer") } throws
+            BandwidthRTCError.SdpNegotiationFailed("setRemoteDescription failed")
+
+        val thrown = runCatching { brtc.publish(audio = true) }.exceptionOrNull()
+        assertTrue(thrown is BandwidthRTCError.SdpNegotiationFailed)
+        verify(exactly = 1) { mockPCManager.removeLocalTracks("failed-apply-stream") }
     }
 
     // -------------------------------------------------------------------------
@@ -305,7 +348,7 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "unpub-offer"
         coEvery { mockSignaling.offerSdp("unpub-offer", "publish") } returns OfferSdpResult("unpub-answer")
-        coEvery { mockPCManager.applyPublishAnswer("unpub-answer") } just Runs
+        coEvery { mockPCManager.applyPublishAnswer("unpub-offer", "unpub-answer") } just Runs
 
         val rtcStream = brtc.publish(audio = true)
         brtc.unpublish(rtcStream)
@@ -313,7 +356,7 @@ class BandwidthRTCTest {
         verify { mockPCManager.removeLocalTracks("stream-to-unpub") }
         coVerify { mockPCManager.createPublishOffer() }
         coVerify { mockSignaling.offerSdp("unpub-offer", "publish") }
-        coVerify { mockPCManager.applyPublishAnswer("unpub-answer") }
+        coVerify { mockPCManager.applyPublishAnswer("unpub-offer", "unpub-answer") }
     }
 
     @Test
@@ -327,7 +370,7 @@ class BandwidthRTCTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "unpub-offer"
         coEvery { mockSignaling.offerSdp("unpub-offer", "publish") } returns OfferSdpResult("unpub-answer")
-        coEvery { mockPCManager.applyPublishAnswer("unpub-answer") } just Runs
+        coEvery { mockPCManager.applyPublishAnswer("unpub-offer", "unpub-answer") } just Runs
 
         val rtcStream = brtc.publish(audio = true)
         every { mockStream.id } throws IllegalStateException("MediaStream has been disposed")
