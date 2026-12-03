@@ -279,6 +279,12 @@ class BandwidthRTC(
          */
         val newStreams = LinkedHashMap<String, RtcStream>()
 
+        /**
+         * Set, under the [newStreams] lock, when the completed recovery takes [newStreams] to
+         * announce them; a stream that becomes new after that is the live session's.
+         */
+        var newStreamsTaken = false
+
         /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
         val networkChanged = Channel<Unit>(Channel.CONFLATED)
     }
@@ -1606,13 +1612,21 @@ class BandwidthRTC(
             null -> Logger.warn("Remote stream ${native.id} arrived after the media was released - ignored")
             is RemoteStreamRegistry.Result.New -> {
                 val stream = result.stream
-                if (r != null) {
-                    // A stream the gateway presents after recovery that the application never had:
-                    // announced once the recovery has succeeded, not by an attempt that may yet fail
-                    Logger.info("New remote stream during a recovery attempt: ${stream.streamId}")
-                    synchronized(r.newStreams) {
-                        r.newStreams[stream.streamId] = stream
+                // A stream the gateway presents during a recovery that the application never had:
+                // announced once the recovery has completed, not by an attempt that may yet fail.
+                // Held until then also once the session is marked up again while the recovery's
+                // round of offers is still being applied (R-102, R-124)
+                val holder = r ?: recovery
+                val held = holder != null && synchronized(holder.newStreams) {
+                    if (holder.newStreamsTaken) {
+                        false
+                    } else {
+                        holder.newStreams[stream.streamId] = stream
+                        true
                     }
+                }
+                if (held) {
+                    Logger.info("New remote stream during a recovery: ${stream.streamId} - announced once it completes")
                     return
                 }
                 Logger.info("onStreamAvailable: ${stream.streamId}")
@@ -1774,7 +1788,10 @@ class BandwidthRTC(
             return
         }
         safeCallback("onReconnected") { onReconnected?.invoke() }
-        val newStreams = synchronized(r.newStreams) { r.newStreams.values.toList() }
+        val newStreams = synchronized(r.newStreams) {
+            r.newStreamsTaken = true
+            r.newStreams.values.toList()
+        }
         for (stream in newStreams) {
             // The in-call trace is started under lifecycleLock against a disconnect(), as above:
             // one that came first is seen here, one that comes later ends the trace

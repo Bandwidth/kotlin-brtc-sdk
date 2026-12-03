@@ -2256,6 +2256,39 @@ class BandwidthRTCSessionRecoveryTest {
         coVerify(exactly = 1) { sig.acceptStream() }
     }
 
+    /**
+     * R-124 with R-102: a call carried by an offer of the recovery's round that is applied once the
+     * new peers are connected, while the recovery waits for that round, is still part of the
+     * recovery: announced after onReconnected, not before it.
+     */
+    @Test
+    fun `R-124 R-102 a call in the recovery's round applied after the peers connect is announced after onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        // The gateway sends its next offer right after our answer to the recoverSession offer
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 call 7","sdpRevision":7}""")
+            "answer"
+        }
+        // It is applied once the peers are connected and the session is marked up again
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 7L, any()) } coAnswers {
+            delay(500)
+            streamAvailable.captured(liveStream("call-7", "s1"), listOf(MediaType.AUDIO), null)
+            "answer-call-7"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.answerSdp("answer-call-7", "subscribe") }
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "available call-7"), events)
+    }
+
     /** R-125 (a): a loss before the recovery completes is a failed attempt of the same recovery. */
     @Test
     fun `R-125 (a) a loss before completion gives no second onReconnecting, and one onReconnected`() = runTest {
