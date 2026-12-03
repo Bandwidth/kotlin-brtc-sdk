@@ -2572,6 +2572,56 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(listOf("reconnecting", "unavailable call-1", "unavailable call-2", "error"), events)
     }
 
+    /**
+     * R-66: disconnect() at the instant a recovery attempt completes sends exactly one leave. Here
+     * the attempt completes, and the session would be marked up, right after disconnect() has
+     * decided where its leave goes (the test hook), on the SDK's own thread. Whichever comes first,
+     * exactly one leave goes out and the client reads disconnected.
+     */
+    @Test
+    fun `R-66 disconnect() at the instant a recovery attempt completes sends exactly one leave`() {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "brtc-sdk-scope") }
+        val sdkScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + executor.asCoroutineDispatcher())
+        try {
+            val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = sdkScope).also {
+                it.callStatsTraceIntervalMs = 0
+                it.inCallStatsTraceIntervalMs = 0
+                it.networkMonitor = FakeNetworkMonitor()
+                it.clock = { System.nanoTime() / 1_000_000 }
+            }
+            kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+            // The attempt waits for its new peers until the test lets them connect
+            val peersConnect = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val waiting = java.util.concurrent.CountDownLatch(1)
+            coEvery { pcm.waitForIceConnected() } coAnswers {
+                waiting.countDown()
+                peersConnect.await()
+            }
+            handlers["close"]?.invoke("1006")
+            assertTrue("the attempt waits for its peers", waiting.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            clearMocks(sig, answers = false, recordedCalls = true)
+            brtc.afterDisconnectDecided = {
+                // The peers connect now: the attempt completes and marks the session up, unless
+                // the leave was already decided
+                peersConnect.complete(Unit)
+                val until = System.nanoTime() + 1_000_000_000L
+                while (!brtc.isConnected && System.nanoTime() < until) {
+                    Thread.sleep(5)
+                }
+            }
+
+            kotlinx.coroutines.runBlocking { brtc.disconnect() }
+            // Long enough for the recovery's own leave (immediate here) or a missing one to show
+            Thread.sleep(2_000)
+
+            coVerify(exactly = 1) { sig.disconnect() }
+            assertFalse("the client reads disconnected", brtc.isConnected)
+        } finally {
+            sdkScope.cancel()
+            executor.shutdownNow()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // R-133: where a recovery's callbacks run
     // -------------------------------------------------------------------------

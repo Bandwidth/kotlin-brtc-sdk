@@ -395,6 +395,13 @@ class BandwidthRTC(
      */
     internal var beforeSessionUp: (() -> Unit)? = null
 
+    /**
+     * Test hook, called in disconnect() right after it has decided, under the lifecycle lock,
+     * whether the leave goes out on the recovery or on the live session. Lets a test complete a
+     * recovery attempt at exactly that instant (R-66), which no suspension point exposes otherwise.
+     */
+    internal var afterDisconnectDecided: (() -> Unit)? = null
+
     private var callStatsTraceJob: Job? = null
 
     // Overridable so tests need not wait five minutes. Zero or less turns the trace off: under a
@@ -780,18 +787,25 @@ class BandwidthRTC(
         // First: a callback of this session still being delivered, on this thread or another, is
         // the last one
         appSession.left = true
-        val r = recoveryInProgress()
+        // Decided and marked under lifecycleLock, where a completed attempt marks the session up:
+        // either the recovery sees the leave before it marks the session up and delivers it on its
+        // socket, or the session is already up and the leave goes out below. Exactly one leave,
+        // whatever the instant (R-66).
+        val r = synchronized(lifecycleLock) {
+            recoveryInProgress()?.also { it.leaveRequested.complete(Unit) }
+        }
+        afterDisconnectDecided?.invoke()
         if (r != null) {
             // The session is recovering. Local media stops now and this returns at once (nothing
             // is waiting: an action made during a recovery has already failed). The attempts go on quietly in
             // what is left of the window, so the leave can be delivered once a recoverSession is
             // answered recovered; nothing is rebuilt for it, and a recovery that fails ends
             // quietly (R-66, R-67, R-115). A connect() meanwhile stops them (R-114).
-            for (record in publishRecords) {
+            val records = publishRecords.toList()
+            publishRecords.clear()
+            for (record in records) {
                 peerConnectionManager?.removeLocalTracks(record.id)
             }
-            publishRecords.clear()
-            r.leaveRequested.complete(Unit)
             // The leave needs the socket, not the media: the peer connections (the old subscribing
             // one still playing included) and the audio device are released now, with the return,
             // restoring the audio mode from before connect() and clearing the communication
