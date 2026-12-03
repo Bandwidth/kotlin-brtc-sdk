@@ -46,6 +46,7 @@ import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -577,6 +578,64 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "WS bytes PASS")
     }
 
+    /**
+     * G18 over a real WebSocket: the session cannot be recovered, and the fresh connection is
+     * refused with HTTP 409 before the upgrade (the gateway still holds the old device), then
+     * admitted on the next try a second later. The SDK's own SignalingClient and OkHttp see the
+     * refusal; the gateway sees one new uniqueId on both fresh tries, different from the id of the
+     * first connect and the recovery connect. The application hears no error, only the call stream
+     * ending and then a new one.
+     */
+    @Test
+    fun aFreshConnectionRefusedWith409IsTriedAgainAsOneNewDevice() {
+        val token = "proof-token-${UUID.randomUUID()}"
+        val ws = WebSocketGateway(gateway)
+        webSocketGateway = ws
+        val url = ws.start()
+        val call = startCall("FR", signaling = null, options = RtcOptions(websocketUrl = url), token = token)
+        val errors = Collections.synchronizedList(mutableListOf<Throwable>())
+        call.sdk.onError = { errors.add(it) }
+        val readyCount = AtomicInteger(0)
+        call.sdk.onReady = { readyCount.incrementAndGet() }
+
+        gateway.cannotRecover = true
+        ws.refuseFreshTries = 1
+        val oldPeers = gateway.currentPeers()
+        gateway.markLoss()
+        ws.dropCurrentSocket()
+        oldPeers.forEach { it.dispose() }
+        Log.i(TAG, "FR loss: server closed the socket with 1001; recovery will be refused, the first fresh try too")
+
+        assertTrue("the call stream is reported ended before the fresh connection", awaitSize(call.unavailable, 1, 20))
+        assertTrue("a new call stream on the fresh connection within 20 s", awaitSize(call.available, 2, 20))
+        val deadline = System.currentTimeMillis() + 10_000
+        while (readyCount.get() < 1 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(100)
+        }
+
+        val sockets = ws.sockets()
+        for (socket in sockets) {
+            Log.i(TAG, "FR socket ${socket.index}: ${socket.path.replace(token, "<token>")} refused=${socket.refusedWith} messages=${socket.methods()}")
+        }
+        val queries = sockets.map { Uri.parse("http://gateway${it.path}") }
+        val recovers = queries.map { it.getQueryParameter("recover") }
+        val ids = queries.map { it.getQueryParameter("uniqueId").orEmpty() }
+        Log.i(TAG, "FR recover=$recovers ids=${ids.map { it.take(8) }} errors=${errors.map { it.message }} ready=${readyCount.get()} connected=${call.sdk.isConnected}")
+
+        assertEquals("first connect, REC(1), a refused fresh try, the admitted fresh try", 4, sockets.size)
+        assertEquals(listOf(null, "1", null, null), recovers)
+        assertEquals("only the third request was refused", listOf(null, null, 409, null), sockets.map { it.refusedWith })
+        assertEquals("REC(1) keeps the first connect's id", ids[0], ids[1])
+        assertNotEquals("the fresh connection is a new device", ids[1], ids[2])
+        assertEquals("one new id for the whole fresh phase", ids[2], ids[3])
+        assertEquals("setMediaPreferences on the admitted fresh try", "setMediaPreferences", sockets[3].methods().firstOrNull())
+        assertEquals("no error: the refusal was tried again", emptyList<String>(), errors.map { it.message })
+        assertEquals("onReady once for the new session", 1, readyCount.get())
+        assertTrue("the session is up as a new device", call.sdk.isConnected)
+        assertEquals("R-94: the endpoint token is never logged", emptyList<String>(), logLinesContaining(token))
+        Log.i(TAG, "FR PASS")
+    }
+
     /** This process's logcat lines that contain [needle]. */
     private fun logLinesContaining(needle: String): List<String> {
         val process = Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "brief"))
@@ -868,8 +927,11 @@ class RecoveryDeviceProofInstrumentedTest {
     // -------------------------------------------------------------------------
 
     private class WebSocketGateway(private val gateway: FakeGateway) {
-        /** One accepted WebSocket: the request path (with its query) and every message method on it. */
-        class Socket(val index: Int, val path: String) {
+        /**
+         * One WebSocket request: the request path (with its query) and every message method on it.
+         * [refusedWith] is the HTTP status it was refused with before the upgrade, if it was.
+         */
+        class Socket(val index: Int, val path: String, val refusedWith: Int? = null) {
             private val received = Collections.synchronizedList(mutableListOf<String>())
 
             @Volatile
@@ -890,6 +952,13 @@ class RecoveryDeviceProofInstrumentedTest {
         private val server = MockWebServer()
         private val accepted = Collections.synchronizedList(mutableListOf<Socket>())
 
+        /**
+         * How many fresh-connection tries (a request without recover after the first one) to refuse
+         * with HTTP 409 before the upgrade, as a gateway still holding the old device does (G18).
+         */
+        @Volatile
+        var refuseFreshTries = 0
+
         // One thread, so requests are answered in the order they arrive, as the gateway does
         private val worker = Executors.newSingleThreadExecutor()
         private val json = Json {
@@ -908,8 +977,17 @@ class RecoveryDeviceProofInstrumentedTest {
             java.util.logging.Logger.getLogger(MockWebServer::class.java.name).level = Level.OFF
             server.dispatcher = object : Dispatcher() {
                 override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path ?: ""
+                    val fresh = Uri.parse("http://gateway$path").getQueryParameter("recover") == null
+                    synchronized(accepted) {
+                        if (fresh && accepted.isNotEmpty() && refuseFreshTries > 0) {
+                            refuseFreshTries--
+                            accepted.add(Socket(accepted.size, path, refusedWith = 409))
+                            return MockResponse().setResponseCode(409).setBody("device already connected")
+                        }
+                    }
                     val socket = synchronized(accepted) {
-                        Socket(accepted.size, request.path ?: "").also { accepted.add(it) }
+                        Socket(accepted.size, path).also { accepted.add(it) }
                     }
                     return MockResponse().withWebSocketUpgrade(listener(socket))
                 }
@@ -933,7 +1011,7 @@ class RecoveryDeviceProofInstrumentedTest {
          * SDK's SignalingClient crashes on such a late failure (see the report on this test).
          */
         fun shutdown() {
-            for (socket in sockets()) {
+            for (socket in sockets().filter { it.refusedWith == null }) {
                 socket.closed.await(3, TimeUnit.SECONDS)
             }
             worker.shutdownNow()
@@ -1055,6 +1133,10 @@ class RecoveryDeviceProofInstrumentedTest {
         @Volatile
         var reuseTrackIdsOnRecovery = false
 
+        /** recoverSession is answered with cannotRecover, so the SDK makes the fresh connection. */
+        @Volatile
+        var cannotRecover = false
+
         // Stream id -> the track id the first (setMediaPreferences) peer sent it on
         private val firstTrackIds = LinkedHashMap<String, String>()
 
@@ -1119,6 +1201,9 @@ class RecoveryDeviceProofInstrumentedTest {
         override suspend fun recoverSession(params: RecoverSessionParams): RecoverSessionResult {
             calls.add("recoverSession")
             recoverParams.add(params)
+            if (cannotRecover) {
+                return RecoverSessionResult(recovered = false, reason = "cannotRecover")
+            }
             // A different pod: new peers; the old ones are disposed by the test, not here
             val (publishOffer, subscribeOffer) = buildPeers(recovery = true)
             return RecoverSessionResult(
