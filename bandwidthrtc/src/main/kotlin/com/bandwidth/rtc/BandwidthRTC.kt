@@ -97,7 +97,14 @@ private const val WALL_CLOCK_TICK_MS = 500L
  * [onStreamRecovered] calls of its completion, [onReconnected], the [onStreamAvailable] of a call
  * offered during it, and, when it fails, each [onStreamUnavailable] and then [onError]) are called
  * one after the other on the SDK's own coroutine scope, a background thread of `Dispatchers.IO`,
- * not on the thread that reported the lost connection (R-133).
+ * not on the thread that reported the lost connection (R-133). A connected session that the
+ * gateway closes with 4401 or 4409 ends on the thread that delivered the close: each
+ * [onStreamUnavailable] and then [onError] are called there.
+ *
+ * disconnect() marks the session left before anything else: no callback of the session starts
+ * after that. It is a suspend function: one launched from a callback without being waited for
+ * takes effect when it runs, so callbacks already under way, such as the rest of a recovery's
+ * completion, may be delivered first (R-78).
  */
 class BandwidthRTC(
     private val context: Context,
@@ -399,6 +406,7 @@ class BandwidthRTC(
      * Test hook, called in disconnect() right after it has decided, under the lifecycle lock,
      * whether the leave goes out on the recovery or on the live session. Lets a test complete a
      * recovery attempt at exactly that instant (R-66), which no suspension point exposes otherwise.
+     * It exists only so that test is deterministic; nothing in the SDK sets it.
      */
     internal var afterDisconnectDecided: (() -> Unit)? = null
 
@@ -781,7 +789,11 @@ class BandwidthRTC(
      */
     private fun recoveryInProgress(): Recovery? = recovery?.takeIf { sessionState.value == SessionState.RECOVERING }
 
-    /** Disconnect from the BRTC platform. */
+    /**
+     * Disconnect from the BRTC platform. The session is marked left first: no callback of it starts
+     * after that. Launched from a callback without being waited for, this takes effect when it
+     * runs, so callbacks already under way may be delivered first (R-78).
+     */
     suspend fun disconnect() {
         Logger.info("BandwidthRTC disconnect() called")
         // First: a callback of this session still being delivered, on this thread or another, is

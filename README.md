@@ -139,7 +139,9 @@ a new default network becoming available) starts a recovery instead of ending th
   with no recovery. A loss after that reply, while `connect()` finishes setting the session up, is
   a recovery like any other: `connect()` returns once it has completed and throws if it fails (the
   same error the app gets in `onError`). A close with 4401 or 4409 there ends the session at once:
-  one terminal `onError`, and `connect()` throws that error.
+  one terminal `onError`, and `connect()` throws that error. As built now, the app gets
+  `onReconnecting`, and `onReconnected` once the recovery completes, while `connect()` is still
+  waiting for that recovery.
 
 - One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
   as the first request. N counts every recovery connect of the session and never restarts within
@@ -188,8 +190,13 @@ are called on the WebRTC thread that reports the peer connection's tracks. A rec
 `onReconnected`; the `onStreamAvailable` of a call offered during it; and, when it fails, each
 `onStreamUnavailable` and then `onError`) are called one after the other on one of the SDK's
 background threads (a coroutine on `Dispatchers.IO`), not on the thread that reported the lost
-connection. Callbacks come in the order the events happened: every `onStreamUnavailable` of a
-session that ended comes before its `onError`. Calls made from callbacks after a recovery, or from
+connection. A connected session that the gateway closes with 4401 or 4409 ends on the thread that
+delivered the close: each `onStreamUnavailable` and then `onError` are called there. Callbacks come
+in the order the events happened: every `onStreamUnavailable` of a session that ended comes before
+its `onError`. `disconnect()` marks the session left before anything else, and no callback of the
+session starts after that. It is a suspend function: one launched from a callback without being
+waited for takes effect when it runs, so callbacks already under way, such as the rest of a
+recovery's completion, may be delivered first. Calls made from callbacks after a recovery, or from
 the terminal `onError`, do not wait on it; `disconnect()` never does.
 
 #### Methods

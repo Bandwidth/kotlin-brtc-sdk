@@ -4597,6 +4597,51 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     /** R-78 from the other two kinds of callback a successful recovery delivers. */
+    /**
+     * R-78, the launched form: disconnect() is a suspend function, so an app may launch it from a
+     * recovery callback without waiting for it. What holds is what holds for every disconnect():
+     * nothing is delivered once it has set its flag, and it takes effect when it runs, so callbacks
+     * already under way may be delivered first. Here the recovery delivers its completion without a
+     * pause, so all of it comes before the launched disconnect() runs, and nothing after it; the
+     * leave goes out once.
+     */
+    @Test
+    fun `R-78 a disconnect() launched from a recovery callback takes effect when it runs, and nothing is delivered after it`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        // call-1 comes back, call-2 does not, and a new call-3 is presented
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-3", "v1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        var eventsWhenDisconnected = -1
+        brtc.onStreamUnavailable = { id ->
+            events.add("unavailable $id")
+            launch {
+                brtc.disconnect()
+                eventsWhenDisconnected = events.size
+            }
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(
+            "the completion under way is delivered before the launched disconnect() runs",
+            listOf("reconnecting", "unavailable call-2", "recovered call-1", "reconnected", "available call-3"),
+            events
+        )
+        assertEquals("nothing after it", events.size, eventsWhenDisconnected)
+        assertFalse(brtc.isConnected)
+        coVerify(exactly = 1) { sig.disconnect() }
+    }
+
     @Test
     fun `R-78 disconnect() from inside a recovered or available callback stops the rest`() = runTest {
         for (from in listOf("recovered", "available")) {
