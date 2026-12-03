@@ -1232,6 +1232,187 @@ class PeerConnectionManagerTest {
         manager.createPublishOffer()
     }
 
+    /**
+     * VAPI-4677. The gateway puts a second call on the media section the first call used, and keys
+     * that offer's trackMetadata by the new call track's own id. The receiving
+     * peer keeps the receiver and its track on a reused media section, so onAddTrack reports the
+     * first call's track id with the second call's stream. The offer's a=msid names the new track,
+     * which is how the caller details can be found. Today they are looked up by the receiver's
+     * track id only, so the second call is announced with none.
+     */
+    @Test
+    fun `R-39 VAPI-4677 a second call on the first call's reused receiver gets the caller details its offer carries`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val subscribeObserver = observers[1]
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        // The one receiver the subscribing peer has: its track keeps the first call's id
+        val receiverTrack = mockk<AudioTrack>(relaxed = true)
+        every { receiverTrack.id() } returns "ep-1-call-a-t1-audio"
+        every { receiverTrack.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiver = mockk<RtpReceiver>(relaxed = true)
+        every { receiver.track() } returns receiverTrack
+
+        // Call 1
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-a-stream", "ep-1-call-a-t1-audio"),
+            sdpRevision = 1,
+            metadata = mapOf("ep-1-call-a-t1-audio" to TrackMetadata(from = "+15550001111", autoAccepted = false))
+        )
+        subscribeObserver.onAddTrack(receiver, arrayOf(remoteStream("call-a-stream")))
+
+        // Call 2 on the same media section: a new stream and track in the offer, the same receiver
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            sdpRevision = 2,
+            metadata = mapOf("ep-1-call-b-t2-audio" to TrackMetadata(from = "+15550002222", autoAccepted = false))
+        )
+        subscribeObserver.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+
+        assertEquals(listOf("call-a-stream", "call-b-stream"), delivered.map { it.first })
+        assertEquals("+15550001111", delivered[0].second?.from)
+        val second = delivered[1].second
+        assertNotNull("the second call's caller details", second)
+        assertEquals("+15550002222", second?.from)
+        assertEquals(false, second?.autoAccepted)
+    }
+
+
+    /**
+     * PROVISIONAL (R-112): the wire shape of the additive entry is not fixed yet.
+     * This assumes trackMetadata[streamId], the same map and shape as the track-id entry; if the
+     * gateway puts it elsewhere this path never matches, harmlessly, and these two tests change.
+     *
+     * VAPI-4677 with the additive gateway entry: newer gateways also list a call's details
+     * under its stream id. With only that entry, keyed by nothing the offer's msid or the receiver
+     * names, the details are still found.
+     */
+    @Test
+    fun `R-112 VAPI-4677 caller details listed only under the stream id are found`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            sdpRevision = 2,
+            metadata = mapOf("call-b-stream" to TrackMetadata(from = "+15550002222", autoAccepted = true))
+        )
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+
+        assertEquals("+15550002222", delivered.single().second?.from)
+        assertEquals(true, delivered.single().second?.autoAccepted)
+    }
+
+    /**
+     * PROVISIONAL (R-112): the same assumed shape as the test above.
+     *
+     * VAPI-4677: with the details under both the track id and the stream id, they are given once,
+     * and nothing is left behind for a later call that brings no details of its own.
+     */
+    @Test
+    fun `R-112 VAPI-4677 caller details under both keys are used once and not given to a later call`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+        val details = TrackMetadata(from = "+15550001111", autoAccepted = false)
+
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-a-stream", "ep-1-call-a-t1-audio"),
+            sdpRevision = 1,
+            metadata = mapOf("ep-1-call-a-t1-audio" to details, "call-a-stream" to details)
+        )
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-a-stream")))
+        manager.handleSubscribeSdpOffer(offerFor("call-c-stream", "ep-1-call-c-t3-audio"), sdpRevision = 3, metadata = null)
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-c-stream")))
+
+        assertEquals(listOf("call-a-stream", "call-c-stream"), delivered.map { it.first })
+        assertEquals("+15550001111", delivered[0].second?.from)
+        assertNull("a later call with no details of its own", delivered[1].second)
+    }
+
+    /**
+     * R-99: two calls offered at once, each on a media section whose receiver the SDK already has,
+     * so neither receiver's track id is a key of the offer's trackMetadata. Each call gets its own
+     * details, none missing and none swapped.
+     */
+    @Test
+    fun `R-99 VAPI-4677 two calls offered at once on reused receivers each get their own caller details`() = runTest {
+        val (observer, receiverA) = subscribeWithReusedReceiver("ep-1-old-t1-audio")
+        val oldTrackB = mockk<AudioTrack>(relaxed = true)
+        every { oldTrackB.id() } returns "ep-1-old-t2-audio"
+        every { oldTrackB.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiverB = mockk<RtpReceiver>(relaxed = true)
+        every { receiverB.track() } returns oldTrackB
+        val delivered = mutableMapOf<String, TrackMetadata?>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered[stream.id] = metadata }
+        val offer = listOf(
+            "v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0 1",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=mid:0", "a=sendonly",
+            "a=msid:call-c-stream ep-1-call-c-t3-audio", "a=rtpmap:111 opus/48000/2",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=mid:1", "a=sendonly",
+            "a=msid:call-d-stream ep-1-call-d-t4-audio", "a=rtpmap:111 opus/48000/2", ""
+        ).joinToString("\r\n")
+
+        manager.handleSubscribeSdpOffer(
+            offer,
+            sdpRevision = 4,
+            metadata = mapOf(
+                "ep-1-call-c-t3-audio" to TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER", autoAccepted = true, tags = "c"),
+                "ep-1-call-d-t4-audio" to TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d")
+            )
+        )
+        // In the reverse order of the offer's sections, so a positional match would swap them
+        observer.onAddTrack(receiverB, arrayOf(remoteStream("call-d-stream")))
+        observer.onAddTrack(receiverA, arrayOf(remoteStream("call-c-stream")))
+
+        assertEquals(TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER", autoAccepted = true, tags = "c"), delivered["call-c-stream"])
+        assertEquals(TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d"), delivered["call-d-stream"])
+    }
+
+    /** Sets up both peers with the subscribing peer's one receiver holding [receiverTrackId]. */
+    private fun subscribeWithReusedReceiver(receiverTrackId: String): kotlin.Pair<PeerConnection.Observer, RtpReceiver> {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val receiverTrack = mockk<AudioTrack>(relaxed = true)
+        every { receiverTrack.id() } returns receiverTrackId
+        every { receiverTrack.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiver = mockk<RtpReceiver>(relaxed = true)
+        every { receiver.track() } returns receiverTrack
+        return observers[1] to receiver
+    }
+    /** A subscribe offer with one audio media section sending [trackId] in stream [streamId]. */
+    private fun offerFor(streamId: String, trackId: String): String = listOf(
+        "v=0",
+        "o=- 1 2 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE 0",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+        "c=IN IP4 0.0.0.0",
+        "a=mid:0",
+        "a=sendonly",
+        "a=msid:$streamId $trackId",
+        "a=rtpmap:111 opus/48000/2",
+        ""
+    ).joinToString("\r\n")
+
+    private fun remoteStream(id: String): MediaStream = mockk<MediaStream>(relaxed = true).also {
+        every { it.id } returns id
+    }
+
     private fun buildRealSdp(description: String): SessionDescription =
         SessionDescription(SessionDescription.Type.ANSWER, description)
 

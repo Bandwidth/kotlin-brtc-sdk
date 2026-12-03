@@ -47,6 +47,13 @@ class PeerConnectionManager(
     private val publishedAudioSources = ConcurrentHashMap<String, AudioSource>()
     private val publishedAudioTracks = ConcurrentHashMap<String, AudioTrack>()
     private val subscribedTrackMetadata = ConcurrentHashMap<String, TrackMetadata>()
+
+    /**
+     * Stream id to the gateway's track id, from the `a=msid` lines of the subscribe offer being
+     * applied (VAPI-4677). onAddTrack can report a reused receiver's old track id; this finds the
+     * track id the gateway keyed the call's details by.
+     */
+    private val offeredTrackIdByStream = ConcurrentHashMap<String, String>()
     var subscribeSdpRevision: Long = 0
         private set
     // Tracks gateway-initiated ICE restarts on the publishing connection; separate from
@@ -403,6 +410,12 @@ class PeerConnectionManager(
         log.debug("[subscribe] Handling offer (revision=$effectiveRevision)")
 
         metadata?.let { subscribedTrackMetadata.putAll(it) }
+        // Before setRemoteDescription: onAddTrack runs while the offer is applied. Each subscribe
+        // offer lists every stream the gateway is sending, so it replaces the previous offer's
+        // entries: a stream it no longer lists has ended, and the map stays as small as the call.
+        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
+        offeredTrackIdByStream.keys.retainAll(offered.keys)
+        offeredTrackIdByStream.putAll(offered)
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
@@ -918,14 +931,32 @@ class PeerConnectionManager(
             val stream = streams?.firstOrNull() ?: return
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
-            val trackId = track.id()
-            val metadata = subscribedTrackMetadata.remove(trackId)
+            val metadata = callerDetailsFor(stream.id, track.id())
             if (metadata != null) {
-                log.debug("Passing metadata for stream ${stream.id} from track $trackId")
+                log.debug("Passing metadata for stream ${stream.id}")
             }
 
             onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata)
         }
+    }
+
+    /**
+     * A call's caller details (VAPI-4677), found in this order, each entry used once:
+     * 1. by the track id the offer's own SDP gives for [streamId] (how the gateway keys them);
+     * 2. by [streamId] itself, an additive entry newer gateways also send;
+     * 3. by the receiver's [receiverTrackId], which is the offered one unless the receiver was
+     *    reused for a later call.
+     * Every key that named this call is removed, so nothing is left behind for a later one.
+     */
+    private fun callerDetailsFor(streamId: String, receiverTrackId: String): TrackMetadata? {
+        val offeredTrackId = offeredTrackIdByStream.remove(streamId)
+        val byOffer = offeredTrackId?.let { subscribedTrackMetadata.remove(it) }
+        val byStream = subscribedTrackMetadata.remove(streamId)
+        val found = byOffer ?: byStream
+        if (found != null) {
+            return found
+        }
+        return subscribedTrackMetadata.remove(receiverTrackId)
     }
 
     private inner class DataChannelObserver(
