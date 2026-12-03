@@ -28,7 +28,9 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.Timeout
 import org.webrtc.AudioTrack
 import java.util.Collections
 import org.webrtc.MediaStream
@@ -40,6 +42,13 @@ import org.webrtc.PeerConnection
  * recovered rather than ending the session. Timing runs on the test scheduler's virtual clock.
  */
 class BandwidthRTCSessionRecoveryTest {
+    /**
+     * A test that blocks the test thread (a runBlocking waiting on the test scheduler, say) fails
+     * after this long instead of holding the whole run: each test runs on its own thread under it.
+     */
+    @get:Rule
+    val timeout: Timeout = Timeout.seconds(60)
+
 
     private lateinit var context: Context
     private lateinit var sig: SignalingClientInterface
@@ -4223,14 +4232,18 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     /**
-     * Something that throws once the session is back is not a failed attempt: it must not discard
-     * what the fields hold, which may by then be a new session, nor start another attempt. Here the
-     * left session's media factory fails to release after another thread has connected again (the
-     * connect() made from inside the release stands in for that thread). The SDK's own scope logs
-     * what escapes; this one collects it.
+     * R-129 with R-114: disconnect() during a recovery releases the media with its return, so a
+     * release that throws reaches disconnect()'s caller, as at any session end, after the leave was
+     * asked for. A connect() started meanwhile (launched from inside the release, as another thread
+     * would) stops the left recovery and keeps its new session: nothing of the left one touches it,
+     * and no recoverSession is sent for it.
+     *
+     * Before the release moved into disconnect(), this test called runBlocking { connect() } from
+     * inside the release; on the test thread that waited for the test scheduler it was blocking, and
+     * the run hung. A connect() on the SDK's scope is what another thread's call amounts to here.
      */
     @Test
-    fun `R-66 a throw after a left recovery has finished does not discard the session connect() started meanwhile`() = runTest {
+    fun `R-129 R-114 a media release that throws in disconnect() during a recovery reaches its caller, and a connect() started meanwhile keeps its session`() = runTest {
         val uncaught = mutableListOf<Throwable>()
         val sdkScope = CoroutineScope(
             kotlinx.coroutines.test.StandardTestDispatcher(testScheduler) +
@@ -4250,23 +4263,25 @@ class BandwidthRTCSessionRecoveryTest {
             every { pcm.cleanup() } answers {
                 cleanups++
                 if (cleanups == 1) {
-                    kotlinx.coroutines.runBlocking { brtc.connect(authParams) }
+                    // Another thread connects again while the release runs
+                    sdkScope.launch { brtc.connect(authParams) }
                     throw IllegalStateException("media factory release failed")
                 }
             }
-            // The recovery succeeds but brings nothing back
+            // The recovery attempt is still connecting when the app leaves
             coEvery { sig.connect(any(), any(), 1) } coAnswers { delay(500) }
 
             handlers["close"]?.invoke("1006")
             runCurrent()
-            brtc.disconnect()
+            val left = runCatching { brtc.disconnect() }
             advanceUntilIdle()
 
-            coVerify(exactly = 1) { sig.recoverSession(any()) }
+            assertEquals("media factory release failed", left.exceptionOrNull()?.message)
+            coVerify(exactly = 0) { sig.recoverSession(any()) }
             assertTrue("the new session survives", brtc.isConnected)
             assertNotNull(brtc.signaling)
             assertNotNull(brtc.peerConnectionManager)
-            assertEquals(listOf("media factory release failed"), uncaught.map { it.message })
+            assertEquals(emptyList<String>(), uncaught.map { it.message })
         } finally {
             sdkScope.cancel()
         }

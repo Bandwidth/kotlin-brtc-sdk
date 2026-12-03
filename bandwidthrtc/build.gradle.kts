@@ -1,3 +1,5 @@
+import java.time.Duration
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
@@ -28,6 +30,12 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+}
+
+// A backstop for a unit test that hangs: the test task fails after this long instead of holding
+// the machine (the per-test Timeout rules fail a single hung test much sooner).
+tasks.withType<Test>().configureEach {
+    timeout.set(Duration.ofMinutes(20))
 }
 
 dependencies {
