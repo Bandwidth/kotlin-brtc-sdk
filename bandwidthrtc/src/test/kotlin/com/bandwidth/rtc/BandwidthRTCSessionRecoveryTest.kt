@@ -2289,6 +2289,121 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "available call-7"), events)
     }
 
+    /**
+     * R-124 R-49: a call new in an attempt that then fails is dropped with that attempt, with no
+     * callback. The next attempt lists only the streams the app holds (exactly the call streams
+     * held), and the gateway's new offer of the
+     * call is announced once, after onReconnected, with that offer's details.
+     */
+    @Test
+    fun `R-124 R-49 a call new in an attempt that then fails is dropped with that attempt, and announced once after onReconnected with the next offer's details`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        val held = listOf(SubscribeStreamRef("call-1", "0"))
+        every { pcm.remoteStreamRefs() } returns held
+        val params = mutableListOf<RecoverSessionParams>()
+        coEvery { sig.recoverSession(capture(params)) } returns recovered
+        var attempt = 0
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            attempt++
+            streamAvailable.captured(liveStream("call-1", "t${attempt + 1}"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n$attempt"), listOf(MediaType.AUDIO), TrackMetadata(from = "+1555000000$attempt"))
+            "answer"
+        }
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            waits++
+            if (waits == 1) {
+                throw BandwidthRTCError.ConnectionFailed("peers did not connect")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(2, params.size)
+        assertEquals("only the streams the app holds, on every attempt", listOf(held, held), params.map { it.subscribeStreams })
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "available call-9"), events)
+        assertEquals("the next offer's details", "+15550000002", fromOf["call-9"])
+    }
+
+    /** R-124 R-49: a call offered during a rebuild that then fails, and not brought back by the next attempt, is never announced and gets no onStreamUnavailable. */
+    @Test
+    fun `R-124 R-49 a call offered during a rebuild that then fails, not brought back, is never announced and gets no onStreamUnavailable`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        var attempt = 0
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            attempt++
+            streamAvailable.captured(liveStream("call-1", "t${attempt + 1}"), listOf(MediaType.AUDIO), null)
+            if (attempt == 1) {
+                streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            }
+            "answer"
+        }
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            waits++
+            if (waits == 1) {
+                throw BandwidthRTCError.ConnectionFailed("peers did not connect")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected"), events)
+    }
+
+    /** R-120: an onReconnecting that throws is caught and logged; the recovery goes on. */
+    @Test
+    fun `R-120 an onReconnecting that throws does not stop the recovery`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        brtc.onReconnecting = {
+            events.add("reconnecting")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "reconnected"), events)
+    }
+
+    /** R-124: an onReconnected that throws is caught and logged; the held announcement still follows. */
+    @Test
+    fun `R-124 an onReconnected that throws does not keep back the new call's announcement`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        brtc.onReconnected = {
+            events.add("reconnected")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "reconnected", "available call-9"), events)
+    }
+
     /** R-125 (a): a loss before the recovery completes is a failed attempt of the same recovery. */
     @Test
     fun `R-125 (a) a loss before completion gives no second onReconnecting, and one onReconnected`() = runTest {
