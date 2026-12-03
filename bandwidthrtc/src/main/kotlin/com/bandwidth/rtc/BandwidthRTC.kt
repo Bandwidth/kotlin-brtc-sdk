@@ -1757,9 +1757,25 @@ class BandwidthRTC(
             leaveAfterRecovery(r)
             return
         }
+        // A reserved close code is read in the same step that marks the session up. The close
+        // handler records the code before it completes attemptLost, so a close seen as lost here
+        // has its code seen too; one that comes after this step finds the session up and ends it
+        // itself (onConnectionLost with the code)
+        var reservedCode: Int? = null
         val lostAsItOpened = synchronized(lifecycleLock) {
-            sessionState.value = SessionState.CONNECTED
+            reservedCode = r.terminalCloseCode
+            if (reservedCode == null) {
+                sessionState.value = SessionState.CONNECTED
+            }
             r.attemptLost.isCompleted
+        }
+        reservedCode?.let { code ->
+            // Ends the session (R-05) as it would a moment later, rather than being taken for a
+            // plain loss that starts a recovery of the new session
+            Logger.error("Close code $code as the fresh connection was established is reserved for a session that cannot continue")
+            discardAttempt()
+            failRecovery(r, BandwidthRTCError.ConnectionFailed("WebSocket closed with code $code"), BandwidthRTCErrorCode.CONNECTION_CLOSED)
+            return
         }
         Logger.info("Fresh connection established")
         if (lostAsItOpened) {

@@ -2650,6 +2650,8 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         assertEquals(emptyList<String>(), events)
+        // The reserved code ended the recovery: no second attempt was made
+        coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
         assertFalse(brtc.isConnected)
     }
 
@@ -2724,6 +2726,105 @@ class BandwidthRTCSessionRecoveryTest {
             coVerify(exactly = 0) { sig.connect(any(), any(), any()) }
             assertFalse(brtc.isConnected)
         }
+    }
+
+    /** R-78 from the other two kinds of callback a successful recovery delivers. */
+    @Test
+    fun `R-78 G16 disconnect() from inside a recovered or available callback stops the rest`() = runTest {
+        for (from in listOf("recovered", "available")) {
+            val brtc = buildBrtc(this)
+            val events = mutableListOf<String>()
+            brtc.connect(authParams)
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+            val leave: (String) -> Unit = { kind ->
+                events.add(kind)
+                if (kind == from) {
+                    kotlinx.coroutines.runBlocking { brtc.disconnect() }
+                }
+            }
+            brtc.onStreamUnavailable = { leave("unavailable") }
+            brtc.onStreamRecovered = { leave("recovered") }
+            brtc.onStreamAvailable = { leave("available") }
+            // Both come back, and two new streams are presented
+            coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+                streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+                streamAvailable.captured(liveStream("call-2", "u2"), listOf(MediaType.AUDIO), null)
+                streamAvailable.captured(liveStream("call-3", "v1"), listOf(MediaType.AUDIO), null)
+                streamAvailable.captured(liveStream("call-4", "w1"), listOf(MediaType.AUDIO), null)
+                "answer"
+            }
+
+            handlers["close"]?.invoke("1006")
+            advanceUntilIdle()
+
+            val expected = if (from == "recovered") listOf("recovered") else listOf("recovered", "recovered", "available")
+            assertEquals("from $from", expected, events)
+            assertFalse(brtc.isConnected)
+        }
+    }
+
+    /** A new session started from the same handler does not make the old session's error heard. */
+    @Test
+    fun `R-79 G16 disconnect() then connect() inside a terminal end's stream-ended callback gets no terminal error of the old session`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        var restarted = false
+        brtc.onStreamUnavailable = {
+            events.add("unavailable")
+            if (!restarted) {
+                restarted = true
+                kotlinx.coroutines.runBlocking {
+                    brtc.disconnect()
+                    brtc.connect(authParams)
+                }
+            }
+        }
+        brtc.onError = { events.add("error") }
+
+        handlers["close"]?.invoke("4401")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable"), events)
+        assertTrue("the new session is up", brtc.isConnected)
+    }
+
+    /**
+     * A reserved close that arrives once the fresh connection is established but before it is
+     * marked up ends the session (R-05), as it would a moment later: it is not taken for a plain
+     * loss that starts a recovery of the new session.
+     */
+    @Test
+    fun `R-05 G17 a reserved close as the fresh connection is marked up ends the session with one terminal error`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        var closed = false
+        brtc.beforeSessionUp = {
+            if (!closed) {
+                closed = true
+                coEvery { sig.recoverSession(any()) } returns recovered
+                handlers["close"]?.invoke("4401")
+            }
+        }
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        // REC(1) of the old session and the fresh connection; no recovery of the new session
+        coVerify(exactly = 1) { sig.connect(authParams, null, 1) }
+        coVerify(exactly = 1) { sig.connect(authParams, null, null) }
+        assertEquals(1, reported.size)
+        val e = reported.single() as BandwidthRTCError
+        assertTrue(e.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_CLOSED, e.errorCode)
+        assertFalse(brtc.isConnected)
     }
 
     @Test
