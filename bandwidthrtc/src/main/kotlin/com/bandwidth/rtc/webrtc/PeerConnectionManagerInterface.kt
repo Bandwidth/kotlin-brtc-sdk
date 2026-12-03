@@ -27,7 +27,8 @@ interface PeerConnectionManagerInterface {
     suspend fun handleSubscribeSdpOffer(
         sdpOffer: String,
         sdpRevision: Long?,
-        metadata: Map<String, TrackMetadata>?
+        metadata: Map<String, TrackMetadata>?,
+        streamMetadata: Map<String, TrackMetadata>? = null
     ): String
     suspend fun handlePublishSdpOffer(sdpOffer: String, sdpRevision: Long?): String
 

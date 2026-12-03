@@ -54,6 +54,9 @@ class PeerConnectionManager(
      * track id the gateway keyed the call's details by.
      */
     private val offeredTrackIdByStream = ConcurrentHashMap<String, String>()
+
+    /** Caller details the gateway lists by stream id, the offer's `streamMetadata`. */
+    private val subscribedStreamMetadata = ConcurrentHashMap<String, TrackMetadata>()
     var subscribeSdpRevision: Long = 0
         private set
     // Tracks gateway-initiated ICE restarts on the publishing connection; separate from
@@ -390,7 +393,8 @@ class PeerConnectionManager(
     override suspend fun handleSubscribeSdpOffer(
         sdpOffer: String,
         sdpRevision: Long?,
-        metadata: Map<String, TrackMetadata>?
+        metadata: Map<String, TrackMetadata>?,
+        streamMetadata: Map<String, TrackMetadata>?
     ): String {
         if (disposed) throw BandwidthRTCError.SdpNegotiationFailed("Peer connection manager has been cleaned up")
         val effectiveRevision = sdpRevision ?: (subscribeSdpRevision + 1)
@@ -410,6 +414,7 @@ class PeerConnectionManager(
         log.debug("[subscribe] Handling offer (revision=$effectiveRevision)")
 
         metadata?.let { subscribedTrackMetadata.putAll(it) }
+        streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
         // Before setRemoteDescription: onAddTrack runs while the offer is applied. Each subscribe
         // offer lists every stream the gateway is sending, so it replaces the previous offer's
         // entries: a stream it no longer lists has ended, and the map stays as small as the call.
@@ -941,22 +946,20 @@ class PeerConnectionManager(
     }
 
     /**
-     * A call's caller details (VAPI-4677), found in this order, each entry used once:
-     * 1. by the track id the offer's own SDP gives for [streamId] (how the gateway keys them);
-     * 2. by [streamId] itself, an additive entry newer gateways also send;
-     * 3. by the receiver's [receiverTrackId], which is the offered one unless the receiver was
-     *    reused for a later call.
+     * A call's caller details (VAPI-4677), found in this order:
+     * 1. the offer's `streamMetadata` entry for [streamId] (newer gateways);
+     * 2. its `trackMetadata` entry under the track id the offer's own SDP gives for [streamId] (how
+     *    every gateway keys them);
+     * 3. its `trackMetadata` entry under the receiver's [receiverTrackId], which is the offered one
+     *    unless the receiver was reused for a later call.
      * Every key that named this call is removed, so nothing is left behind for a later one.
      */
     private fun callerDetailsFor(streamId: String, receiverTrackId: String): TrackMetadata? {
+        val byStream = subscribedStreamMetadata.remove(streamId)
         val offeredTrackId = offeredTrackIdByStream.remove(streamId)
         val byOffer = offeredTrackId?.let { subscribedTrackMetadata.remove(it) }
-        val byStream = subscribedTrackMetadata.remove(streamId)
-        val found = byOffer ?: byStream
-        if (found != null) {
-            return found
-        }
-        return subscribedTrackMetadata.remove(receiverTrackId)
+        val byReceiver = subscribedTrackMetadata.remove(receiverTrackId)
+        return byStream ?: byOffer ?: byReceiver
     }
 
     private inner class DataChannelObserver(

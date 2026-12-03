@@ -1286,16 +1286,12 @@ class PeerConnectionManagerTest {
 
 
     /**
-     * PROVISIONAL (R-112): the wire shape of the additive entry is not fixed yet.
-     * This assumes trackMetadata[streamId], the same map and shape as the track-id entry; if the
-     * gateway puts it elsewhere this path never matches, harmlessly, and these two tests change.
-     *
-     * VAPI-4677 with the additive gateway entry: newer gateways also list a call's details
-     * under its stream id. With only that entry, keyed by nothing the offer's msid or the receiver
-     * names, the details are still found.
+     * R-112: newer gateways also list a call's details in the offer's
+     * `streamMetadata`, keyed by the stream id. Listed only there, keyed by nothing the offer's
+     * msid or the receiver names, the details are found.
      */
     @Test
-    fun `R-112 VAPI-4677 caller details listed only under the stream id are found`() = runTest {
+    fun `R-112 VAPI-4677 caller details listed only in streamMetadata are found`() = runTest {
         val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
         val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
         manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
@@ -1303,7 +1299,8 @@ class PeerConnectionManagerTest {
         manager.handleSubscribeSdpOffer(
             offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
             sdpRevision = 2,
-            metadata = mapOf("call-b-stream" to TrackMetadata(from = "+15550002222", autoAccepted = true))
+            metadata = null,
+            streamMetadata = mapOf("call-b-stream" to TrackMetadata(from = "+15550002222", autoAccepted = true))
         )
         observer.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
 
@@ -1312,29 +1309,28 @@ class PeerConnectionManagerTest {
     }
 
     /**
-     * PROVISIONAL (R-112): the same assumed shape as the test above.
-     *
-     * VAPI-4677: with the details under both the track id and the stream id, they are given once,
-     * and nothing is left behind for a later call that brings no details of its own.
+     * R-112: with the details both in `trackMetadata` (by track id, as today) and in
+     * `streamMetadata` (by stream id), the call gets them once, the stream-id entry first, and
+     * nothing is left behind for a later call that brings no details of its own.
      */
     @Test
-    fun `R-112 VAPI-4677 caller details under both keys are used once and not given to a later call`() = runTest {
+    fun `R-112 VAPI-4677 caller details in both trackMetadata and streamMetadata are used once and not given to a later call`() = runTest {
         val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
         val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
         manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
-        val details = TrackMetadata(from = "+15550001111", autoAccepted = false)
 
         manager.handleSubscribeSdpOffer(
             offerFor("call-a-stream", "ep-1-call-a-t1-audio"),
             sdpRevision = 1,
-            metadata = mapOf("ep-1-call-a-t1-audio" to details, "call-a-stream" to details)
+            metadata = mapOf("ep-1-call-a-t1-audio" to TrackMetadata(from = "+15550001111", autoAccepted = false)),
+            streamMetadata = mapOf("call-a-stream" to TrackMetadata(from = "+15550001111", fromType = "PHONE_NUMBER", autoAccepted = false))
         )
         observer.onAddTrack(receiver, arrayOf(remoteStream("call-a-stream")))
         manager.handleSubscribeSdpOffer(offerFor("call-c-stream", "ep-1-call-c-t3-audio"), sdpRevision = 3, metadata = null)
         observer.onAddTrack(receiver, arrayOf(remoteStream("call-c-stream")))
 
         assertEquals(listOf("call-a-stream", "call-c-stream"), delivered.map { it.first })
-        assertEquals("+15550001111", delivered[0].second?.from)
+        assertEquals("the streamMetadata entry", "PHONE_NUMBER", delivered[0].second?.fromType)
         assertNull("a later call with no details of its own", delivered[1].second)
     }
 
