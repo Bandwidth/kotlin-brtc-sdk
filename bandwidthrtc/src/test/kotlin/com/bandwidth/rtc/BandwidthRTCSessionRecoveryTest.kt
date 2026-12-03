@@ -19,6 +19,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -1780,6 +1781,178 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(during.exceptionOrNull() is BandwidthRTCError.NotConnected)
         assertTrue(brtc.isConnected)
         coVerify(exactly = 0) { sig.requestOutboundConnection(any(), any()) }
+    }
+
+    // -------------------------------------------------------------------------
+    // One stateless offer rule. The same gate removal and rows are on VAPI-4678
+    // (off main); whichever merges second takes the removal as an empty change.
+    // -------------------------------------------------------------------------
+
+    /** A gateway subscribe offer; applying it delivers [streams] (stream id, track id, caller). */
+    private fun gatewayOffer(revision: Int, answer: String, vararg streams: Triple<String, String, String?>) {
+        coEvery { pcm.handleSubscribeSdpOffer(any(), revision.toLong(), any()) } answers {
+            for ((id, track, from) in streams) {
+                streamAvailable.captured(liveStream(id, track), listOf(MediaType.AUDIO), from?.let { TrackMetadata(from = it) })
+            }
+            answer
+        }
+        handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 rev $revision","sdpRevision":$revision}""")
+    }
+
+    /** The caller each announced stream came with. */
+    private fun recordCallers(brtc: BandwidthRTC): MutableMap<String, String?> {
+        val fromOf = mutableMapOf<String, String?>()
+        val record = brtc.onStreamAvailable
+        brtc.onStreamAvailable = {
+            fromOf[it.streamId] = it.from
+            record?.invoke(it)
+        }
+        return fromOf
+    }
+
+    @Test
+    fun `R-110 (a) after hangupConnection() and streamUnavailable for call 1, an offer for call 2 is applied, answered and shown with its details`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550001111"))
+        events.clear()
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+
+        brtc.hangupConnection("call-1", EndpointType.CALL_ID)
+        // The gateway's re-offer without call 1
+        streamUnavailableSlot.captured("call-1")
+        assertFalse("hasActiveCall keeps its value after a hang-up, and gates nothing", brtc.hasActiveCall)
+        gatewayOffer(5, "answer-call-2", Triple("call-2", "u1", "+15550002222"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer-call-2", "subscribe") }
+        assertEquals(listOf("unavailable call-1", "available call-2"), events)
+        assertEquals("+15550002222", fromOf["call-2"])
+    }
+
+    /** R-110 (b): call 1 is still held, so an offer that carries it again is a duplicate (as R-27). */
+    @Test
+    fun `R-110 (b) an offer that still carries call 1 before its streamUnavailable is answered, call 1 is not shown again and call 2 is`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+
+        brtc.hangupConnection("call-1", EndpointType.CALL_ID)
+        // Sent before the gateway saw the hang-up: it carries call 1 alone, then call 1 and call 2
+        gatewayOffer(5, "answer-a", Triple("call-1", "t1", null))
+        advanceUntilIdle()
+        gatewayOffer(6, "answer-b", Triple("call-1", "t1", null), Triple("call-2", "u1", "+15550002222"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer-a", "subscribe") }
+        coVerify(exactly = 1) { sig.answerSdp("answer-b", "subscribe") }
+        assertEquals("no second streamAvailable for call 1; call 2 is shown", listOf("available call-2"), events)
+        assertEquals("+15550002222", fromOf["call-2"])
+    }
+
+    @Test
+    fun `R-110 (c) after streamUnavailable for call 1, the id call 1 offered again is shown`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+
+        brtc.hangupConnection("call-1", EndpointType.CALL_ID)
+        streamUnavailableSlot.captured("call-1")
+        gatewayOffer(5, "answer", Triple("call-1", "t9", "+15550003333"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer", "subscribe") }
+        assertEquals("the id is new to the SDK again", listOf("unavailable call-1", "available call-1"), events)
+    }
+
+    @Test
+    fun `R-118 a hangupConnection() while holding no call changes nothing, and a stream offered afterwards is another call, shown with its details`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+        brtc.connect(authParams)
+        coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
+        brtc.requestOutboundConnection("+15550004444", EndpointType.PHONE_NUMBER)
+
+        brtc.hangupConnection("+15550004444", EndpointType.PHONE_NUMBER)
+        assertEquals("the hang-up shows the app nothing", emptyList<String>(), events)
+        gatewayOffer(5, "answer", Triple("call-1", "t1", "+15550004444"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer", "subscribe") }
+        assertEquals(listOf("available call-1"), events)
+        assertEquals("+15550004444", fromOf["call-1"])
+    }
+
+    @Test
+    fun `R-118 a stream offered while that hangupConnection() is in flight is another call, shown with its details`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+        brtc.connect(authParams)
+        brtc.requestOutboundConnection("+15550004444", EndpointType.PHONE_NUMBER)
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 5L, any()) } answers {
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550004444"))
+            "answer"
+        }
+        coEvery { sig.hangupConnection(any(), any()) } coAnswers {
+            // The gateway offers the call at the same moment as the hang-up
+            handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 rev 5","sdpRevision":5}""")
+            HangupResult(result = "ok")
+        }
+
+        brtc.hangupConnection("+15550004444", EndpointType.PHONE_NUMBER)
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer", "subscribe") }
+        assertEquals("not suppressed, ended or delayed by the hang-up", listOf("available call-1"), events)
+        assertEquals("+15550004444", fromOf["call-1"])
+    }
+
+    /**
+     * R-103: a call waiting for the device is offered at once, in an sdpOffer that arrives while the
+     * first setup is still finishing (its answers sent, connect() not yet returned). It is applied,
+     * answered and shown with its details. The subscribe answerSdp yields after the offer arrives,
+     * so the offer is handled inside that window, as it can be on a device.
+     */
+    @Test
+    fun `R-103 an sdpOffer that arrives during the first setup is applied, answered and shown with its details`() = runTest {
+        coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+            publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
+            subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")
+        )
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 2L, any()) } answers {
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550005555"))
+            "answer-call-1"
+        }
+        var offered = false
+        coEvery { sig.answerSdp(any(), "subscribe") } coAnswers {
+            if (!offered) {
+                offered = true
+                handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 waiting call","sdpRevision":2}""")
+                yield()
+            }
+        }
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val fromOf = recordCallers(brtc)
+
+        brtc.connect(authParams)
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.answerSdp("answer-call-1", "subscribe") }
+        assertEquals(listOf("available call-1"), events)
+        assertEquals("+15550005555", fromOf["call-1"])
     }
 
     // -------------------------------------------------------------------------

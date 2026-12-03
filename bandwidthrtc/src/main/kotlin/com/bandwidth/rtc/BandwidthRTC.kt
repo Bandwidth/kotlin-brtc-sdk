@@ -405,7 +405,15 @@ class BandwidthRTC(
     val isConnected: Boolean
         get() = sessionState.value == SessionState.CONNECTED
 
-    /** True while an outbound or inbound call is active. Guards against processing stale SDP offers after hangup. */
+    /**
+     * Set by connect(), requestOutboundConnection() and a completed recovery; cleared by a
+     * successful hangupConnection() and when the session ends. Its values are unchanged, but it no
+     * longer gates anything and does not say whether a call is up: every gateway offer is applied and
+     * answered, and every new stream is shown (VAPI-4678).
+     * onStreamAvailable can fire at any time, including just after hangupConnection(): present or
+     * hang up every stream. Kept so apps that read it still compile; not deprecated, so an app that
+     * treats warnings as errors still builds.
+     */
     var hasActiveCall: Boolean = false
         internal set
 
@@ -1668,7 +1676,7 @@ class BandwidthRTC(
             return
         }
 
-        // Already marked up by markSessionUpAfterAttempt(). As on a connect: the session is up and offers from the gateway are processed again
+        // Already marked up by markSessionUpAfterAttempt(). As on a connect, hasActiveCall reads true again (its value only; it gates nothing)
         Logger.info("Session recovered")
         // Decided under lifecycleLock, where cleanupSession() marks the session ended before it
         // ends the traces: a disconnect() from another thread, or a new loss, that got in after
@@ -2044,11 +2052,10 @@ class BandwidthRTC(
      */
     private suspend fun handleSdpOffer(data: String) {
         Logger.debug("SDP offer received (${data.length} chars)")
-
-        if (!hasActiveCall) {
-            Logger.info("Ignoring SDP offer — no active call (post-hangup)")
-            return
-        }
+        // Every offer is applied and answered, whatever the app did before (VAPI-4678).
+        // The session-wide hasActiveCall gate that stood here dropped the next inbound call after a
+        // hang-up, and the gateway sends no further offer while one is left unanswered. The same
+        // removal is on VAPI-4678.
 
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)
