@@ -135,6 +135,12 @@ than 4401/4409, a socket that died or errored with no close frame, a ping with n
 heartbeat for `RtcOptions.heartbeatTimeoutMs` after the first one, a peer connection that failed, or
 a new default network becoming available) starts a recovery instead of ending the session:
 
+- Inside `connect()`: a loss before the gateway's reply to the setup request fails `connect()` once,
+  with no recovery. A loss after that reply, while `connect()` finishes setting the session up, is
+  a recovery like any other: `connect()` returns once it has completed and throws if it fails (the
+  same error the app gets in `onError`). A close with 4401 or 4409 there ends the session at once:
+  one terminal `onError`, and `connect()` throws that error.
+
 - One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
   as the first request. N counts every recovery connect of the session and never restarts within
   it. New attempts start for `RtcOptions.recoveryWindowMs` (default 60 s, measured on elapsed real

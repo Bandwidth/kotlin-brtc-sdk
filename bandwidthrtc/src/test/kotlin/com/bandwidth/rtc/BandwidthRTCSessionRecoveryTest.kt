@@ -3039,6 +3039,97 @@ class BandwidthRTCSessionRecoveryTest {
         coVerify(exactly = 1) { sig.connect(any(), any(), null) }
     }
 
+    /** The setup reply with both offers; the first publish answer goes out on a socket that closes with [code]. */
+    private fun closeDuringTheSetupAnswers(code: String) {
+        coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+            publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
+            subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")
+        )
+        var closed = false
+        coEvery { sig.answerSdp(any(), "publish") } coAnswers {
+            if (!closed) {
+                closed = true
+                handlers["close"]?.invoke(code)
+                throw BandwidthRTCError.WebSocketDisconnected()
+            }
+        }
+    }
+
+    /**
+     * R-14 (b): after the reply to setMediaPreferences, a close the app did not ask for is a
+     * recovery, also inside connect(): here the socket closes while connect() sends its setup
+     * answers. connect() returns once the recovery has completed, and the session is up.
+     */
+    @Test
+    fun `R-14 (b) a close after the setup reply, while connect() sends its answers, is recovered and connect() returns once the session is back`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        closeDuringTheSetupAnswers("1006")
+
+        val result = runCatching { brtc.connect(authParams) }
+        advanceUntilIdle()
+
+        assertTrue("connect() returned: ${result.exceptionOrNull()}", result.isSuccess)
+        assertTrue(brtc.isConnected)
+        assertTrue(brtc.hasActiveCall)
+        coVerify(exactly = 1) { sig.connect(any(), any(), null) }
+        coVerify(exactly = 1) { sig.connect(any(), any(), 1) }
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        assertEquals(listOf("reconnecting", "reconnected"), events)
+    }
+
+    /** R-14 (b): the recovery started inside connect() fails: connect() throws the terminal error the app gets. */
+    @Test
+    fun `R-14 (b) a close after the setup reply whose recovery fails makes connect() throw the terminal error`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        var reported: Throwable? = null
+        brtc.onError = {
+            events.add("error")
+            reported = it
+        }
+        closeDuringTheSetupAnswers("1006")
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+
+        val result = runCatching { brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000)) }
+        advanceUntilIdle()
+
+        assertTrue(result.isFailure)
+        assertSame("connect() throws the error the app was given", reported, result.exceptionOrNull())
+        assertFalse(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "error"), events)
+    }
+
+    /**
+     * R-14 (b) with R-05, R-06: a reserved close code (4401, 4409) after the setup reply stays final:
+     * no recovery, one terminal error to the app, and connect() throws that error.
+     */
+    @Test
+    fun `R-14 (b) a reserved close code after the setup reply ends the session, with one terminal error, and connect() throws it`() = runTest {
+        for (code in listOf("4401", "4409")) {
+            val brtc = buildBrtc(this)
+            val events = recordEvents(brtc)
+            var reported: BandwidthRTCError? = null
+            brtc.onError = {
+                events.add("error")
+                reported = it as BandwidthRTCError
+            }
+            closeDuringTheSetupAnswers(code)
+            clearMocks(sig, answers = false, recordedCalls = true)
+
+            val result = runCatching { brtc.connect(authParams) }
+            advanceUntilIdle()
+
+            assertTrue(code, result.isFailure)
+            assertSame(code, reported, result.exceptionOrNull())
+            assertEquals(code, listOf("error"), events)
+            assertTrue(code, reported!!.terminal)
+            assertEquals(code, BandwidthRTCErrorCode.CONNECTION_CLOSED, reported!!.errorCode)
+            assertFalse(code, brtc.isConnected)
+            coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Streams across a recovery
     // -------------------------------------------------------------------------

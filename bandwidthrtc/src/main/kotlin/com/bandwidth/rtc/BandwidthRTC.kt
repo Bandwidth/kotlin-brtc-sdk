@@ -221,6 +221,22 @@ class BandwidthRTC(
     private var appSession = AppSession()
 
     /**
+     * Whether the gateway has replied to this connect()'s setMediaPreferences. From then on a
+     * connection lost inside connect() is the session's, not connect()'s own failure (R-14).
+     * Guarded by [lifecycleLock].
+     */
+    private var setupReplyReceived = false
+
+    /**
+     * A connection lost inside connect() after the setup reply: either the recovery it started or,
+     * for a reserved close code, the terminal error the session ends with. connect() hands the
+     * session over to it once it has stopped setting it up. Guarded by [lifecycleLock].
+     */
+    private class SetupLoss(val recovery: Recovery?, val terminalError: BandwidthRTCError?, val session: AppSession)
+
+    private var setupLoss: SetupLoss? = null
+
+    /**
      * Everything one recovery needs, captured when the connection was lost: the stream ids the
      * gateway rebuilds the peer connections from, and the remote streams the application holds.
      */
@@ -235,7 +251,13 @@ class BandwidthRTC(
          */
         val trackIdsAtLoss: Map<String, List<String>>,
         /** When new attempts stop starting, on [clock]: the window measured from the loss. */
-        val windowDeadline: Long
+        val windowDeadline: Long,
+        /**
+         * Set when the connection was lost inside the application's connect(), after the reply to
+         * setMediaPreferences (R-14): the recovery starts only once connect() has stopped setting
+         * the session up and handed it over, then connect() settles with its outcome.
+         */
+        val handOver: CompletableDeferred<Unit>? = null
     ) {
         lateinit var job: Job
 
@@ -478,6 +500,11 @@ class BandwidthRTC(
      * Called while the session is recovering, this starts nothing new: it returns once
      * the session is back by recovery, and throws the terminal error
      * if the session ends instead. [authParams] and [options] are then not used.
+     *
+     * A connection lost before the gateway replies to the setup request fails this call, with no
+     * recovery. One lost after that reply, while this call finishes setting the session up, starts
+     * a recovery: this call returns once it has completed and throws if it fails. A close with 4401
+     * or 4409 there ends the session (one terminal [onError]) and this call throws that error (R-14).
      */
     suspend fun connect(authParams: RtcAuthParams, options: RtcOptions? = null) {
         Logger.info("BandwidthRTC connect() called")
@@ -525,22 +552,65 @@ class BandwidthRTC(
         this.options = options
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CONNECTING
+            setupReplyReceived = false
+            setupLoss = null
         }
 
         diagnosticsBatcher.start()
         try {
             establishSession()
         } catch (e: Exception) {
-            // A partial failure here would otherwise leave `signaling` (and its open
-            // WebSocket/ping loop) behind: isConnected stays false, so every retry
-            // reuses that dead client, which immediately throws AlreadyConnected.
-            Logger.error("connect() failed, tearing down partial session: ${e.message}")
-            cleanupSession()
-            // Thrown to the caller only. Whether a thrown error carries `terminal`/`errorCode`, and
-            // whether a failed connect() also reaches onError as in the JavaScript SDK, are open
-            // questions, so CONNECT_FAILED is not used yet.
-            throw e
+            val loss = takeSetupLoss()
+            if (loss == null) {
+                // A partial failure here would otherwise leave `signaling` (and its open
+                // WebSocket/ping loop) behind: isConnected stays false, so every retry
+                // reuses that dead client, which immediately throws AlreadyConnected.
+                Logger.error("connect() failed, tearing down partial session: ${e.message}")
+                cleanupSession()
+                // Thrown to the caller only. Whether a thrown error carries `terminal`/`errorCode`, and
+                // whether a failed connect() also reaches onError as in the JavaScript SDK, are open
+                // questions, so CONNECT_FAILED is not used yet.
+                throw e
+            }
+            Logger.info("connect() stopped by a connection lost after the setup reply: ${e.message}")
+            settleWithSetupLoss(loss)
+            return
         }
+        val loss = takeSetupLoss()
+        if (loss != null) {
+            settleWithSetupLoss(loss)
+            return
+        }
+        startNetworkMonitor()
+    }
+
+    private fun takeSetupLoss(): SetupLoss? = synchronized(lifecycleLock) {
+        setupLoss.also { setupLoss = null }
+    }
+
+    /**
+     * connect() hands the session over to what a connection lost after the setup reply started
+     * (R-14), and settles with its outcome: it returns once the recovery has completed and throws
+     * if the recovery fails. A reserved close code (4401, 4409) ends the session at once: the
+     * application gets the terminal error, as from a connected session, and connect() throws it.
+     */
+    private suspend fun settleWithSetupLoss(loss: SetupLoss) {
+        val terminalError = loss.terminalError
+        if (terminalError != null) {
+            endSession(terminalError, BandwidthRTCErrorCode.CONNECTION_CLOSED, loss.session)
+            throw terminalError
+        }
+        val r = loss.recovery ?: throw BandwidthRTCError.NotConnected()
+        r.handOver?.complete(Unit)
+        val outcome = select {
+            r.outcome.onAwait { it }
+            r.leaveRequested.onAwait { RecoveryOutcome.FAILED }
+        }
+        if (outcome == RecoveryOutcome.FAILED) {
+            throw r.terminalError ?: BandwidthRTCError.NotConnected()
+        }
+        // As a connect() that completed: the session has a call flag (R-130) and follows the network
+        hasActiveCall = true
         startNetworkMonitor()
     }
 
@@ -637,6 +707,12 @@ class BandwidthRTC(
         Logger.info("Sending setMediaPreferences...")
         val autoAccept = options?.autoAccept ?: true
         val mediaResult = sig.setMediaPreferences(autoAccept = autoAccept)
+        // From here a lost connection is the session's: a recovery (R-14)
+        synchronized(lifecycleLock) {
+            if (sessionState.value == SessionState.CONNECTING) {
+                setupReplyReceived = true
+            }
+        }
         Logger.debug("setMediaPreferences result: endpoint=${mediaResult.endpointId}, hasPublishOffer=${mediaResult.publishSdpOffer != null}, hasSubscribeOffer=${mediaResult.subscribeSdpOffer != null}")
 
         mediaResult.publishSdpOffer?.sdpOffer?.let { publishOffer ->
@@ -663,7 +739,11 @@ class BandwidthRTC(
         val leaving = synchronized(lifecycleLock) {
             if (sessionState.value == SessionState.CONNECTING) {
                 sessionState.value = SessionState.CONNECTED
+                setupReplyReceived = false
                 false
+            } else if (setupLoss != null) {
+                // The connection was lost after the setup reply: connect() hands the session over
+                return
             } else {
                 // disconnect() came in while this connect was under way
                 true
@@ -1255,8 +1335,13 @@ class BandwidthRTC(
         val pcMgr: PeerConnectionManagerInterface?
         val r: Recovery?
         val session: AppSession
+        // Inside connect(), after the reply to setMediaPreferences: the session's loss too (R-14),
+        // handed over by connect() once it stops setting the session up. Before that reply,
+        // connect() fails on its own.
+        val duringSetup: Boolean
         synchronized(lifecycleLock) {
-            if (sessionState.value != SessionState.CONNECTED) {
+            duringSetup = sessionState.value == SessionState.CONNECTING && setupReplyReceived && setupLoss == null
+            if (sessionState.value != SessionState.CONNECTED && !duringSetup) {
                 Logger.info("Connection lost ($reason) while ${sessionState.value} - nothing to recover")
                 return
             }
@@ -1267,6 +1352,13 @@ class BandwidthRTC(
             if (terminal) {
                 sessionState.value = SessionState.CLOSED
                 r = null
+                if (duringSetup) {
+                    setupLoss = SetupLoss(
+                        recovery = null,
+                        terminalError = BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                        session = session
+                    )
+                }
             } else {
                 sessionState.value = SessionState.RECOVERING
                 val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
@@ -1275,11 +1367,15 @@ class BandwidthRTC(
                     subscribeStreams = pcMgr?.remoteStreamRefs() ?: emptyList(),
                     streamsAtLoss = remoteStreams.streamIds(),
                     trackIdsAtLoss = remoteStreams.attachedTrackIds(),
-                    windowDeadline = clock() + windowMs
+                    windowDeadline = clock() + windowMs,
+                    handOver = if (duringSetup) CompletableDeferred() else null
                 )
                 // Started below, once the old peer connections are closed
                 r.job = scope.launch(start = CoroutineStart.LAZY) { runRecovery(r) }
                 recovery = r
+                if (duringSetup) {
+                    setupLoss = SetupLoss(recovery = r, terminalError = null, session = session)
+                }
             }
         }
         Logger.warn("Connection to the gateway lost: $reason")
@@ -1292,6 +1388,10 @@ class BandwidthRTC(
 
         if (r == null) {
             Logger.error("Close code $closeCode is reserved for a session that cannot continue - not recovering")
+            if (duringSetup) {
+                // connect() ends the session and throws, once it stops setting the session up
+                return
+            }
             endSession(
                 BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
                 BandwidthRTCErrorCode.CONNECTION_CLOSED,
@@ -1337,6 +1437,9 @@ class BandwidthRTC(
      * another attempt. An exception from it goes to the scope's handler.
      */
     private suspend fun runRecovery(r: Recovery) {
+        // A loss inside connect() (R-14): nothing starts until connect() has stopped setting the
+        // session up, so no attempt races its last setup steps
+        r.handOver?.await()
         // Once per loss, before any attempt; here rather than in onConnectionLost so it always
         // precedes what the attempts report, and an application callback cannot hold up the loss
         // handling. Not after disconnect()
