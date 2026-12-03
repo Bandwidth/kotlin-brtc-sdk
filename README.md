@@ -173,10 +173,16 @@ a new default network becoming available) starts a recovery instead of ending th
   from inside one of the session's own callbacks; the callback in progress finishes and none
   follows it. The session's `RtcStream` objects are released without a callback.
 
-**Callback threads.** Callbacks are called on an SDK thread, in the order the events happened:
-every `onStreamUnavailable` of a session that ended comes before its `onError`. Calls made from
-callbacks after a recovery, or from the terminal `onError`, do not wait on it; `disconnect()` never
-does.
+**Callback threads.** Callbacks are called on an SDK thread, never switched to the main thread:
+post to it yourself for UI work. Outside a recovery, `onStreamAvailable` and `onStreamUnavailable`
+are called on the WebRTC thread that reports the peer connection's tracks. A recovery's callbacks
+(`onReconnecting`; the `onStreamUnavailable` and `onStreamRecovered` calls of its completion;
+`onReconnected`; the `onStreamAvailable` of a call offered during it; and, when it fails, each
+`onStreamUnavailable` and then `onError`) are called one after the other on one of the SDK's
+background threads (a coroutine on `Dispatchers.IO`), not on the thread that reported the lost
+connection. Callbacks come in the order the events happened: every `onStreamUnavailable` of a
+session that ended comes before its `onError`. Calls made from callbacks after a recovery, or from
+the terminal `onError`, do not wait on it; `disconnect()` never does.
 
 #### Methods
 

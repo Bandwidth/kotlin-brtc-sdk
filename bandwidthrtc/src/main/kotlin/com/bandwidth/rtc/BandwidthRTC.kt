@@ -90,6 +90,14 @@ private const val WALL_CLOCK_TICK_MS = 500L
  * brtc.connect(RtcAuthParams(endpointToken = jwt))
  * val localStream = brtc.publish(audio = true)
  * ```
+ *
+ * Threads: callbacks are never switched to the main thread. Outside a recovery, [onStreamAvailable]
+ * and [onStreamUnavailable] are called on the WebRTC thread that reports the peer connection's
+ * tracks. A recovery's callbacks ([onReconnecting], the [onStreamUnavailable] and
+ * [onStreamRecovered] calls of its completion, [onReconnected], the [onStreamAvailable] of a call
+ * offered during it, and, when it fails, each [onStreamUnavailable] and then [onError]) are called
+ * one after the other on the SDK's own coroutine scope, a background thread of `Dispatchers.IO`,
+ * not on the thread that reported the lost connection (R-133).
  */
 class BandwidthRTC(
     private val context: Context,

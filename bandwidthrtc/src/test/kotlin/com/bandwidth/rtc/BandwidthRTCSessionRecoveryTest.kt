@@ -14,6 +14,7 @@ import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.awaitCancellation
@@ -2411,6 +2412,205 @@ class BandwidthRTCSessionRecoveryTest {
 
         assertTrue(brtc.isConnected)
         assertEquals(listOf("reconnecting", "reconnected", "available call-9"), events)
+    }
+
+    // -------------------------------------------------------------------------
+    // R-132: an app callback that throws inside a recovery's two ends
+    // -------------------------------------------------------------------------
+
+    /**
+     * R-132 (c): an onStreamUnavailable of a recovery's completion batch that throws is caught and
+     * logged; the rest of the batch, onReconnected and the held announcement still follow, once each.
+     */
+    @Test
+    fun `R-132 (c) an onStreamUnavailable of the completion batch that throws does not stop the rest of the batch`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        // call-1 does not come back, call-2 does, and call-9 is new
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-2", "u2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        brtc.onStreamUnavailable = {
+            events.add("unavailable $it")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(
+            listOf("reconnecting", "unavailable call-1", "recovered call-2", "reconnected", "available call-9"),
+            events
+        )
+    }
+
+    /**
+     * R-132 (c): an onStreamRecovered that throws, with another one still to come, is caught and
+     * logged; the next onStreamRecovered, onReconnected and the held announcement still follow.
+     */
+    @Test
+    fun `R-132 (c) an onStreamRecovered that throws does not stop the next one, onReconnected or the held call`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-2", "u2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        brtc.onStreamRecovered = {
+            events.add("recovered ${it.streamId}")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(
+            listOf("reconnecting", "recovered call-1", "recovered call-2", "reconnected", "available call-9"),
+            events
+        )
+    }
+
+    /**
+     * R-132 (d): a held onStreamAvailable that throws, with another held call after it, is caught
+     * and logged; the next held call is still announced, once.
+     */
+    @Test
+    fun `R-132 (d) a held onStreamAvailable that throws does not keep back the next held call`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-8", "m1"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        brtc.onStreamAvailable = {
+            events.add("available ${it.streamId}")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "reconnected", "available call-8", "available call-9"), events)
+    }
+
+    /**
+     * R-132 (e): at the terminal end of a recovery (R-45), an onStreamUnavailable that throws is
+     * caught and logged; the other stream's onStreamUnavailable and then the terminal onError are
+     * still delivered, once each.
+     */
+    @Test
+    fun `R-132 (e) an onStreamUnavailable of the terminal end that throws does not stop the next one or the terminal error`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000))
+        streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(mockStream("call-2"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        brtc.onStreamUnavailable = {
+            events.add("unavailable $it")
+            throw IllegalStateException("app bug")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertFalse(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "unavailable call-1", "unavailable call-2", "error"), events)
+    }
+
+    // -------------------------------------------------------------------------
+    // R-133: where a recovery's callbacks run
+    // -------------------------------------------------------------------------
+
+    /**
+     * R-133: every callback of a recovery, at its completion and at its terminal end, runs on the
+     * SDK's own coroutine scope (in an app: a background thread of Dispatchers.IO, never the main
+     * thread), one after the other, and not on the thread that reported the lost connection. Here
+     * the scope runs on one named thread, and the loss is reported from the test thread.
+     */
+    @Test
+    fun `R-133 a recovery's callbacks at its completion and at its terminal end all run on the SDK's scope, not on the thread that reported the loss`() {
+        val executor = java.util.concurrent.Executors.newSingleThreadExecutor { Thread(it, "brtc-sdk-scope") }
+        val sdkScope = CoroutineScope(kotlinx.coroutines.SupervisorJob() + executor.asCoroutineDispatcher())
+        try {
+            val brtc = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm, scope = sdkScope).also {
+                it.callStatsTraceIntervalMs = 0
+                it.inCallStatsTraceIntervalMs = 0
+                it.networkMonitor = FakeNetworkMonitor()
+                // SystemClock reads 0 in a unit test, so the window would never end on it
+                it.clock = { System.nanoTime() / 1_000_000 }
+            }
+            kotlinx.coroutines.runBlocking {
+                brtc.connect(authParams, RtcOptions(recoveryWindowMs = 200, recoveryAttemptIntervalMs = 10))
+            }
+            streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+
+            val calls = Collections.synchronizedList(mutableListOf<String>())
+            val threads = Collections.synchronizedSet(mutableSetOf<String>())
+            fun record(name: String) {
+                calls.add(name)
+                // In tests, coroutine debug mode appends " @coroutine#N" to the thread's name
+                threads.add(Thread.currentThread().name.substringBefore(" @coroutine"))
+            }
+            val completed = java.util.concurrent.CountDownLatch(1)
+            val ended = java.util.concurrent.CountDownLatch(1)
+            brtc.onReconnecting = { record("reconnecting") }
+            brtc.onStreamUnavailable = { record("unavailable $it") }
+            brtc.onStreamRecovered = { record("recovered ${it.streamId}") }
+            brtc.onReconnected = { record("reconnected") }
+            brtc.onStreamAvailable = {
+                record("available ${it.streamId}")
+                completed.countDown()
+            }
+            brtc.onError = {
+                record("error")
+                ended.countDown()
+            }
+
+            // A completed recovery: call-1 comes back, call-2 does not, call-9 is new
+            coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+                streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+                streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+                "answer"
+            }
+            handlers["close"]?.invoke("1006")
+            assertTrue("the recovery completes", completed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(
+                listOf("reconnecting", "unavailable call-2", "recovered call-1", "reconnected", "available call-9"),
+                calls.toList()
+            )
+
+            // Then a recovery that fails: every attempt refused until the window ends
+            calls.clear()
+            coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+            handlers["close"]?.invoke("1006")
+            assertTrue("the session ends", ended.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(listOf("reconnecting", "unavailable call-1", "unavailable call-9", "error"), calls.toList())
+
+            assertEquals("every recovery callback on the SDK's scope", setOf("brtc-sdk-scope"), threads.toSet())
+        } finally {
+            sdkScope.cancel()
+            executor.shutdownNow()
+        }
     }
 
     /** R-125 (a): a loss before the recovery completes is a failed attempt of the same recovery. */
