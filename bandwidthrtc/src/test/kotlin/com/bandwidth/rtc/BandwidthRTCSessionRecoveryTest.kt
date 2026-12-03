@@ -1544,6 +1544,44 @@ class BandwidthRTCSessionRecoveryTest {
         coVerify(exactly = 0) { sig.declineStream() }
     }
 
+    /**
+     * G9: after a recovery the gateway replays its journal literally, so an offer the SDK already
+     * handled arrives again, here for a stream it holds with its prompt pending. The offer is
+     * answered like any other; the stream gets no further event and the prompt is not presented
+     * again. As in the JavaScript SDK's R-37 test, the replayed offer carries a newer revision: one
+     * whose revision is not newer than the subscribing connection's is refused by both SDKs.
+     */
+    @Test
+    fun `R-37 a replayed offer after a recovery, for a stream already held, is answered with no stream event, and the prompt is not presented again`() = runTest {
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        val recoveredEvents = mutableListOf<StreamRecoveredEvent>()
+        val unavailable = mutableListOf<String>()
+        brtc.onStreamUnavailable = { unavailable.add(it) }
+        promptPending(brtc, available, recoveredEvents)
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        assertEquals(1, recoveredEvents.size)
+        val prompt = TrackMetadata(from = "+15551230000", autoAccepted = false)
+        // The journal's offer again: it presents the stream on the track it already has
+        val held = liveStream("call-1", "t2")
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            streamAvailable.captured(held, listOf(MediaType.AUDIO), prompt)
+            "replayed-answer"
+        }
+
+        handlers["sdpOffer"]?.invoke(
+            """{"peerType":"subscribe","sdpOffer":"v=0 replayed","sdpRevision":7,"trackMetadata":{"t2":{"from":"+15551230000","autoAccepted":false}}}"""
+        )
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("replayed-answer", "subscribe") }
+        assertEquals(1, available.size)
+        assertEquals(1, recoveredEvents.size)
+        assertEquals(emptyList<String>(), unavailable)
+        assertTrue(brtc.isConnected)
+    }
+
     @Test
     fun `R-31 R-64 accepting a prompt during the recovery is sent once the session is back`() = runTest {
         val brtc = buildBrtc(this)
