@@ -523,22 +523,28 @@ class BandwidthRTC(
             // A fresh-connection try: one whose socket has not opened when the fresh window ends is
             // abandoned (G18; the rule of G3 for recovery attempts)
             val deadline = clock() + openWithinMs
-            val opened = coroutineScope {
+            // disconnect() while the socket is still opening abandons it at once: no setup on it
+            // and no leave, since no fresh socket opened (G16, R-59)
+            val leave = recovery?.leaveRequested
+            val outcome = coroutineScope {
                 val connecting = async { sig.connect(authParams = authParams, options = options) }
                 val timer = async { awaitWallClock(deadline) }
-                val opened = select {
-                    connecting.onAwait { true }
-                    timer.onAwait { false }
+                val outcome = select {
+                    connecting.onAwait { "opened" }
+                    timer.onAwait { "timed out" }
+                    leave?.onAwait { "left" }
                 }
-                if (opened) {
-                    timer.cancel()
-                } else {
+                timer.cancel()
+                if (outcome != "opened") {
                     connecting.cancel()
                 }
-                opened
+                outcome
             }
-            if (!opened) {
+            if (outcome == "timed out") {
                 throw BandwidthRTCError.ConnectionFailed("the fresh connection's socket did not open within ${openWithinMs}ms")
+            }
+            if (outcome == "left") {
+                throw BandwidthRTCError.ConnectionFailed("the fresh connection's socket was abandoned while opening: disconnect() was called")
             }
         }
         if (isReconnectAttempt) {

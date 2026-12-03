@@ -158,8 +158,10 @@ a new default network becoming available) starts a recovery instead of ending th
   re-invite wait) has passed. The app hears nothing per try. If no try is admitted in time, or a
   try's connection is lost after its socket opened but before it is established (its setup done
   and its peer connections built), each remaining call stream gets `onStreamUnavailable`, then
-  `onError` fires once with `terminal = true`. Once established it is a normal session, with one
-  `onReady`, and a later loss starts a normal recovery. If published streams cannot be offered
+  `onError` fires once with `terminal = true`. Once established it is a normal session: `onReady`
+  fires for it (today twice, as on a first connect: once from the setup reply and once for the
+  gateway's `ready`; an open question), and a later loss starts a normal recovery. A
+  `disconnect()` while a try's socket is still opening abandons that try at once. If published streams cannot be offered
   again once the session is back, `onError` fires with `terminal = false` and the session stays
   up.
 - Once the app has called `disconnect()`, it hears nothing more about that session: no

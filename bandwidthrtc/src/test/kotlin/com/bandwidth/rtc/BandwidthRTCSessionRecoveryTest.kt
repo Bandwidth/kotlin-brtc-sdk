@@ -2006,7 +2006,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-91 only a new SDK instance gets a new uniqueId`() = runTest {
+    fun `R-91 G18 a new SDK instance gets its own uniqueId (within one instance only the fresh connection replaces it, see R-90 and R-97)`() = runTest {
         val ids = mutableListOf<String>()
         repeat(2) {
             val brtc = BandwidthRTC(context = context, signaling = null, peerConnectionManager = pcm, scope = this).also {
@@ -3210,9 +3210,18 @@ class BandwidthRTCSessionRecoveryTest {
         assertFalse(brtc.isConnected)
     }
 
+    /**
+     * R-59 (b): a fresh try whose socket is still opening when the application calls disconnect()
+     * is abandoned at once, whether it would then have been admitted or refused: no setup on it and
+     * no leave. One whose socket has already opened gets the leave (the row: a leave only if a
+     * fresh socket opened).
+     */
     @Test
-    fun `R-59 G16 G18 disconnect() while a fresh try is opening ends the phase, with a leave only if its socket opened`() = runTest {
-        for (opens in listOf(true, false)) {
+    fun `R-59 G16 G18 disconnect() while a fresh try is opening abandons it, with a leave only if its socket opened`() = runTest {
+        for (case in listOf("opening, would be admitted", "opening, would be refused", "opened, setting up")) {
+            // The previous case's stubs must not reach this case's own first connect
+            coEvery { sig.connect(any(), any(), any()) } just Runs
+            coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
             val brtc = buildBrtc(this)
             brtc.connect(authParams)
             val events = mutableListOf<String>()
@@ -3222,10 +3231,16 @@ class BandwidthRTCSessionRecoveryTest {
             var tries = 0
             coEvery { sig.connect(any(), any(), null) } coAnswers {
                 tries++
-                delay(500)
-                if (!opens) {
+                if (case != "opened, setting up") {
+                    delay(500)
+                }
+                if (case == "opening, would be refused") {
                     throw BandwidthRTCError.ConnectionFailed("HTTP 409: the device is still connected")
                 }
+            }
+            coEvery { sig.setMediaPreferences(any()) } coAnswers {
+                delay(500)
+                SetMediaPreferencesResult()
             }
             clearMocks(sig, answers = false, recordedCalls = true)
 
@@ -3234,9 +3249,11 @@ class BandwidthRTCSessionRecoveryTest {
             brtc.disconnect()
             advanceUntilIdle()
 
-            assertEquals("opens=$opens", 1, tries)
-            assertEquals("opens=$opens", emptyList<String>(), events)
-            coVerify(exactly = if (opens) 1 else 0) { sig.disconnect() }
+            val opened = case == "opened, setting up"
+            assertEquals(case, 1, tries)
+            assertEquals(case, emptyList<String>(), events)
+            coVerify(exactly = if (opened) 1 else 0) { sig.setMediaPreferences(any()) }
+            coVerify(exactly = if (opened) 1 else 0) { sig.disconnect() }
             assertFalse(brtc.isConnected)
         }
     }
