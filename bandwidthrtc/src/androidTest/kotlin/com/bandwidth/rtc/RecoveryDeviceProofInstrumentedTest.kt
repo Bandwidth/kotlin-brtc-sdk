@@ -160,6 +160,16 @@ class RecoveryDeviceProofInstrumentedTest {
         // Logged only, as the baseline for the post-recovery check in P-d
         sampleTrack(callMediaStream.audioTracks.single(), "before loss")
 
+        // The audio route the app chose stays through a recovery (the customer's requirement Q-5
+        // in PR #25: "Android Telecom audio routing stay intact across the reconnect"). The
+        // speaker stands in for a route an app or Telecom picked: on API 31+ it is the
+        // communication device, below that the speakerphone flag.
+        val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        sdk.setSpeakerphoneOn(true)
+        val routingBefore = audioRouting(audio)
+        Log.i(TAG, "routing before the loss: $routingBefore")
+        assertEquals("MODE_IN_COMMUNICATION before the loss", AudioManager.MODE_IN_COMMUNICATION, audio.mode)
+
         // ---- The loss: the socket closes with 1006 and the old peers are gone ----
         val oldPeers = gateway.currentPeers()
         val oldGatewayTrackId = gateway.currentSubscribeTrackId
@@ -210,6 +220,12 @@ class RecoveryDeviceProofInstrumentedTest {
         assertEquals("onStreamRecovered exactly once", 1, recovered.size)
         assertEquals(CALL_STREAM_ID, recovered.single().streamId)
         Log.i(TAG, "P-b PASS")
+        // Audio mode, communication device and speakerphone exactly as before the loss: a
+        // recovery closes only the peer connections, never the audio device
+        val routingAfter = audioRouting(audio)
+        Log.i(TAG, "routing after the recovery: $routingAfter")
+        assertEquals("audio mode and route unchanged across the recovery", routingBefore, routingAfter)
+        Log.i(TAG, "routing PASS")
 
         // ---- P-c: the application's objects carry the new track ----
         val event = recovered.single()
@@ -657,6 +673,10 @@ class RecoveryDeviceProofInstrumentedTest {
         val sdk = call.sdk
         Log.i(TAG, "TE after connect+publish: ${audioRouting(audio)}")
         assertEquals("MODE_IN_COMMUNICATION during the call", AudioManager.MODE_IN_COMMUNICATION, audio.mode)
+        // A route the app chose (the speaker, as the communication device on API 31+); the new
+        // session's audio device reapplies it, and the old one's release must not undo that
+        sdk.setSpeakerphoneOn(true)
+        val routingBefore = audioRouting(audio)
 
         val errors = Collections.synchronizedList(mutableListOf<Throwable>())
         val reconnect = Collections.synchronizedList(mutableListOf<String>())
@@ -681,6 +701,7 @@ class RecoveryDeviceProofInstrumentedTest {
         Thread.sleep(2_000)
         gateway.disposePeers(oldPeers)
         val modeAfter = audio.mode
+        val routingAfter = audioRouting(audio)
         Log.i(
             TAG,
             "TE settled: errors=${errors.size} reconnect=$reconnect isConnected=${sdk.isConnected} " +
@@ -706,6 +727,7 @@ class RecoveryDeviceProofInstrumentedTest {
             AudioManager.MODE_IN_COMMUNICATION,
             modeAfter
         )
+        assertEquals("the route under the new session is the one the app chose", routingBefore, routingAfter)
         Log.i(TAG, "TE routing PASS")
         assertTrue("publish on the new session: ${republished.exceptionOrNull()}", republished.isSuccess)
         assertEquals("one offerSdp for that publish", 1, gateway.callsSinceLoss().count { it == "offerSdp(publish)" })
