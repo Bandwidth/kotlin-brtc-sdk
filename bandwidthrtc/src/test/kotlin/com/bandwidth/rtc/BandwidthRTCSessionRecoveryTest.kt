@@ -1613,6 +1613,36 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(brtc.isConnected)
     }
 
+    /**
+     * Pins today's behaviour, which R-54 does not match (open item C11.1 / K6 on the user's list;
+     * change this test only with that answer). The gateway creates one device handler per WebSocket
+     * and sends `ready` once both of its peers connect (pv-gateway pkg/device/eligibility.go
+     * setPeerConnectionReady, readyOnce; pkg/gateway/api.go makes the handler per connection), so
+     * the fresh connection's socket gets its own `ready`. That socket is not a recovery socket, so
+     * Kotlin forwards it, on top of the onReady it already raised from the setMediaPreferences
+     * reply: two for the new session, where R-54 says one.
+     */
+    @Test
+    fun `R-54 K6 today the fresh connection raises onReady twice when the gateway also sends ready`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        advanceUntilIdle()
+        var ready = 0
+        brtc.onReady = { ready++ }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        assertTrue(brtc.isConnected)
+        assertEquals("from the fresh connection's setMediaPreferences reply", 1, ready)
+
+        // The gateway's ready on the fresh socket, once both new peers have connected
+        handlers["ready"]?.invoke("""{"endpointId":"endpoint-1","deviceId":"device-new"}""")
+        advanceUntilIdle()
+
+        assertEquals("today: a second onReady for the same new session", 2, ready)
+    }
+
     @Test
     fun `R-31 R-64 accepting a prompt during the recovery is sent once the session is back`() = runTest {
         val brtc = buildBrtc(this)
