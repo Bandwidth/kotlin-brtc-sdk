@@ -256,12 +256,6 @@ class BandwidthRTC(
         var terminalCloseCode: Int? = null
 
         /**
-         * DTMF the application sent during the recovery: played once the session is back by
-         * recovery, dropped otherwise, because it belonged to a call on the old session.
-         */
-        val pendingDtmf = CopyOnWriteArrayList<() -> Unit>()
-
-        /**
          * Streams new to the application that the current attempt's subscribing peer connection
          * delivered, in arrival order. Announced only once the recovery succeeds; an attempt that
          * fails takes them away unannounced. Guarded by itself.
@@ -270,12 +264,6 @@ class BandwidthRTC(
 
         /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
         val networkChanged = Channel<Unit>(Channel.CONFLATED)
-
-        /**
-         * Whether a call stream came back with the recovery. A gateway that set the endpoint
-         * up afresh brings none back: actions bound to a call then have no call (R-106).
-         */
-        fun anyCallSurvived(): Boolean = returnedStreams.isNotEmpty()
     }
 
     /**
@@ -299,8 +287,8 @@ class BandwidthRTC(
     private class AttemptLostException(reason: String) : Exception(reason)
 
     /**
-     * How a recovery ended. Actions held during it are settled by this: all delivered after
-     * RECOVERED, all rejected after FAILED.
+     * How a recovery ended. A connect() made during it waits for this: it returns after RECOVERED
+     * and throws after FAILED (R-71). Nothing else waits: app actions fail at once.
      */
     private enum class RecoveryOutcome { RECOVERED, FAILED }
 
@@ -468,7 +456,7 @@ class BandwidthRTC(
         // session this call never asked for. Its retained streams belong to that session too.
         recovery?.let { previous ->
             previous.job.cancelAndJoin()
-            // Actions still waiting on that recovery are turned away rather than left hanging
+            // A connect() still waiting on that recovery is turned away rather than left hanging
             previous.outcome.complete(RecoveryOutcome.FAILED)
         }
         recovery = null
@@ -633,8 +621,8 @@ class BandwidthRTC(
         appSession.left = true
         val r = recoveryInProgress()
         if (r != null) {
-            // The session is recovering. Local media stops now, actions still waiting for the
-            // session are turned away, and this returns at once. The attempts go on quietly in
+            // The session is recovering. Local media stops now and this returns at once (nothing
+            // is waiting: an action made during a recovery has already failed). The attempts go on quietly in
             // what is left of the window, so the leave can be delivered once a recoverSession is
             // answered recovered; nothing is rebuilt for it, and a recovery that fails ends
             // quietly (R-66, R-67, R-115). A connect() meanwhile stops them (R-114).
@@ -643,7 +631,6 @@ class BandwidthRTC(
                 peerConnectionManager?.removeLocalTracks(record.id)
             }
             publishRecords.clear()
-            r.pendingDtmf.clear()
             r.leaveRequested.complete(Unit)
             Logger.info("Disconnect requested during recovery - leaving once the session is back")
             return
@@ -889,7 +876,7 @@ class BandwidthRTC(
     /** Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp. */
     suspend fun publish(audio: Boolean = true, alias: String? = null): RtcStream {
         Logger.info("BandwidthRTC publish() called audio=$audio alias=$alias")
-        awaitUsableSession(callBound = false)
+        rejectWhileRecovering("publish")
         val pcManager = peerConnectionManager
         val signalingClient = signaling
         if (!isConnected || pcManager == null || signalingClient == null) {
@@ -1004,10 +991,10 @@ class BandwidthRTC(
     /** Send DTMF tones. */
     fun sendDtmf(tone: String, duration: Int = 100, interToneGap: Int = 50) {
         Logger.info("BandwidthRTC sendDtmf($tone, duration=$duration, interToneGap=$interToneGap)")
-        val r = recoveryInProgress()
-        if (r != null) {
-            Logger.info("Session is recovering - DTMF $tone queued until it is back")
-            r.pendingDtmf.add { peerConnectionManager?.sendDtmf(tone, duration, interToneGap) }
+        if (recoveryInProgress() != null) {
+            // Nothing is kept during a recovery (R-63): the tone is not played now or later.
+            // No throw, as with no session at all.
+            Logger.warn("Not connected: recovering - DTMF $tone dropped")
             return
         }
         peerConnectionManager?.sendDtmf(tone, duration, interToneGap)
@@ -1039,7 +1026,7 @@ class BandwidthRTC(
     /** Request an outbound connection to a phone number, endpoint, or call ID. */
     suspend fun requestOutboundConnection(id: String, type: EndpointType): OutboundConnectionResult {
         Logger.info("BandwidthRTC requestOutboundConnection($id, $type)")
-        awaitUsableSession(callBound = false)
+        rejectWhileRecovering("requestOutboundConnection")
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         hasActiveCall = true
@@ -1049,7 +1036,7 @@ class BandwidthRTC(
     /** Hang up a connection. */
     suspend fun hangupConnection(endpoint: String, type: EndpointType): HangupResult {
         Logger.info("hangupConnection called (endpoint=$endpoint, type=$type)")
-        awaitUsableSession(callBound = true)
+        rejectWhileRecovering("hangupConnection")
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         val result = sig.hangupConnection(endpoint = endpoint, type = type)
@@ -1061,7 +1048,7 @@ class BandwidthRTC(
     /** Accept an inbound call that is waiting (not auto-accepted). */
     suspend fun acceptStream() {
         Logger.info("BandwidthRTC acceptStream() called")
-        awaitUsableSession(callBound = true)
+        rejectWhileRecovering("acceptStream")
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         sig.acceptStream()
@@ -1070,7 +1057,7 @@ class BandwidthRTC(
     /** Decline an inbound call that is waiting (not auto-accepted). */
     suspend fun declineStream() {
         Logger.info("BandwidthRTC declineStream() called")
-        awaitUsableSession(callBound = true)
+        rejectWhileRecovering("declineStream")
         val sig = signaling
         if (sig == null || !isConnected) throw BandwidthRTCError.NotConnected()
         sig.declineStream()
@@ -1301,7 +1288,7 @@ class BandwidthRTC(
                     // A refusal before the upgrade (a bad token, a device conflict, a server going away),
                     // a connection lost before the reply, or new peer connections that did not
                     // connect: a failed attempt like any other. The window, not the cause, stops
-                    // retries. Actions the application queued stay queued.
+                    // retries.
                     Logger.warn("Recovery attempt $attempt failed: ${e.message}")
                     discardAttempt()
                     lastFailure = e
@@ -1675,8 +1662,7 @@ class BandwidthRTC(
                 }
             }
         }
-        // Before the held actions run, so a publish the application made during the recovery is
-        // offered after the streams it already had
+        // The streams the application had published are offered again on the new connection
         val republishError = republishAfterSessionBack()
         // The recovery is complete only once no gateway offer of its round is waiting or being
         // applied (R-102, as the JavaScript SDK): the gateway sends one right after
@@ -1698,19 +1684,6 @@ class BandwidthRTC(
             return
         }
         finishRecovery(r, RecoveryOutcome.RECOVERED)
-        val next = recovery
-        if (!r.anyCallSurvived()) {
-            // The call the tones were meant for did not come back: dropped, nothing reported (R-106)
-            if (r.pendingDtmf.isNotEmpty()) {
-                Logger.info("No call survived the recovery - ${r.pendingDtmf.size} queued DTMF tone(s) dropped")
-            }
-        } else if (next != null) {
-            // Lost again while republishing: the tones wait for that recovery instead
-            next.pendingDtmf.addAll(r.pendingDtmf)
-        } else {
-            r.pendingDtmf.forEach { it() }
-        }
-        r.pendingDtmf.clear()
 
         // Each callback below is skipped once the application has left, from one of these handlers
         // or from another thread: disconnect() has then already released the streams
@@ -1847,7 +1820,7 @@ class BandwidthRTC(
         r.outcome.complete(outcome)
     }
 
-    /** The recovery ends with the session: held actions and a waiting connect() get [cause]. */
+    /** The recovery ends with the session: a waiting connect() gets [cause]. */
     private fun failRecovery(r: Recovery, cause: Throwable, code: BandwidthRTCErrorCode) {
         val error = asBandwidthError(cause)
         r.terminalError = error
@@ -1954,32 +1927,16 @@ class BandwidthRTC(
     }
 
     /**
-     * Holds an application action issued during a recovery until the recovery ends, then settles it
-     * by the outcome: delivered after a recovery, except that a [callBound] one (hang-up,
-     * accept, decline) is rejected when no call stream came back, because the call it was meant
-     * for is gone and acceptStream/declineStream carry no call id to stop them acting on a newer
-     * call (R-106; session-level actions are still delivered, R-107). Rejected if the session ended
-     * or the application disconnected. Throws [BandwidthRTCError.NotConnected] when rejected.
+     * Nothing is queued during a recovery (R-117): an action made from the loss
+     * until the recovery is complete (both new peer connections connected, including the rebuild
+     * after recoverSession was answered) fails at once with the existing NotConnected error and is
+     * never sent, then or after the recovery. The application calls again after onStreamRecovered.
+     * The one exception is disconnect(), whose leave goes out in the background.
      */
-    private suspend fun awaitUsableSession(callBound: Boolean) {
-        while (true) {
-            val r = recovery ?: return
-            Logger.info("Session is recovering - holding the action until it is back")
-            val outcome = select {
-                r.outcome.onAwait { it }
-                r.leaveRequested.onAwait { RecoveryOutcome.FAILED }
-            }
-            when (outcome) {
-                RecoveryOutcome.RECOVERED -> if (callBound && !r.anyCallSurvived()) {
-                    Logger.info("Rejecting an action bound to a call that did not survive the recovery")
-                    throw BandwidthRTCError.NotConnected()
-                }
-                RecoveryOutcome.FAILED -> throw BandwidthRTCError.NotConnected()
-            }
-            if (recovery === r) {
-                return
-            }
-            // Otherwise the session was lost again before the action ran: it waits for that recovery
+    private fun rejectWhileRecovering(action: String) {
+        if (recoveryInProgress() != null) {
+            Logger.info("Not connected: recovering - $action fails at once and is not kept")
+            throw BandwidthRTCError.NotConnected()
         }
     }
 

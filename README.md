@@ -152,11 +152,12 @@ a new default network becoming available) starts a recovery instead of ending th
   during the outage gets `onStreamUnavailable`. `onReady` does not fire again. A gateway that found
   no call to bring back sets the session up afresh and answers with no surviving streams: each call
   stream then gets `onStreamUnavailable` and the session goes on.
-- Actions issued during a recovery stay held through failed attempts. After a recovery they are
-  delivered, except that when no call stream came back the actions bound to a call
-  (`hangupConnection`, `acceptStream`, `declineStream`) are rejected with `NotConnected` and DTMF
-  is dropped; `publish` and `requestOutboundConnection` are still delivered. `unpublish` releases the stream's
-  media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
+- Nothing is queued during a recovery. From the loss until the recovery is complete, `isConnected`
+  reads false and `hangupConnection`, `acceptStream`, `declineStream`, `publish` and
+  `requestOutboundConnection` fail at once with `NotConnected`; they are never sent, then or after
+  the recovery. `sendDtmf` plays nothing and logs a warning. Call again after `onStreamRecovered`:
+  if the user ended a call while the SDK was recovering, hang it up again then, since the call
+  itself survived. `unpublish` releases the stream's media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
   starts nothing new: it returns when the session is back and throws if it ends.
 - If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,
   then `onError` fires once with `terminal = true` and the last attempt's error. Nothing else
