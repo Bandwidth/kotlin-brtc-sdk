@@ -323,6 +323,10 @@ class BandwidthRTC(
          */
         var batchTaken = false
 
+        /** The completed attempt's republish error that leaves the session up (R-28), if any. */
+        @Volatile
+        var republishError: BandwidthRTCError? = null
+
         /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
         val networkChanged = Channel<Unit>(Channel.CONFLATED)
     }
@@ -1462,6 +1466,11 @@ class BandwidthRTC(
                 Logger.info("Recovery attempt $attempt")
                 try {
                     recoverOnce(r, attempt)
+                    // Still part of the attempt, with the session still recovering: the published
+                    // streams offered again and the gateway's round of offers (R-102). A loss
+                    // meanwhile fails this attempt of the same recovery (R-125), and actions are
+                    // still refused (R-117).
+                    r.republishError = completeAttempt(r)
                     beforeSessionUp?.invoke()
                     if (!markSessionUpAfterAttempt(r)) {
                         // Lost between the attempt completing and the session being marked up: the
@@ -1521,6 +1530,39 @@ class BandwidthRTC(
             onRecovered(r)
         } else {
             onNotRecovered(r, lastFailure)
+        }
+    }
+
+    /**
+     * Completes an attempt whose peer connections are connected, while the session still reads
+     * recovering: the published streams are offered again, then the recovery waits until no
+     * gateway offer of its round is waiting or being applied (R-102, as the JavaScript SDK: the
+     * gateway sends one right after our answers when a call came in while the connection was down).
+     * No timeout of its own: each offer ends with its answerSdp reply or that request's timeout.
+     * A loss of the attempt's connection meanwhile fails the attempt (R-125); disconnect() does not
+     * wait. Returns the republish error that leaves the session up (R-28), or null.
+     */
+    private suspend fun completeAttempt(r: Recovery): BandwidthRTCError? = coroutineScope {
+        val lost = r.attemptLost
+        val work = async {
+            val republishError = if (r.leaveRequested.isCompleted) {
+                null
+            } else {
+                republishAfterSessionBack(r)
+            }
+            val idle = async { offersInProgress.first { it == 0 } }
+            select<Unit> {
+                idle.onAwait { }
+                r.leaveRequested.onAwait { idle.cancel() }
+            }
+            republishError
+        }
+        select {
+            work.onAwait { it }
+            lost.onAwait { reason ->
+                work.cancel()
+                throw AttemptLostException("the attempt's connection was lost as it completed: $reason")
+            }
         }
     }
 
@@ -1711,6 +1753,7 @@ class BandwidthRTC(
             synchronized(r.recoveredEvents) {
                 r.recoveredEvents.clear()
             }
+            r.republishError = null
         }
         // A call stream that appeared during the attempt dies with its peer connections
         endInCallStatsTrace("reconnect")
@@ -1852,8 +1895,8 @@ class BandwidthRTC(
      * The recovery succeeded. The session is marked up, the published streams are offered again
      * and the recovery is finished (releasing the actions held during it) before any application
      * callback runs: a handler that calls the SDK and waits for the answer would otherwise wait on
-     * the very recovery that is calling it, and only once no gateway offer is waiting or being
-     * applied (R-102). Then, in order: streams that did not come back are
+     * the very recovery that is calling it. The attempt itself has already offered the published
+     * streams again and waited for the round's offers (R-102). Then, in order: streams that did not come back are
      * reported ended, survivors recovered, streams new to the application available, and a failed
      * republish reported. A disconnect() from one of those handlers makes it the last (R-78).
      */
@@ -1880,24 +1923,13 @@ class BandwidthRTC(
                 }
             }
         }
-        // The streams the application had published are offered again on the new connection
-        val republishError = republishAfterSessionBack()
-        // The recovery is complete only once no gateway offer of its round is waiting or being
-        // applied (R-102, as the JavaScript SDK): the gateway sends one right after
-        // our answers when a call came in while the connection was down, and the application must not be told
-        // the session is back before that call has been answered. No timeout of its own: each
-        // offer ends with its answerSdp reply or that request's timeout. disconnect() does not wait.
-        coroutineScope {
-            val idle = async { offersInProgress.first { it == 0 } }
-            select {
-                idle.onAwait { }
-                r.leaveRequested.onAwait { idle.cancel() }
-            }
-        }
+        // The published streams were offered again and the round's offers applied as part of the
+        // attempt (completeAttempt), while the session still read recovering
+        val republishError = r.republishError
         if (r.leaveRequested.isCompleted) {
-            // disconnect() came in while the streams were offered again and has already ended the
+            // disconnect() came in after the session was marked up and has already ended the
             // session, its stream objects included: nothing more is said about them
-            Logger.info("Session left while its streams were offered again - no stream callbacks")
+            Logger.info("Session left as it came back - no stream callbacks")
             finishRecovery(r, RecoveryOutcome.FAILED)
             return
         }
@@ -1989,15 +2021,15 @@ class BandwidthRTC(
      * once the recovery has finished. Null if it worked, or if the session was lost again
      * meanwhile, in which case the next recovery offers the streams anyway.
      */
-    private suspend fun republishAfterSessionBack(): BandwidthRTCError? {
+    private suspend fun republishAfterSessionBack(r: Recovery): BandwidthRTCError? {
         try {
             republishStreams()
             return null
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (sessionState.value != SessionState.CONNECTED) {
-                Logger.info("Republish interrupted by another loss - the next recovery offers the streams again")
+            if (r.attemptLost.isCompleted || r.leaveRequested.isCompleted) {
+                Logger.info("Republish interrupted by the attempt's loss or a leave - the next attempt offers the streams again")
                 return null
             }
             Logger.error("Published streams could not be offered again; the session stays up: ${e.message}")

@@ -2676,6 +2676,81 @@ class BandwidthRTCSessionRecoveryTest {
     // Mobile only: what a native dialer relies on
     // -------------------------------------------------------------------------
 
+    /**
+     * R-125 (a) with R-124: a loss while the recovered peers offer the published streams again is
+     * a failed attempt of the same recovery, inside the same window: no second onReconnecting, and
+     * one onReconnected once the next attempt completes. The session reads recovering until then.
+     */
+    @Test
+    fun `R-125 (a) R-124 a loss during the republish continues the same recovery, with one onReconnecting and one onReconnected`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        var offers = 0
+        var connectedDuringRepublish: Boolean? = null
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers {
+            offers++
+            if (offers == 1) {
+                connectedDuringRepublish = brtc.isConnected
+                // The first attempt's connection is lost while it offers the published stream again
+                handlers["close"]?.invoke("1006")
+                throw BandwidthRTCError.ConnectionFailed("socket closed")
+            }
+            OfferSdpResult("answer")
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals("recovering during the republish", false, connectedDuringRepublish)
+        coVerify(exactly = 1) { sig.connect(any(), any(), 1) }
+        coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected"), events)
+    }
+
+    /**
+     * R-117 (d): an action made while the recovered peers offer the published streams again fails
+     * at once with NotConnected and is never sent, as anywhere else in the recovery.
+     */
+    @Test
+    fun `R-117 (d) an action made during the republish fails at once and is never sent`() = runTest {
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        every { pcm.republishLocalStream(any(), any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        brtc.publish(audio = true)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        var republishing = false
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers {
+            republishing = true
+            delay(500)
+            OfferSdpResult("answer")
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertTrue(republishing)
+        assertFalse(brtc.isConnected)
+        val result = runCatching { brtc.hangupConnection("call-1", EndpointType.CALL_ID) }
+        advanceUntilIdle()
+
+        assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.NotConnected)
+        coVerify(exactly = 0) { sig.hangupConnection(any(), any()) }
+        assertTrue(brtc.isConnected)
+    }
+
     /** R-126 (unit level; the device test asserts the platform's state): a recovery leaves the audio device alone. */
     @Test
     fun `R-126 a recovery never releases, rebuilds or reroutes the audio device, also via R-43 and R-105`() = runTest {
