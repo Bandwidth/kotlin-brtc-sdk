@@ -293,6 +293,14 @@ class BandwidthRTC(
          */
         var newStreamsTaken = false
 
+        /**
+         * Set, under the [newStreams] lock, when the completed recovery takes its batch of ended
+         * and recovered streams. Until then, a stream held at the loss that an offer removes is
+         * ended in that batch, never reported recovered (R-100); after it, the removal is the live
+         * session's.
+         */
+        var batchTaken = false
+
         /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
         val networkChanged = Channel<Unit>(Channel.CONFLATED)
     }
@@ -583,14 +591,33 @@ class BandwidthRTC(
             onRemoteStream(stream, mediaTypes, metadata)
         }
         pcMgr.onStreamUnavailable = { streamId ->
+            val r = recovery
+            // A stream the application held at the loss that an offer removes before the
+            // recovery's batch is taken (one the recovery brought back included) is ended in that
+            // batch, before onReconnected, and never reported recovered (R-100). Its object stays
+            // until then, so the batch can report it.
+            val endedInBatch = r != null && synchronized(r.newStreams) {
+                if (r.batchTaken || streamId !in r.streamsAtLoss) {
+                    false
+                } else {
+                    r.returnedStreams.remove(streamId)
+                    synchronized(r.recoveredEvents) {
+                        r.recoveredEvents.remove(streamId)
+                    }
+                    true
+                }
+            }
             // A call offered during a recovery is announced only once the recovery completes. One
             // that ends before then was never shown: it gets neither onStreamAvailable nor
             // onStreamUnavailable (R-124)
-            val unannounced = recovery?.let { r ->
+            val unannounced = !endedInBatch && r != null &&
                 synchronized(r.newStreams) { r.newStreams.remove(streamId) != null }
-            } ?: false
-            remoteStreams.remove(streamId)
-            if (unannounced) {
+            if (!endedInBatch) {
+                remoteStreams.remove(streamId)
+            }
+            if (endedInBatch) {
+                Logger.info("Stream $streamId removed during the recovery - reported ended once it completes")
+            } else if (unannounced) {
                 Logger.info("Stream $streamId ended before the recovery completed - never announced")
             } else {
                 Logger.info("onStreamUnavailable: $streamId")
@@ -1728,9 +1755,6 @@ class BandwidthRTC(
      * republish reported. A disconnect() from one of those handlers makes it the last (R-78).
      */
     private suspend fun onRecovered(r: Recovery) {
-        // A stream whose call ended during the outage did not come back
-        val ended = r.streamsAtLoss - r.returnedStreams
-
         if (r.leaveRequested.isCompleted) {
             Logger.info("Session recovered after disconnect() was called - leaving")
             leaveAfterRecovery(r)
@@ -1774,6 +1798,18 @@ class BandwidthRTC(
             finishRecovery(r, RecoveryOutcome.FAILED)
             return
         }
+        // The batch is taken after the round's offers have been applied, and while this is still
+        // the recovery in progress: a stream an offer of the round removed, one this recovery
+        // brought back included, is in it as ended and not as recovered (R-100). A removal after
+        // this is the live session's. Under the lock such a removal takes.
+        val (ended, recoveredEvents) = synchronized(r.newStreams) {
+            r.batchTaken = true
+            // A stream whose call ended during the outage did not come back
+            Pair(
+                r.streamsAtLoss - r.returnedStreams,
+                synchronized(r.recoveredEvents) { r.recoveredEvents.values.toList() }
+            )
+        }
         finishRecovery(r, RecoveryOutcome.RECOVERED)
 
         // Each callback below is skipped once the application has left, from one of these handlers
@@ -1782,7 +1818,7 @@ class BandwidthRTC(
         // The map runs to the tracks each stream holds now: a renegotiation since the attempt
         // completed may already have moved it on
         val held = remoteStreams.attachedTrackIds()
-        val events = synchronized(r.recoveredEvents) { r.recoveredEvents.values.toList() }.map { event ->
+        val events = recoveredEvents.map { event ->
             val now = held[event.streamId] ?: return@map event
             event.copy(trackIds = (r.trackIdsAtLoss[event.streamId] ?: emptyList()).zip(now).toMap())
         }

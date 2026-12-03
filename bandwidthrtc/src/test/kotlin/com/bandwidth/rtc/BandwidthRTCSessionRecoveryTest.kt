@@ -4611,6 +4611,75 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(events.none { it.startsWith("unavailable") })
     }
 
+    /**
+     * R-100 (b): the recovery's offer brings call 1 back; the next offer of the same rebuild removes
+     * call 1 and adds call 2. Call 1 is ended: its onStreamUnavailable comes in the completion batch,
+     * before onReconnected, with no onStreamRecovered and nothing later for it. Call 2 is announced
+     * after onReconnected (R-124).
+     */
+    @Test
+    fun `R-100 (b) a stream the recovery brought back that an offer of the same rebuild then removed is ended in the completion batch, never recovered`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        coEvery { sig.answerSdp("answer", "subscribe") } coAnswers { delay(500) }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            // The offer removes call 1's track and adds call 2
+            streamUnavailableSlot.captured("call-1")
+            streamAvailable.captured(liveStream("call-2", "c2"), listOf(MediaType.AUDIO), null)
+            "call-answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        handlers["sdpOffer"]?.invoke(callOffer())
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.answerSdp("call-answer", "subscribe") }
+        assertEquals(listOf("reconnecting", "unavailable call-1", "reconnected", "available call-2"), events)
+    }
+
+    /**
+     * R-100 (b) with R-102: the removing offer is of the recovery's round but applied once the new
+     * peers are connected, while the recovery waits for that round. Call 1 is still ended in the
+     * completion batch, before onReconnected, and never reported recovered.
+     */
+    @Test
+    fun `R-100 (b) R-102 a returned stream that an offer of the recovery's round removes after the peers connect is ended in the completion batch`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        // The gateway sends its next offer right after our answer to the recoverSession offer
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            handlers["sdpOffer"]?.invoke("""{"peerType":"subscribe","sdpOffer":"v=0 call 7","sdpRevision":7}""")
+            "answer"
+        }
+        // It is applied once the peers are connected and the session is marked up again
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 7L, any()) } coAnswers {
+            delay(500)
+            streamUnavailableSlot.captured("call-1")
+            streamAvailable.captured(liveStream("call-7", "s1"), listOf(MediaType.AUDIO), null)
+            "answer-call-7"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.answerSdp("answer-call-7", "subscribe") }
+        assertEquals(listOf("reconnecting", "unavailable call-1", "reconnected", "available call-7"), events)
+    }
+
     @Test
     fun `R-101 a publish offer that arrives while the recovery's publish answer is in flight is applied to the new peer and answered`() = runTest {
         val brtc = buildBrtc(this)
