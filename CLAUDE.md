@@ -98,6 +98,8 @@ BandwidthRTC (public API)
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from remote audio |
 | `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
 | `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
+| `onReconnecting` | `(() -> Unit)?` | A lost connection started a recovery (once per loss); calls stay up, actions fail with `NotConnected` until `onReconnected` |
+| `onReconnected` | `(() -> Unit)?` | The recovery completed (also when no call came back); after its `onStreamUnavailable`/`onStreamRecovered` calls. A failed recovery ends with `onError` instead |
 | `isConnected` | `Boolean` | Current session state |
 | `connect(authParams, options?)` | `suspend` | Opens WebSocket + sets up dual PCs |
 | `disconnect()` | `suspend` | Tears down everything |

@@ -29,6 +29,7 @@ import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
 import org.webrtc.AudioTrack
+import java.util.Collections
 import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
@@ -1779,6 +1780,139 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(during.exceptionOrNull() is BandwidthRTCError.NotConnected)
         assertTrue(brtc.isConnected)
         coVerify(exactly = 0) { sig.requestOutboundConnection(any(), any()) }
+    }
+
+    // -------------------------------------------------------------------------
+    // onReconnecting and onReconnected
+    // -------------------------------------------------------------------------
+
+    /** Every app callback, in order, as one list. */
+    private fun recordEvents(brtc: BandwidthRTC): MutableList<String> {
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        brtc.onStreamAvailable = { events.add("available ${it.streamId}") }
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onStreamRecovered = { events.add("recovered ${it.streamId}") }
+        brtc.onReconnecting = { events.add("reconnecting") }
+        brtc.onReconnected = { events.add("reconnected") }
+        brtc.onError = { events.add("error") }
+        return events
+    }
+
+    /**
+     * onReconnecting once per loss, not per attempt; onReconnected once the recovery has
+     * completed, after the onStreamRecovered batch and before the onStreamAvailable of a call
+     * offered while the connection was being rebuilt.
+     */
+    @Test
+    fun `onReconnecting once per loss and onReconnected after the recovered streams, before a call offered during the rebuild`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        // The first attempt fails: still one onReconnecting
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
+        assertEquals(listOf("reconnecting", "recovered call-1", "reconnected", "available call-9"), events)
+    }
+
+    /** With R-105: no stream came back; the session goes on and onReconnected follows the ends. */
+    @Test
+    fun `R-105 onReconnected also when no stream came back, after their onStreamUnavailable`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "unavailable call-1", "reconnected"), events)
+    }
+
+    /** With R-43: the ordinary setup on a gateway without recoverSession completes a recovery too. */
+    @Test
+    fun `R-43 onReconnected after the ordinary setup on a gateway without recoverSession`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.recoverSession(any()) } throws BandwidthRTCError.RpcError(-32601, "method not found")
+        coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+            publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer-2"),
+            subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer-2")
+        )
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "unavailable call-1", "reconnected"), events)
+    }
+
+    /** A recovery that fails ends with the terminal error and no onReconnected. */
+    @Test
+    fun `a failed recovery gives the terminal error and no onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000))
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("network down")
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertFalse(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "unavailable call-1", "error"), events)
+    }
+
+    /** Neither callback after disconnect(), although the background leave is delivered on a recovered answer. */
+    @Test
+    fun `neither onReconnecting nor onReconnected after disconnect()`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(listOf("reconnecting"), events)
+        brtc.disconnect()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        assertEquals("nothing after disconnect() returned", listOf("reconnecting"), events)
+    }
+
+    /** Each loss is its own recovery, with its own pair of callbacks. */
+    @Test
+    fun `a second loss gives a second onReconnecting and onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(listOf("reconnecting", "reconnected", "reconnecting", "reconnected"), events)
     }
 
     // -------------------------------------------------------------------------

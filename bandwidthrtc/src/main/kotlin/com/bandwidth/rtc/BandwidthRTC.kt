@@ -143,6 +143,22 @@ class BandwidthRTC(
     var onStreamRecovered: ((StreamRecoveredEvent) -> Unit)? = null
 
     /**
+     * Called once when a lost connection starts a recovery (once per loss, not per attempt). The
+     * calls stay up meanwhile; an action made until [onReconnected] fails at once
+     * with [BandwidthRTCError.NotConnected]. Not called after disconnect().
+     */
+    var onReconnecting: (() -> Unit)? = null
+
+    /**
+     * Called once when a recovery has completed, also when no call stream came back and after
+     * the ordinary setup on a gateway that does not know recoverSession. It comes after the
+     * [onStreamUnavailable] and [onStreamRecovered] calls of the recovery and before the
+     * [onStreamAvailable] of a call offered while the connection was being rebuilt. A recovery that
+     * fails ends with [onError] instead. Not called after disconnect().
+     */
+    var onReconnected: (() -> Unit)? = null
+
+    /**
      * Identifies this device to the gateway. Generated with the instance and sent on every connect
      * it ever makes: the application's connect() calls, also after disconnect() or a terminal end,
      * and every recovery connect. The SDK never makes a new one; only a new instance has another
@@ -1252,6 +1268,12 @@ class BandwidthRTC(
      * another attempt. An exception from it goes to the scope's handler.
      */
     private suspend fun runRecovery(r: Recovery) {
+        // Once per loss, before any attempt; here rather than in onConnectionLost so it always
+        // precedes what the attempts report, and an application callback cannot hold up the loss
+        // handling. Not after disconnect()
+        if (!r.session.left) {
+            safeCallback("onReconnecting") { onReconnecting?.invoke() }
+        }
         val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
         val intervalMs = options?.recoveryAttemptIntervalMs ?: RtcOptions().recoveryAttemptIntervalMs
         val window = scope.launch {
@@ -1701,6 +1723,13 @@ class BandwidthRTC(
             }
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
         }
+        // The session is back: after the batch above and before any call offered during the
+        // rebuild is announced. Also when no stream came back (R-105) and after the ordinary setup
+        // on a gateway without recoverSession (R-43), which complete through here as well
+        if (r.session.left) {
+            return
+        }
+        safeCallback("onReconnected") { onReconnected?.invoke() }
         val newStreams = synchronized(r.newStreams) { r.newStreams.values.toList() }
         for (stream in newStreams) {
             // The in-call trace is started under lifecycleLock against a disconnect(), as above:
