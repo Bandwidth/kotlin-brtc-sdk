@@ -3441,6 +3441,196 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     // -------------------------------------------------------------------------
+    // Gateway offers that arrive while the SDK is setting up its peers (JS reference fix, PR #31
+    // 2d5a67e and 04b8921): applied once the peers are installed, in arrival order, one at a time;
+    // the recovered callback waits for them; an offer left waiting when the app leaves is dropped.
+    // -------------------------------------------------------------------------
+
+    /** A subscribe offer for a new call, as the gateway sends it right after it gets our answers. */
+    private fun callOffer(revision: Int = 2, from: String = "+15550002222") =
+        """{"peerType":"subscribe","sdpOffer":"v=0 call","sdpRevision":$revision,"trackMetadata":{"c2":{"from":"$from","autoAccepted":false}}}"""
+
+    @Test
+    fun `R-37 a subscribe offer that arrives while the first connect's answer is in flight is applied and answered`() = runTest {
+        coEvery { sig.setMediaPreferences(any()) } returns
+            SetMediaPreferencesResult(subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer"))
+        // The gateway has not yet replied to our answer when it sends its next offer
+        coEvery { sig.answerSdp("answer", "subscribe") } coAnswers { delay(500) }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            streamAvailable.captured(liveStream("call-2", "c2"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550002222", autoAccepted = false))
+            "call-answer"
+        }
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<RtcStream>()
+        brtc.onStreamAvailable = { available.add(it) }
+
+        val connecting = async { brtc.connect(authParams) }
+        runCurrent()
+        handlers["sdpOffer"]?.invoke(callOffer())
+        advanceUntilIdle()
+        connecting.await()
+
+        coVerify(exactly = 1) { sig.answerSdp("call-answer", "subscribe") }
+        assertEquals(listOf("call-2"), available.map { it.streamId })
+        assertEquals("+15550002222", available.single().from)
+    }
+
+    @Test
+    fun `R-37 a subscribe offer that arrives while the recovery's answer is in flight is applied to the new peer and answered`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available ${it.streamId} from=${it.from}") }
+        brtc.onStreamRecovered = { events.add("recovered ${it.streamId}") }
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        coEvery { sig.answerSdp("answer", "subscribe") } coAnswers { delay(500) }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            streamAvailable.captured(liveStream("call-2", "c2"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550002222", autoAccepted = false))
+            "call-answer"
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        handlers["sdpOffer"]?.invoke(callOffer())
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer", "subscribe") }
+        coVerify(exactly = 1) { sig.answerSdp("call-answer", "subscribe") }
+        assertEquals(1, events.count { it == "recovered call-1" })
+        assertEquals(1, events.count { it == "available call-2 from=+15550002222" })
+        assertTrue(events.none { it.startsWith("unavailable") })
+    }
+
+    @Test
+    fun `R-37 a publish offer that arrives while the recovery's publish answer is in flight is applied to the new peer and answered`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val recoveredEvents = mutableListOf<String>()
+        brtc.onStreamRecovered = { recoveredEvents.add(it.streamId) }
+        coEvery { sig.answerSdp("answer", "publish") } coAnswers { delay(500) }
+        coEvery { pcm.handlePublishSdpOffer(any(), any()) } returns "pub-answer-2"
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        handlers["sdpOffer"]?.invoke("""{"peerType":"publish","sdpOffer":"v=0 publish again","sdpRevision":2}""")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("answer", "publish") }
+        coVerify(exactly = 1) { sig.answerSdp("pub-answer-2", "publish") }
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-37 the recovered callback waits until a gateway offer of the recovery round has been applied`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val recoveredEvents = mutableListOf<String>()
+        brtc.onStreamRecovered = { recoveredEvents.add(it.streamId) }
+        // The gateway sends its next offer right after our answer to the recoverSession offer
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            handlers["sdpOffer"]?.invoke(callOffer())
+            "answer"
+        }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } returns "call-answer"
+        // and its reply to our answer to that offer is slow
+        coEvery { sig.answerSdp("call-answer", "subscribe") } coAnswers { delay(2_000) }
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals("not recovered while the round's offer is still being applied", emptyList<String>(), recoveredEvents)
+
+        advanceUntilIdle()
+        assertEquals(listOf("call-1"), recoveredEvents)
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-37 G18 a subscribe offer that arrives while the fresh connection's answer is in flight is applied and answered`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val available = mutableListOf<RtcStream>()
+        brtc.onStreamAvailable = { available.add(it) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        onFreshSetup { SetMediaPreferencesResult(subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")) }
+        coEvery { sig.answerSdp("answer", "subscribe") } coAnswers { delay(500) }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            streamAvailable.captured(liveStream("call-2", "c2"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550002222", autoAccepted = false))
+            "call-answer"
+        }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        handlers["sdpOffer"]?.invoke(callOffer())
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.answerSdp("call-answer", "subscribe") }
+        assertEquals(listOf("call-2"), available.map { it.streamId })
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-37 gateway offers are applied one at a time in the order they arrived`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        advanceUntilIdle()
+        var inFlight = 0
+        var mostAtOnce = 0
+        val applied = mutableListOf<Long?>()
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } coAnswers {
+            inFlight++
+            mostAtOnce = maxOf(mostAtOnce, inFlight)
+            delay(100)
+            applied.add(secondArg())
+            inFlight--
+            "answer"
+        }
+
+        handlers["sdpOffer"]?.invoke(callOffer(revision = 2))
+        handlers["sdpOffer"]?.invoke(callOffer(revision = 3))
+        advanceUntilIdle()
+
+        assertEquals(listOf<Long?>(2, 3), applied)
+        assertEquals("never two offers applied at once", 1, mostAtOnce)
+    }
+
+    @Test
+    fun `R-78 G16 an offer waiting for the new peers when the app disconnects is discarded quietly`() = runTest {
+        coEvery { sig.setMediaPreferences(any()) } returns
+            SetMediaPreferencesResult(subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer"))
+        coEvery { sig.answerSdp("answer", "subscribe") } coAnswers { delay(500) }
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } answers {
+            streamAvailable.captured(liveStream("call-2", "c2"), listOf(MediaType.AUDIO), null)
+            "call-answer"
+        }
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available ${it.streamId}") }
+        brtc.onError = { events.add("error") }
+
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        runCurrent()
+        handlers["sdpOffer"]?.invoke(callOffer())
+        runCurrent()
+        brtc.disconnect()
+        advanceUntilIdle()
+        connecting.await()
+
+        coVerify(exactly = 0) { sig.answerSdp("call-answer", any()) }
+        coVerify(exactly = 0) { pcm.handleSubscribeSdpOffer(any(), any(), any()) }
+        assertEquals(emptyList<String>(), events)
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 

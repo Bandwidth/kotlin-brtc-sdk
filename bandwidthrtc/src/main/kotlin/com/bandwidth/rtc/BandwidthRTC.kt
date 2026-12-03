@@ -31,6 +31,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -187,6 +189,22 @@ class BandwidthRTC(
 
     @Volatile
     private var appSession = AppSession()
+
+    /**
+     * Gateway offers (sdpOffer, publish and subscribe) pass one entry point, [enqueueGatewayOffer]:
+     * each waits for the one before it, so they are applied one at a time and in the order they
+     * arrived, and for the peers of the build under way to be installed ([peersInstalled]), so an
+     * offer the gateway sends right after our answers is applied to the new peers, never dropped
+     * or sent to the old ones. [offersInProgress] counts them from arrival to the end of their
+     * application; a recovery is complete only when it is 0 (lead ruling, as the JavaScript SDK).
+     */
+    private val offerLock = Any()
+    private var lastGatewayOffer: Job? = null
+    private val offersInProgress = MutableStateFlow(0)
+
+    /** Completed once the peers of the build under way are installed, or the build ended. */
+    @Volatile
+    private var peersInstalled: CompletableDeferred<Unit> = CompletableDeferred(Unit)
 
     /**
      * Everything one recovery needs, captured when the connection was lost: the stream ids the
@@ -507,6 +525,17 @@ class BandwidthRTC(
      * each caller does that in its own way.
      */
     private suspend fun establishSession(isReconnectAttempt: Boolean = false, openWithinMs: Long? = null) {
+        // Gateway offers that arrive while this session is being set up wait until its peers are
+        // installed and answered, then are applied to them
+        val build = startPeerBuild()
+        try {
+            buildSession(isReconnectAttempt, openWithinMs, build)
+        } finally {
+            build.complete(Unit)
+        }
+    }
+
+    private suspend fun buildSession(isReconnectAttempt: Boolean, openWithinMs: Long?, build: CompletableDeferred<Unit>) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
         val options = this.options
 
@@ -660,6 +689,8 @@ class BandwidthRTC(
             throw BandwidthRTCError.ConnectionFailed("the fresh connection was lost before it was established: $reason")
         }
         hasActiveCall = true
+        // The peers are installed and answered: gateway offers that waited can be applied now
+        build.complete(Unit)
         Logger.info("Connected to BRTC (endpoint=${mediaResult.endpointId ?: "unknown"})")
 
         if (leaving) {
@@ -1170,15 +1201,57 @@ class BandwidthRTC(
     }
 
     /**
+     * The one entry point for gateway offers: queued behind the previous one at once, on the
+     * thread that delivered it, so arrival order is kept. An offer from a socket that has been
+     * replaced since, or one still waiting when the application calls disconnect(), is dropped
+     * without an answer or a callback (G16).
+     */
+    private fun enqueueGatewayOffer(from: SignalingClientInterface, data: String) {
+        offersInProgress.update { it + 1 }
+        synchronized(offerLock) {
+            val previous = lastGatewayOffer
+            lastGatewayOffer = scope.launch {
+                try {
+                    previous?.join()
+                    awaitPeersInstalled()
+                    when {
+                        appSession.left -> Logger.info("Dropping a gateway offer: disconnect() was called")
+                        signaling !== from -> Logger.info("Dropping a gateway offer from a socket that was replaced")
+                        else -> handleSdpOffer(data)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Logger.error("Failed to apply a gateway offer: ${e.message}")
+                } finally {
+                    offersInProgress.update { it - 1 }
+                }
+            }
+        }
+    }
+
+    private suspend fun awaitPeersInstalled() {
+        while (true) {
+            val gate = peersInstalled
+            gate.await()
+            // A new build may have started while this one finished: wait for that one too
+            if (gate === peersInstalled) {
+                return
+            }
+        }
+    }
+
+    /** Opens the gate for a peer build: gateway offers wait at it until it is completed. */
+    private fun startPeerBuild(): CompletableDeferred<Unit> = CompletableDeferred<Unit>().also { peersInstalled = it }
+
+    /**
      * [recoverySocket] marks a recovery attempt's socket: a gateway `ready` on it is not forwarded,
      * because a recovered session is the same session and `ready` fires once per session (G6 O-1).
      */
     private fun registerEventHandlers(signaling: SignalingClientInterface, recoverySocket: Boolean = false) {
         signaling.onEvent("sdpOffer") { data ->
             Logger.info("Signaling event: sdpOffer")
-            scope.launch {
-                handleSdpOffer(data)
-            }
+            enqueueGatewayOffer(signaling, data)
         }
 
         signaling.onEvent("ready") { data ->
@@ -1433,6 +1506,17 @@ class BandwidthRTC(
     }
 
     private suspend fun runAttempt(r: Recovery, attempt: Int) {
+        // Gateway offers on this attempt's socket wait until its new peers are installed and
+        // answered, then are applied to them (a journal entry applied right after our answers)
+        val build = startPeerBuild()
+        try {
+            buildAttempt(r, attempt, build)
+        } finally {
+            build.complete(Unit)
+        }
+    }
+
+    private suspend fun buildAttempt(r: Recovery, attempt: Int, build: CompletableDeferred<Unit>) {
         val authParams = this.authParams ?: throw BandwidthRTCError.NotConnected()
         val pcMgr = peerConnectionManager ?: throw BandwidthRTCError.NotConnected()
 
@@ -1499,6 +1583,7 @@ class BandwidthRTC(
             pcMgr.closeRetiredSubscribing()
             r.subscribingTakenOver = true
         }
+        build.complete(Unit)
         // The recovery is complete when both new peer connections are connected. The local
         // streams are offered again after that, outside the attempt (G6 O-9).
         pcMgr.waitForIceConnected()
@@ -1678,6 +1763,15 @@ class BandwidthRTC(
         // Before the held actions run, so a publish the application made during the recovery is
         // offered after the streams it already had
         val republishError = republishAfterSessionBack()
+        // The recovery is complete only once no gateway offer of its round is waiting or being
+        // applied (lead ruling, as the JavaScript SDK). disconnect() does not wait for them.
+        coroutineScope {
+            val idle = async { offersInProgress.first { it == 0 } }
+            select {
+                idle.onAwait { }
+                r.leaveRequested.onAwait { idle.cancel() }
+            }
+        }
         if (r.leaveRequested.isCompleted) {
             // disconnect() came in while the streams were offered again and has already ended the
             // session, its stream objects included: nothing more is said about them
