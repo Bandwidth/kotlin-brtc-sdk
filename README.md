@@ -151,7 +151,9 @@ a new default network becoming available) starts a recovery instead of ending th
   connection keeps playing until the new one has delivered its tracks. A remote stream that
   survives keeps its `RtcStream` object, whose new track is attached before the old one is removed,
   and gets one `onStreamRecovered`, never a second `onStreamAvailable`. A stream whose call ended
-  during the outage gets `onStreamUnavailable`. `onReady` does not fire again. A gateway that found
+  during the outage gets `onStreamUnavailable`. `onReady` fires once per session, at the first
+  gateway ready on whichever connection brings it, so it does not fire again after a recovery (it
+  comes from the recovery connection only if the first connection was lost before its ready). A gateway that found
   no call to bring back sets the session up afresh and answers with no surviving streams: each call
   stream then gets `onStreamUnavailable` and the session goes on.
 - Nothing is queued during a recovery. From the loss until the recovery is complete, `isConnected`

@@ -1130,8 +1130,9 @@ class BandwidthRTC(
     private val offersInProgress = MutableStateFlow(0)
 
     /**
-     * [recoverySocket] marks a recovery attempt's socket: a gateway `ready` on it is not forwarded,
-     * because a recovered session is the same session and `ready` fires once per session.
+     * [recoverySocket] marks a recovery attempt's socket. A gateway `ready` on it is forwarded only
+     * if the session has had none yet (its first connection was lost before its ready): a
+     * recovered session is the same session, and onReady fires once per session.
      */
     private fun registerEventHandlers(signaling: SignalingClientInterface, recoverySocket: Boolean = false) {
         // The application's session this socket serves: its ready is that session's (R-113)
@@ -1156,10 +1157,6 @@ class BandwidthRTC(
 
         signaling.onEvent("ready") { data ->
             Logger.info("Signaling event: ready")
-            if (recoverySocket) {
-                Logger.info("ready on a recovery socket - not forwarded, the session is the same one")
-                return@onEvent
-            }
             val metadata: ReadyMetadata = if (data.isEmpty()) {
                 ReadyMetadata()
             } else {
@@ -1174,10 +1171,16 @@ class BandwidthRTC(
                 Logger.info("ready after disconnect() was called - not forwarded")
                 return@onEvent
             }
-            // Once per session, when the gateway says it is ready. A repeat, such as a
-            // replay after a recovery, changes nothing (R-108).
+            // Once per session, at the gateway's first ready on whichever socket brings it: the
+            // first connect's, or a recovery connect's when the first connection was lost before
+            // its ready (R-113). A repeat, such as the ready a recovery connect brings once the
+            // session is back, changes nothing (R-108).
             if (!session.readyDelivered.compareAndSet(false, true)) {
-                Logger.info("ready again on the same session - not forwarded")
+                if (recoverySocket) {
+                    Logger.info("ready on a recovery socket - not forwarded, the session already had its ready")
+                } else {
+                    Logger.info("ready again on the same session - not forwarded")
+                }
                 return@onEvent
             }
             safeCallback("onReady") { onReady?.invoke(metadata) }

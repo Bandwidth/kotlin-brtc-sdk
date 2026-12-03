@@ -449,6 +449,8 @@ class BandwidthRTCSessionRecoveryTest {
         brtc.connect(authParams, RtcOptions(autoAccept = false))
         var ready = 0
         brtc.onReady = { ready++ }
+        // The first connect's own ready: the session's one onReady (R-113)
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
         brtc.publish(audio = true)
         streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
         // The JSON-RPC reply to an unknown method, from a gateway without recoverSession
@@ -475,7 +477,7 @@ class BandwidthRTCSessionRecoveryTest {
         coVerify(exactly = 0) { sig.connect(any(), any(), 2) }
         coVerify(exactly = 0) { sig.connect(any(), any(), null) }
         assertEquals(listOf("unavailable call-1"), events)
-        assertEquals("the gateway's ready for this setup is not forwarded", 0, ready)
+        assertEquals("the gateway's ready for this setup is a repeat: no second onReady", 1, ready)
 
         handlers["close"]?.invoke("1001")
         advanceUntilIdle()
@@ -1605,7 +1607,7 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     @Test
-    fun `R-20 a gateway ready on a recovery socket is not forwarded to the application`() = runTest {
+    fun `R-20 R-108 a repeated gateway ready on a recovery socket is not forwarded to the application`() = runTest {
         val brtc = buildBrtc(this)
         var readyCount = 0
         brtc.onReady = { readyCount++ }
@@ -1620,6 +1622,40 @@ class BandwidthRTCSessionRecoveryTest {
         advanceUntilIdle()
 
         assertEquals("ready fires 0 times on a recovered session", 1, readyCount)
+    }
+
+    /**
+     * R-113 (b): the first connection is lost before the gateway's ready. The recovery connection
+     * brings the session's first ready, and onReady fires once with it: the app's ready is once per
+     * session, at the first gateway ready on whichever socket. A repeat on that socket, and the
+     * ready of a later recovery, are dropped (R-108).
+     */
+    @Test
+    fun `R-113 (b) a session whose first connection is lost before ready gets onReady once, from the recovery connection`() = runTest {
+        val brtc = buildBrtc(this)
+        val received = mutableListOf<ReadyMetadata>()
+        brtc.onReady = { received.add(it) }
+        brtc.connect(authParams)
+        // No ready on the first connection: it is lost first. The gateway sends ready on the
+        // recovery connection once the rebuilt peers connect.
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals("onReady once, from the recovery connection", 1, received.size)
+        assertEquals("ep-1", received.single().endpointId)
+
+        // A repeat on the same socket, then a second loss whose recovery brings ready again
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals("never a second onReady in the session", 1, received.size)
     }
 
     @Test
