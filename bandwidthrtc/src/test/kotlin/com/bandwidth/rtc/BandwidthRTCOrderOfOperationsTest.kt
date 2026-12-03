@@ -204,7 +204,7 @@ class BandwidthRTCOrderOfOperationsTest {
             callOrder.add("offerSdp")
             OfferSdpResult("answer")
         }
-        coEvery { mockPCManager.applyPublishAnswer(any()) } answers {
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } answers {
             callOrder.add("applyAnswer")
         }
 
@@ -225,7 +225,7 @@ class BandwidthRTCOrderOfOperationsTest {
         every { mockPCManager.addLocalTracks(any()) } returns mockStream
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
-        coEvery { mockPCManager.applyPublishAnswer(any()) } just Runs
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } just Runs
 
         val stream = brtc.publish(audio = true, alias = "my-alias")
 
@@ -412,7 +412,7 @@ class BandwidthRTCOrderOfOperationsTest {
             callOrder.add("offerSdp")
             OfferSdpResult("answer")
         }
-        coEvery { mockPCManager.applyPublishAnswer(any()) } answers { callOrder.add("applyAnswer") }
+        coEvery { mockPCManager.applyPublishAnswer(any(), any()) } answers { callOrder.add("applyAnswer") }
         every { mockPCManager.removeLocalTracks(any()) } answers { callOrder.add("removeTracks") }
         coEvery { mockSignaling.disconnect() } answers { callOrder.add("sig.disconnect") }
         every { mockPCManager.cleanup() } answers { callOrder.add("pc.cleanup") }
