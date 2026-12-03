@@ -175,7 +175,15 @@ class BandwidthRTC(
     var isConnected: Boolean = false
         private set
 
-    /** True while an outbound or inbound call is active. Guards against processing stale SDP offers after hangup. */
+    /**
+     * Set by connect() and requestOutboundConnection(); cleared by a successful hangupConnection(),
+     * by a subscribe ICE disconnect or failure, and when the session ends. Its values are unchanged,
+     * but it no longer gates anything and does not say whether a call is up: every gateway offer is
+     * applied and answered, and every new stream is shown (VAPI-4678).
+     * onStreamAvailable can fire at any time, including just after hangupConnection(): present or
+     * hang up every stream. Kept so apps that read it still compile; not deprecated, so an app
+     * that treats warnings as errors still builds.
+     */
     var hasActiveCall: Boolean = false
         internal set
 
@@ -1011,11 +1019,9 @@ class BandwidthRTC(
      */
     private suspend fun handleSdpOffer(data: String) {
         Logger.debug("SDP offer received (${data.length} chars)")
-
-        if (!hasActiveCall) {
-            Logger.info("Ignoring SDP offer — no active call (post-hangup)")
-            return
-        }
+        // Every offer is applied and answered, whatever the app did before (VAPI-4678).
+        // The session-wide hasActiveCall gate that stood here dropped the next inbound call after a
+        // hang-up, and the gateway sends no further offer while one is left unanswered.
 
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)

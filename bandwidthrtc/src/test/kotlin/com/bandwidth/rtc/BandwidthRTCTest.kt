@@ -513,20 +513,24 @@ class BandwidthRTCTest {
         assertTrue(brtc.hasActiveCall)
     }
 
+    /**
+     * VAPI-4678, replacing "sdpOffer ignored after hangup": an offer after the app's
+     * hang-up is applied and answered although hasActiveCall reads false, as it always has there.
+     */
     @Test
-    fun `sdpOffer ignored after hangup`() = runTest {
+    fun `sdpOffer after hangup is applied and answered while hasActiveCall reads false`() = runTest {
         val eventHandlers = captureEventHandlers()
         coEvery { mockSignaling.hangupConnection(any(), any()) } returns HangupResult(result = "bye")
+        coEvery { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) } returns "answer-after-hangup"
 
         brtc.hangupConnection("+15551234567", EndpointType.PHONE_NUMBER)
+        assertFalse(brtc.hasActiveCall)
 
-        // Simulate late SDP offer (e.g. voicemail answering)
         eventHandlers["sdpOffer"]?.invoke("""{"sdpOffer":"v=0...","peerType":"subscribe","sdpRevision":1}""")
 
-        // Give coroutine a tick
-        kotlinx.coroutines.delay(50)
-
-        coVerify(exactly = 0) { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) }
+        // The handler runs on the SDK's own dispatcher: wait for it, up to a bound
+        coVerify(timeout = 2_000, exactly = 1) { mockSignaling.answerSdp("answer-after-hangup", "subscribe") }
+        coVerify(exactly = 1) { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) }
     }
 
     @Test
@@ -637,17 +641,19 @@ class BandwidthRTCTest {
         coVerify(exactly = 0) { mockPCManager.handlePublishSdpOffer(any(), any()) }
     }
 
+    /** VAPI-4678, replacing "publish sdpOffer ignored after hangup". */
     @Test
-    fun `publish sdpOffer ignored after hangup`() = runTest {
+    fun `publish sdpOffer after hangup is applied and answered`() = runTest {
         val eventHandlers = captureEventHandlers()
         coEvery { mockSignaling.hangupConnection(any(), any()) } returns HangupResult(result = "bye")
+        coEvery { mockPCManager.handlePublishSdpOffer(any(), any()) } returns "publish-answer-after-hangup"
 
         brtc.hangupConnection("+15551234567", EndpointType.PHONE_NUMBER)
 
         eventHandlers["sdpOffer"]?.invoke("""{"sdpOffer":"v=0...","peerType":"publish","sdpRevision":1}""")
-        kotlinx.coroutines.delay(50)
 
-        coVerify(exactly = 0) { mockPCManager.handlePublishSdpOffer(any(), any()) }
+        coVerify(timeout = 2_000, exactly = 1) { mockSignaling.answerSdp("publish-answer-after-hangup", "publish") }
+        coVerify(exactly = 1) { mockPCManager.handlePublishSdpOffer(any(), any()) }
     }
 
     @Test
