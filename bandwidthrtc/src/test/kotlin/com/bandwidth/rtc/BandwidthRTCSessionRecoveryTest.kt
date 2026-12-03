@@ -2827,6 +2827,29 @@ class BandwidthRTCSessionRecoveryTest {
         assertFalse(brtc.isConnected)
     }
 
+    /**
+     * G16 (lead ruling: onReady is one more callback of the session): the fresh connection's
+     * onReady is delivered on its own coroutine, so a disconnect() made as the fresh connection is
+     * set up must keep it from reaching the application.
+     */
+    @Test
+    fun `R-98 G16 disconnect() as the fresh connection is set up keeps its onReady from the app`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        advanceUntilIdle()
+        var ready = 0
+        brtc.onReady = { ready++ }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        // The fresh connection is set up and its onReady is on its way when the app leaves
+        brtc.beforeSessionUp = { kotlinx.coroutines.runBlocking { brtc.disconnect() } }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(0, ready)
+        assertFalse(brtc.isConnected)
+    }
+
     @Test
     fun `R-42 G16 disconnect() from a stream-ended callback before the fresh connection stops the rest and makes no fresh connection`() = runTest {
         val brtc = buildBrtc(this)

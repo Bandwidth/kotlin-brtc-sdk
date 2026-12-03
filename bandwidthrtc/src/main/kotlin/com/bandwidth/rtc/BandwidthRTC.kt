@@ -654,6 +654,8 @@ class BandwidthRTC(
             endpointId = mediaResult.endpointId,
             deviceId = mediaResult.deviceId
         )
+        // Nothing of a session the application has left reaches it, onReady included (G16)
+        val session = appSession
         if (isReconnectAttempt) {
             // Dispatched onto scope rather than invoked inline: this establishSession() call is
             // running inside the recovery job's own coroutine, so invoking onReady inline runs the
@@ -662,14 +664,20 @@ class BandwidthRTC(
             // then have that call join the very job it's running inside of - a self-join
             // deadlock. Launching it as its own coroutine means the recovery job can still
             // complete independently of whatever the callback does.
-            scope.launch { safeCallback("onReady") { onReady?.invoke(readyMetadata) } }
+            scope.launch {
+                if (!session.left) {
+                    safeCallback("onReady") { onReady?.invoke(readyMetadata) }
+                }
+            }
         } else {
             // The direct connect() path has no such risk - the recovery job is a separate job from
             // whatever coroutine is calling connect(), so joining it from within onReady here
             // can't be a self-join. Keep this path synchronous: an application awaiting
             // connect() may reasonably expect onReady to have already fired by the time it
             // returns, and that guarantee should only be given up where it's actually needed.
-            safeCallback("onReady") { onReady?.invoke(readyMetadata) }
+            if (!session.left) {
+                safeCallback("onReady") { onReady?.invoke(readyMetadata) }
+            }
         }
     }
 
@@ -1168,6 +1176,10 @@ class BandwidthRTC(
                 }
             }
             Logger.debug("Ready event: endpoint=${metadata.endpointId}")
+            if (appSession.left) {
+                Logger.info("ready after disconnect() was called - not forwarded")
+                return@onEvent
+            }
             safeCallback("onReady") { onReady?.invoke(metadata) }
         }
 
