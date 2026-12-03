@@ -165,7 +165,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val oldGatewayTrackId = gateway.currentSubscribeTrackId
         gateway.markLoss()
         gateway.fire("close", "1006")
-        oldPeers.forEach { it.dispose() }
+        gateway.disposePeers(oldPeers)
         Log.i(TAG, "loss: fired close 1006, disposed ${oldPeers.size} old gateway peers (old gwTrack=$oldGatewayTrackId)")
 
         assertTrue("onStreamRecovered within 30s", streamRecovered.await(30, TimeUnit.SECONDS))
@@ -511,7 +511,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val oldPeers = gateway.currentPeers()
         gateway.markLoss()
         ws.dropCurrentSocket()
-        oldPeers.forEach { it.dispose() }
+        gateway.disposePeers(oldPeers)
         Log.i(TAG, "WS loss: server closed the socket with 1001, disposed ${oldPeers.size} gateway peers")
         awaitSize(call.recovered, 1, 30)
         awaitRecovery("WS")
@@ -603,7 +603,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val oldPeers = gateway.currentPeers()
         gateway.markLoss()
         ws.dropCurrentSocket()
-        oldPeers.forEach { it.dispose() }
+        gateway.disposePeers(oldPeers)
         Log.i(TAG, "FR loss: server closed the socket with 1001; recovery will be refused, the first fresh try too")
 
         assertTrue("the call stream is reported ended before the fresh connection", awaitSize(call.unavailable, 1, 20))
@@ -683,7 +683,7 @@ class RecoveryDeviceProofInstrumentedTest {
         gateway.fire("close", "4401")
         Log.i(TAG, "TE after close 4401 returned: isConnected=${sdk.isConnected} ${audioRouting(audio)}")
         Thread.sleep(2_000)
-        oldPeers.forEach { runCatching { it.dispose() } }
+        gateway.disposePeers(oldPeers)
         val modeAfter = audio.mode
         Log.i(
             TAG,
@@ -803,7 +803,7 @@ class RecoveryDeviceProofInstrumentedTest {
         val oldTrack = gateway.currentSubscribeTrackId
         gateway.markLoss()
         gateway.fire("close", "1006")
-        oldPeers.forEach { it.dispose() }
+        gateway.disposePeers(oldPeers)
         Log.i(TAG, "$label: fired close 1006, disposed ${oldPeers.size} gateway peers (gwTrack=$oldTrack)")
     }
 
@@ -1166,9 +1166,27 @@ class RecoveryDeviceProofInstrumentedTest {
             listOfNotNull(gwPublish, gwSubscribe)
         }
 
+        /**
+         * The old pod is gone: disposes [peers] and forgets them if they are still the current pair,
+         * so dispose() below never disposes them a second time. A native double dispose crashes the
+         * process (SIGSEGV in PeerConnection.close), which happens when no new pair is built after
+         * the loss, as when the fresh connection is refused.
+         */
+        fun disposePeers(peers: List<PeerConnection>) {
+            synchronized(lock) {
+                if (gwPublish in peers) {
+                    gwPublish = null
+                }
+                if (gwSubscribe in peers) {
+                    gwSubscribe = null
+                }
+            }
+            peers.forEach { runCatching { it.dispose() } }
+        }
+
         fun dispose() {
             synchronized(lock) {
-                // Old peers were disposed by the test at the loss; only the current pair is live
+                // Old peers were disposed by the test at the loss (disposePeers); only the current pair is live
                 listOfNotNull(gwPublish, gwSubscribe).forEach { runCatching { it.dispose() } }
                 gwPublish = null
                 gwSubscribe = null
