@@ -8,6 +8,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -312,6 +313,33 @@ class SignalingClientTest {
         assertEquals("ep-1", result.endpointId)
         assertEquals("dev-1", result.deviceId)
         assertTrue("Should send autoAccept param", sentMessages.any { it.contains("\"autoAccept\":true") })
+    }
+
+    /**
+     * R-55 (G17 with G18): an open fresh socket whose setMediaPreferences gets no reply fails it at
+     * the reply timeout, 45 s by default (RPC_REPLY_TIMEOUT_MS), as JS does; BandwidthRTC then ends
+     * the session (BandwidthRTCSessionRecoveryTest's R-55).
+     */
+    @Test
+    fun `R-55 an unanswered setMediaPreferences fails at the 45 s reply timeout`() = runTest {
+        client.dispatcher = StandardTestDispatcher(testScheduler)
+        client.pingIntervalMs = 600_000
+        assertEquals(45_000L, client.rpcReplyTimeoutMs)
+        client.connect(authParams, defaultOptions)
+        try {
+            val result = async { runCatching { client.setMediaPreferences(autoAccept = true) } }
+            advanceTimeBy(44_999)
+            runCurrent()
+            assertFalse(result.isCompleted)
+            advanceTimeBy(1)
+            runCurrent()
+
+            val e = result.await().exceptionOrNull()
+            assertTrue("$e", e is BandwidthRTCError.SignalingError)
+            assertTrue("${e?.message}", e!!.message!!.contains("45000ms"))
+        } finally {
+            client.closeWithoutLeave()
+        }
     }
 
     @Test

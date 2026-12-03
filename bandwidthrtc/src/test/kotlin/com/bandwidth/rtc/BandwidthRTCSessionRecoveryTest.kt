@@ -3283,6 +3283,164 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     // -------------------------------------------------------------------------
+    // Fresh-phase guards (rows the auditor read as met but untested)
+    // -------------------------------------------------------------------------
+
+    /** Fresh tries (recover absent) are counted; setMediaPreferences on a fresh socket runs [onFresh]. */
+    private fun onFreshSetup(onFresh: suspend () -> SetMediaPreferencesResult): () -> Int {
+        var tries = 0
+        var fresh = false
+        coEvery { sig.connect(any(), any(), null) } answers {
+            tries++
+            fresh = true
+        }
+        coEvery { sig.setMediaPreferences(any()) } coAnswers {
+            if (fresh) {
+                onFresh()
+            } else {
+                SetMediaPreferencesResult()
+            }
+        }
+        return { tries }
+    }
+
+    /**
+     * The reply timeout itself is SignalingClient's (RPC_REPLY_TIMEOUT_MS, 45 s; see
+     * SignalingClientTest's R-55): here the fresh socket opened and its setMediaPreferences failed
+     * with that timeout's error 45 s later, which ends the session at once (G17) with no further try.
+     */
+    @Test
+    fun `R-55 G17 G18 an open fresh try whose setMediaPreferences is never answered ends the session at the 45 s reply timeout with no further try`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val reported = mutableListOf<Throwable>()
+        brtc.onError = { reported.add(it) }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = onFreshSetup {
+            delay(45_000)
+            throw BandwidthRTCError.SignalingError("No reply to setMediaPreferences within 45000ms")
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceTimeBy(44_999)
+        runCurrent()
+        assertTrue(reported.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        advanceUntilIdle()
+
+        assertEquals(1, freshTries())
+        assertEquals(1, reported.size)
+        val e = reported.single() as BandwidthRTCError
+        assertTrue(e.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, e.errorCode)
+        assertFalse(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-05 G17 G18 a reserved close on an open fresh try ends the session with CONNECTION_CLOSED and no further try`() = runTest {
+        for (code in listOf("4401", "4409")) {
+            coEvery { sig.connect(any(), any(), any()) } just Runs
+            coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
+            val brtc = buildBrtc(this)
+            brtc.connect(authParams)
+            val reported = mutableListOf<Throwable>()
+            brtc.onError = { reported.add(it) }
+            coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+            val freshTries = onFreshSetup {
+                handlers["close"]?.invoke(code)
+                throw BandwidthRTCError.ConnectionFailed("socket closed")
+            }
+
+            handlers["close"]?.invoke("1006")
+            advanceUntilIdle()
+
+            assertEquals("code $code", 1, freshTries())
+            assertEquals("code $code", 1, reported.size)
+            val e = reported.single() as BandwidthRTCError
+            assertTrue(e.terminal)
+            assertEquals("code $code", BandwidthRTCErrorCode.CONNECTION_CLOSED, e.errorCode)
+            assertFalse(brtc.isConnected)
+        }
+    }
+
+    @Test
+    fun `R-83 G18 a network becoming available during the fresh pause starts the next try at once`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        val freshTries = refuseFreshTries(1)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(1, freshTries())
+        advanceTimeBy(100)
+        runCurrent()
+        network.change("wifi available")
+        runCurrent()
+
+        assertEquals("the next try at 0.1 s, not 1 s", 2, freshTries())
+        advanceUntilIdle()
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-68 G18 a session-level request queued through refused fresh tries is delivered once to the new session`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+        coEvery { sig.requestOutboundConnection(any(), any()) } returns OutboundConnectionResult(accepted = true)
+        val freshTries = refuseFreshTries(2)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(1, freshTries())
+        val outbound = async { brtc.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) }
+        runCurrent()
+        advanceTimeBy(1_000)
+        runCurrent()
+        assertEquals(2, freshTries())
+        coVerify(exactly = 0) { sig.requestOutboundConnection(any(), any()) }
+
+        advanceUntilIdle()
+
+        assertEquals(3, freshTries())
+        assertTrue(outbound.await().accepted)
+        coVerify(exactly = 1) { sig.requestOutboundConnection("+15551234567", EndpointType.PHONE_NUMBER) }
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-98 G16 no onReady for a first connect the app left while it was set up, nor for a gateway ready after disconnect()`() = runTest {
+        // A first connect left while its setMediaPreferences is in flight
+        coEvery { sig.setMediaPreferences(any()) } coAnswers {
+            delay(500)
+            SetMediaPreferencesResult()
+        }
+        val first = buildBrtc(this)
+        var ready = 0
+        first.onReady = { ready++ }
+        val connecting = async { runCatching { first.connect(authParams) } }
+        runCurrent()
+        first.disconnect()
+        advanceUntilIdle()
+        connecting.await()
+        assertEquals("first connect left while it was set up", 0, ready)
+
+        // The gateway's ready arriving after disconnect() on a session that was up
+        coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
+        val second = buildBrtc(this)
+        second.connect(authParams)
+        advanceUntilIdle()
+        second.onReady = { ready++ }
+        val lateReady = handlers.getValue("ready")
+        second.disconnect()
+        lateReady("""{"endpointId":"endpoint-1","deviceId":"device-1"}""")
+        advanceUntilIdle()
+        assertEquals("a gateway ready after disconnect()", 0, ready)
+    }
+
+    // -------------------------------------------------------------------------
     // Helpers
     // -------------------------------------------------------------------------
 
