@@ -78,9 +78,15 @@ class CallService(context: Context) {
             Log.d("App", "Connected — endpointId: ${metadata.endpointId}")
         }
 
-        // Called if the remote side disconnects
-        brtc.onRemoteDisconnected = {
-            Log.d("App", "Remote side disconnected")
+        // Called when a remote stream came back through a session recovery: same object, new track
+        brtc.onStreamRecovered = { event ->
+            Log.d("App", "Remote stream recovered: ${event.streamId}")
+        }
+
+        // Called with terminal = true when the session is over, false when it stays up
+        brtc.onError = { error ->
+            val terminal = (error as? BandwidthRTCError)?.terminal ?: true
+            Log.w("App", "BRTC error (terminal=$terminal): ${error.message}")
         }
 
         // Connect and publish local microphone audio
@@ -114,10 +120,60 @@ val brtc = BandwidthRTC(context: Context, logLevel: LogLevel = LogLevel.WARN)
 | `onReady` | `((ReadyMetadata) -> Unit)?` | Gateway signals the endpoint is ready |
 | `onStreamAvailable` | `((RtcStream) -> Unit)?` | A remote participant begins streaming |
 | `onStreamUnavailable` | `((String) -> Unit)?` | A remote participant stops streaming (stream ID passed) |
-| `onRemoteDisconnected` | `(() -> Unit)?` | Subscribe ICE disconnected or failed |
+| `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered. Use `onStreamUnavailable` and `onError` |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 remote playout samples (for visualization) |
-| `onError` | `((Throwable) -> Unit)?` | Session failed unrecoverably (reconnect exhausted or republish failed) |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
+| `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
+
+### Session recovery
+
+Any loss of the gateway connection the application did not ask for (a close with any code other
+than 4401/4409, a socket that died or errored with no close frame, a ping with no reply, no gateway
+heartbeat for `RtcOptions.heartbeatTimeoutMs` after the first one, a peer connection that failed, or
+a new default network becoming available) starts a recovery instead of ending the session:
+
+- One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
+  as the first request. N counts every recovery connect of the session and never restarts within
+  it. New attempts start for `RtcOptions.recoveryWindowMs` (default 60 s, measured on elapsed real
+  time, so time the app spent suspended counts), with `RtcOptions.recoveryAttemptIntervalMs`
+  (default 1 s) between a failed attempt and the next: at most 60 attempts with the defaults. Every
+  failure is a failed attempt: no socket, a refusal before the upgrade (403, 409, 503), a lost
+  connection, and a refused `recoverSession` (`recovered: false` or an error reply). The one
+  exception is a gateway from before session recovery, which answers `recoverSession` with
+  method-not-found: the SDK sets that same connection up as a first connect would, and for the
+  app it is a recovery that brought no call back. The `uniqueId` never changes for the life of the
+  instance.
+- The peer connections are rebuilt, and an attempt is complete once both are connected; the media
+  factory, the audio device and the captured microphone tracks are kept. The old subscribing
+  connection keeps playing until the new one has delivered its tracks. A remote stream that
+  survives keeps its `RtcStream` object, whose new track is attached before the old one is removed,
+  and gets one `onStreamRecovered`, never a second `onStreamAvailable`. A stream whose call ended
+  during the outage gets `onStreamUnavailable`. `onReady` does not fire again. A gateway that found
+  no call to bring back sets the session up afresh and answers with no surviving streams: each call
+  stream then gets `onStreamUnavailable` and the session goes on.
+- Actions issued during a recovery stay held through failed attempts. After a recovery they are
+  delivered, except that when no call stream came back the actions bound to a call
+  (`hangupConnection`, `acceptStream`, `declineStream`) are rejected with `NotConnected` and DTMF
+  is dropped; `publish` and `requestOutboundConnection` are still delivered. `unpublish` releases the stream's
+  media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
+  starts nothing new: it returns when the session is back and throws if it ends.
+- If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,
+  then `onError` fires once with `terminal = true` and the last attempt's error. Nothing else
+  follows: the SDK never connects as a new device. An attempt whose socket is open when the window
+  ends is allowed to finish; one whose socket has not opened is abandoned. If published streams
+  cannot be offered again once the session is back, `onError` fires with `terminal = false` and
+  the session stays up.
+- Once the app has called `disconnect()`, it hears nothing more about that session: no
+  `onStreamUnavailable`, `onStreamRecovered` or `onStreamAvailable`, and no `onError`. This holds
+  whether `disconnect()` was called during a recovery, while the streams were offered again, or
+  from inside one of the session's own callbacks; the callback in progress finishes and none
+  follows it. The session's `RtcStream` objects are released without a callback.
+
+**Callback threads.** Callbacks are called on an SDK thread, in the order the events happened:
+every `onStreamUnavailable` of a session that ended comes before its `onError`. Calls made from
+callbacks after a recovery, or from the terminal `onError`, do not wait on it; `disconnect()` never
+does.
 
 #### Methods
 

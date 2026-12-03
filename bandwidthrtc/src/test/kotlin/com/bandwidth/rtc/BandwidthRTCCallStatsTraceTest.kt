@@ -3,6 +3,7 @@ package com.bandwidth.rtc
 import android.content.Context
 import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
+import com.bandwidth.rtc.signaling.rpc.RecoverSessionResult
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
@@ -34,6 +35,7 @@ class BandwidthRTCCallStatsTraceTest {
     fun setUp() {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         scheduler = TestCoroutineScheduler()
         brtc = BandwidthRTC(
             context = mockk<Context>(relaxed = true),
@@ -42,6 +44,9 @@ class BandwidthRTCCallStatsTraceTest {
             scope = CoroutineScope(StandardTestDispatcher(scheduler))
         )
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        // A gateway that recovers the session with no call to bring back (R-105): this suite is
+        // not about recovery outcomes, and without this the relaxed mock refuses every attempt
+        coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
         every { mockPCManager.getCallStats(any(), any(), any(), any()) } answers {
             arg<(CallStatsSnapshot) -> Unit>(3).invoke(CallStatsSnapshot(bytesReceived = 100, timestamp = 1.0))
         }
@@ -129,12 +134,12 @@ class BandwidthRTCCallStatsTraceTest {
 
         closeHandler.captured.invoke("1011")
 
+        // Read while the lost session's peer connections can still be read. The recovery that
+        // follows starts a trace of its own, so only the read taken at the loss is checked here.
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.cleanup()
+            mockPCManager.closePeerConnections(retainSubscribing = true)
         }
-        scheduler.advanceTimeBy(traceIntervalMs * 2)
-        scheduler.runCurrent()
         verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
     }
 
@@ -145,9 +150,14 @@ class BandwidthRTCCallStatsTraceTest {
         brtc.connect(authParams)
 
         closeHandler.captured.invoke("1011")
+        // disconnect() waits for a recovery in progress, so let it finish on the SDK's scheduler
+        scheduler.runCurrent()
+        verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
+
         brtc.disconnect()
 
-        verify(exactly = 1) { mockPCManager.getCallStats(any(), any(), any(), any()) }
+        // The lost session's trace was read once; the second read ends the recovered session's own trace
+        verify(exactly = 2) { mockPCManager.getCallStats(any(), any(), any(), any()) }
     }
 
     @Test

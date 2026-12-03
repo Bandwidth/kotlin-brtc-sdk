@@ -423,6 +423,44 @@ class PeerConnectionManagerTest {
         assertEquals(5, manager.subscribeSdpRevision)
     }
 
+    /**
+     * R-38: an offer whose revision is not higher than the last one applied on that
+     * peer connection is dropped, an equal one as well as an older one. A subscribing connection
+     * rebuilt by a recovery starts again, so the first offer after a recovery, whose counter may
+     * start fresh, is applied whatever its revision.
+     */
+    @Test
+    fun `R-38 an offer whose revision is not newer is dropped, and a rebuilt subscribing connection starts again`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.handleSubscribeSdpOffer("offer1", sdpRevision = 5, metadata = null)
+
+        for (stale in listOf(5L, 3L)) {
+            try {
+                manager.handleSubscribeSdpOffer("offer-$stale", sdpRevision = stale, metadata = null)
+                fail("Expected SdpNegotiationFailed for revision $stale")
+            } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
+                assertTrue(e.message!!.contains("Stale"))
+            }
+        }
+        assertEquals(5, manager.subscribeSdpRevision)
+
+        // A recovery retires the subscribing connection and builds a new one
+        manager.closePeerConnections(retainSubscribing = true)
+        assertEquals(0, manager.subscribeSdpRevision)
+        val rebuiltSubscribePc = mockk<PeerConnection>(relaxed = true)
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>())
+        } returnsMany listOf(mockPublishPc, rebuiltSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(rebuiltSubscribePc, buildRealSdp("sub-answer-2"))
+
+        manager.handleSubscribeSdpOffer("offer-after-recovery", sdpRevision = 2, metadata = null)
+        assertEquals(2, manager.subscribeSdpRevision)
+    }
+
     @Test
     fun `handleSubscribeSdpOffer rejects stale offer after first is accepted`() = runTest {
         manager.setupPublishingPeerConnection()
@@ -482,6 +520,118 @@ class PeerConnectionManagerTest {
     // -------------------------------------------------------------------------
     // handlePublishSdpOffer() - gateway-initiated ICE restart on the publishing connection
     // -------------------------------------------------------------------------
+
+    /**
+     * R-100 and R-101 at the manager: the order is the recovery's own (BandwidthRTC.runAttempt).
+     * The old connections are retired, new ones built and the recoverSession offers answered; the
+     * gateway's next offer then arrives before the retired subscribing connection has been closed.
+     * It must be applied to the new connection, never the old one. The session-level tests in
+     * BandwidthRTCSessionRecoveryTest mock this manager, so they cannot see which peer it used.
+     */
+    private fun rebuildAsARecovery(): Pair<PeerConnection, PeerConnection> = run {
+        manager.closePeerConnections(retainSubscribing = true)
+        val newPublishPc = mockk<PeerConnection>(relaxed = true)
+        val newSubscribePc = mockk<PeerConnection>(relaxed = true)
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>())
+        } returnsMany listOf(newPublishPc, newSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        newPublishPc to newSubscribePc
+    }
+
+    @Test
+    fun `R-100 a subscribe offer during the recovery's answer is applied to the new subscribing peer, not the retired one`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockPublishPc, buildRealSdp("pub-answer"))
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.answerInitialOffer("pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("sub-offer", PeerConnectionType.SUBSCRIBE)
+        manager.handleSubscribeSdpOffer("call-1", sdpRevision = 4, metadata = null)
+
+        val (newPublishPc, newSubscribePc) = rebuildAsARecovery()
+        stubSdpAnswerFlow(newPublishPc, buildRealSdp("pub-answer-2"))
+        stubSdpAnswerFlow(newSubscribePc, buildRealSdp("sub-answer-2"))
+        clearMocks(mockSubscribePc, answers = false, recordedCalls = true)
+        manager.answerInitialOffer("recover-pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("recover-sub-offer", PeerConnectionType.SUBSCRIBE)
+
+        // The gateway's next offer, before closeRetiredSubscribing(): a call that came in during the outage
+        val answer = manager.handleSubscribeSdpOffer("call-2", sdpRevision = 1, metadata = null)
+
+        assertEquals("sub-answer-2", answer)
+        val applied = mutableListOf<SessionDescription>()
+        verify(exactly = 2) { newSubscribePc.setRemoteDescription(any(), capture(applied)) }
+        assertEquals(listOf("recover-sub-offer", "call-2"), applied.map { it.description })
+        verify(exactly = 0) { mockSubscribePc.setRemoteDescription(any(), any()) }
+        assertEquals(1, manager.subscribeSdpRevision)
+    }
+
+    @Test
+    fun `R-101 a publish offer during the recovery's answer is applied to the new publishing peer, not the retired one`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockPublishPc, buildRealSdp("pub-answer"))
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.answerInitialOffer("pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("sub-offer", PeerConnectionType.SUBSCRIBE)
+        manager.handlePublishSdpOffer("pub-again", sdpRevision = 3)
+
+        val (newPublishPc, newSubscribePc) = rebuildAsARecovery()
+        stubSdpAnswerFlow(newPublishPc, buildRealSdp("pub-answer-2"))
+        stubSdpAnswerFlow(newSubscribePc, buildRealSdp("sub-answer-2"))
+        clearMocks(mockPublishPc, answers = false, recordedCalls = true)
+        manager.answerInitialOffer("recover-pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("recover-sub-offer", PeerConnectionType.SUBSCRIBE)
+
+        val answer = manager.handlePublishSdpOffer("pub-offer-after-recovery", sdpRevision = 1)
+
+        assertEquals("pub-answer-2", answer)
+        val applied = mutableListOf<SessionDescription>()
+        verify(exactly = 2) { newPublishPc.setRemoteDescription(any(), capture(applied)) }
+        assertEquals(listOf("recover-pub-offer", "pub-offer-after-recovery"), applied.map { it.description })
+        verify(exactly = 0) { mockPublishPc.setRemoteDescription(any(), any()) }
+        assertEquals(1, manager.publishSdpRevision)
+    }
+
+    /**
+     * R-26: the caller details a recoverSession answer's subscribe offer carries reach the stream
+     * its tracks arrive with, by stream id first, else by track id, each used once.
+     */
+    @Test
+    fun `R-26 an initial subscribe offer's caller details reach its streams, by stream id first, else by track id`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableMapOf<String, TrackMetadata?>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered[stream.id] = metadata }
+        fun receiverWith(trackId: String) = mockk<RtpReceiver>(relaxed = true).also { r ->
+            val track = mockk<AudioTrack>(relaxed = true)
+            every { track.id() } returns trackId
+            every { track.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+            every { r.track() } returns track
+        }
+        fun stream(id: String) = mockk<MediaStream>(relaxed = true).also { every { it.id } returns id }
+
+        manager.answerInitialOffer(
+            "sub-offer",
+            PeerConnectionType.SUBSCRIBE,
+            metadata = mapOf("a-audio" to TrackMetadata(from = "+1555000AAAA"), "b-audio" to TrackMetadata(from = "track-entry")),
+            streamMetadata = mapOf("b-stream" to TrackMetadata(from = "+1555000BBBB", fromType = "PHONE_NUMBER"))
+        )
+        observers[1].onAddTrack(receiverWith("a-audio"), arrayOf(stream("a-stream")))
+        observers[1].onAddTrack(receiverWith("b-audio"), arrayOf(stream("b-stream")))
+        observers[1].onAddTrack(receiverWith("b-audio"), arrayOf(stream("b-stream-again")))
+
+        assertEquals("+1555000AAAA", delivered["a-stream"]?.from)
+        assertEquals("the streamMetadata entry wins", "PHONE_NUMBER", delivered["b-stream"]?.fromType)
+        assertNull("used once: nothing left under b's track id", delivered["b-stream-again"])
+    }
 
     @Test(expected = BandwidthRTCError.SdpNegotiationFailed::class)
     fun `handlePublishSdpOffer throws when publish PC not set up`() = runTest {

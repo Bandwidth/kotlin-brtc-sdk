@@ -42,6 +42,7 @@ class BandwidthRTCOrderOfOperationsTest {
         context = mockk(relaxed = true)
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -61,11 +62,7 @@ class BandwidthRTCOrderOfOperationsTest {
 
     private val authParams = RtcAuthParams(endpointToken = "test-token")
 
-    private fun buildMockMediaStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun buildMockMediaStream(id: String): MediaStream = mockMediaStream(id)
 
     private suspend fun connectBrtc() {
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
@@ -143,7 +140,7 @@ class BandwidthRTCOrderOfOperationsTest {
     }
 
     @Test
-    fun `connect fires onReady after SDP negotiation completes`() = runTest {
+    fun `R-113 connect does not fire onReady itself, whatever SDP negotiation completes`() = runTest {
         val callOrder = mutableListOf<String>()
 
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult(
@@ -158,9 +155,9 @@ class BandwidthRTCOrderOfOperationsTest {
         brtc.onReady = { callOrder.add("onReady") }
         brtc.connect(authParams)
 
-        val answerIdx = callOrder.indexOf("answerOffer")
-        val readyIdx = callOrder.indexOf("onReady")
-        assertTrue("onReady should fire after SDP answer", readyIdx > answerIdx)
+        // onReady comes with the gateway's ready notification, not from connect()
+        assertTrue(callOrder.contains("answerOffer"))
+        assertFalse(callOrder.contains("onReady"))
     }
 
     @Test
@@ -491,7 +488,7 @@ class BandwidthRTCOrderOfOperationsTest {
     }
 
     @Test
-    fun `close event sets isConnected to false`() = runTest {
+    fun `a close that ends the session sets isConnected to false`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
         every { mockSignaling.onEvent(any(), any()) } answers {
             handlers[firstArg()] = secondArg()
@@ -501,7 +498,8 @@ class BandwidthRTCOrderOfOperationsTest {
         brtc.connect(authParams)
         assertTrue(brtc.isConnected)
 
-        handlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        handlers["close"]?.invoke("4409")
         assertFalse(brtc.isConnected)
     }
 

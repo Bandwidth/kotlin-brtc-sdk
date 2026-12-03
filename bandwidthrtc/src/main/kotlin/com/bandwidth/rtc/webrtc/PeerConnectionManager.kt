@@ -1,6 +1,7 @@
 package com.bandwidth.rtc.webrtc
 
 import android.content.Context
+import com.bandwidth.rtc.signaling.rpc.SubscribeStreamRef
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.Logger
 import kotlinx.coroutines.delay
@@ -38,6 +39,10 @@ class PeerConnectionManager(
     private var publishingPC: PeerConnection? = null
     private var subscribingPC: PeerConnection? = null
 
+    // The subscribing connection of a session that was lost, kept alive while a recovery builds its
+    // replacement so the application's streams never go silent early. See closePeerConnections().
+    private var retiredSubscribingPC: PeerConnection? = null
+
     private var publishHeartbeatDC: DataChannel? = null
     private var publishDiagnosticsDC: DataChannel? = null
     private var subscribeHeartbeatDC: DataChannel? = null
@@ -47,6 +52,9 @@ class PeerConnectionManager(
     private val publishedAudioSources = ConcurrentHashMap<String, AudioSource>()
     private val publishedAudioTracks = ConcurrentHashMap<String, AudioTrack>()
     private val subscribedTrackMetadata = ConcurrentHashMap<String, TrackMetadata>()
+
+    /** Caller details the gateway lists by stream id, an offer's `streamMetadata`. */
+    private val subscribedStreamMetadata = ConcurrentHashMap<String, TrackMetadata>()
     var subscribeSdpRevision: Long = 0
         private set
     // Tracks gateway-initiated ICE restarts on the publishing connection; separate from
@@ -57,10 +65,15 @@ class PeerConnectionManager(
     override var onStreamAvailable: ((MediaStream, List<MediaType>, TrackMetadata?) -> Unit)? = null
     override var onStreamUnavailable: ((String) -> Unit)? = null
     override var onSubscribingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
+    override var onPublishingIceConnectionStateChange: ((PeerConnection.IceConnectionState) -> Unit)? = null
+    override var onHeartbeat: (() -> Unit)? = null
     override var onDtmfSent: ((DtmfSentEvent) -> Unit)? = null
 
     @Volatile
     private var publishIceConnected = false
+
+    @Volatile
+    private var subscribeIceConnected = false
 
     // Disposal is no longer something only the application asks for: a gateway-initiated websocket
     // close tears the session down mid-call, on whatever thread delivered that event, so an
@@ -146,10 +159,12 @@ class PeerConnectionManager(
     override fun setupPublishingPeerConnection(): PeerConnection = useNative {
         val config = createRtcConfiguration()
 
+        val observer = PeerConnectionObserver(PeerConnectionType.PUBLISH)
         val pc = factory.createPeerConnection(
             config,
-            PeerConnectionObserver(PeerConnectionType.PUBLISH)
+            observer
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create publishing peer connection")
+        observer.pc = pc
 
         this.publishingPC = pc
         log.debug("Publishing peer connection created")
@@ -159,10 +174,12 @@ class PeerConnectionManager(
     override fun setupSubscribingPeerConnection(): PeerConnection = useNative {
         val config = createRtcConfiguration()
 
+        val observer = PeerConnectionObserver(PeerConnectionType.SUBSCRIBE)
         val pc = factory.createPeerConnection(
             config,
-            PeerConnectionObserver(PeerConnectionType.SUBSCRIBE)
+            observer
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create subscribing peer connection")
+        observer.pc = pc
 
         this.subscribingPC = pc
         log.debug("Subscribing peer connection created")
@@ -188,6 +205,92 @@ class PeerConnectionManager(
         }
     }
 
+    override suspend fun waitForIceConnected() {
+        val deadline = System.currentTimeMillis() + PUBLISH_ICE_CONNECT_TIMEOUT_MS
+        while (!publishIceConnected || !subscribeIceConnected) {
+            if (disposed) {
+                throw BandwidthRTCError.ConnectionFailed("Peer connection manager was cleaned up while waiting for ICE")
+            }
+            if (System.currentTimeMillis() >= deadline) {
+                throw BandwidthRTCError.ConnectionFailed(
+                    "Peer connections did not reach connected within ${PUBLISH_ICE_CONNECT_TIMEOUT_MS}ms " +
+                        "(publish=$publishIceConnected, subscribe=$subscribeIceConnected)"
+                )
+            }
+            delay(50)
+        }
+    }
+
+    override fun remoteStreamRefs(): List<SubscribeStreamRef> = useNative {
+        val sdp = subscribingPC?.remoteDescription?.description ?: return@useNative emptyList()
+        parseRemoteStreamRefs(sdp)
+    } ?: emptyList()
+
+    override fun closePeerConnections(retainSubscribing: Boolean) {
+        useNative {
+            // Senders go first, as in cleanup(), so closing the peer connection never disposes a
+            // local track this manager still owns and will attach to the next peer connection.
+            publishingPC?.let { pc ->
+                for (sender in pc.senders) {
+                    try { pc.removeTrack(sender) } catch (_: Exception) {}
+                }
+            }
+            if (retainSubscribing && retiredSubscribingPC == null) {
+                // Taken out of subscribingPC first, so its observer stops counting as current and
+                // closeDataChannelsAndPeerConnections() below leaves the connection itself alone
+                retiredSubscribingPC = subscribingPC
+                subscribingPC = null
+            }
+            closeDataChannelsAndPeerConnections()
+            // Metadata belongs to the offers of the connection being closed
+            subscribedTrackMetadata.clear()
+            subscribedStreamMetadata.clear()
+            if (retiredSubscribingPC != null) {
+                log.info("Peer connections closed; the old subscribing connection plays on until it is replaced")
+            } else {
+                log.info("Peer connections closed; factory, audio device and local tracks kept")
+            }
+        }
+    }
+
+    override fun closeRetiredSubscribing() {
+        useNative {
+            val pc = retiredSubscribingPC ?: return@useNative
+            retiredSubscribingPC = null
+            pc.close()
+            pc.dispose()
+            log.info("Retired subscribing peer connection closed")
+        }
+    }
+
+    override fun createStreamContainer(streamId: String): MediaStream? =
+        useNative { factory.createLocalMediaStream(streamId) }
+
+    private fun closeDataChannelsAndPeerConnections() {
+        listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
+            .forEach { dc ->
+                log.debug("Closing data channel: ${dc.label()}")
+                dc.close()
+                dc.dispose()
+            }
+        publishHeartbeatDC = null
+        publishDiagnosticsDC = null
+        subscribeHeartbeatDC = null
+        subscribeDiagnosticsDC = null
+
+        publishingPC?.close()
+        publishingPC?.dispose()
+        subscribingPC?.close()
+        subscribingPC?.dispose()
+        publishingPC = null
+        subscribingPC = null
+
+        subscribeSdpRevision = 0
+        publishSdpRevision = 0
+        publishIceConnected = false
+        subscribeIceConnected = false
+    }
+
     /**
      * The SDP negotiation methods below suspend on WebRTC's own observer callbacks, so they cannot
      * register with [useNative] for the whole call the way the synchronous entry points do - that
@@ -200,12 +303,23 @@ class PeerConnectionManager(
      * "sdpOffer" signaling event handler launches an untracked coroutine, so a renegotiation
      * arriving as the socket closes can be mid-suspension when cleanup() runs.
      */
-    override suspend fun answerInitialOffer(sdpOffer: String, pcType: PeerConnectionType): String {
+    override suspend fun answerInitialOffer(
+        sdpOffer: String,
+        pcType: PeerConnectionType,
+        metadata: Map<String, TrackMetadata>?,
+        streamMetadata: Map<String, TrackMetadata>?
+    ): String {
         if (disposed) throw BandwidthRTCError.SdpNegotiationFailed("Peer connection manager has been cleaned up")
         val pc = when (pcType) {
             PeerConnectionType.PUBLISH -> publishingPC
             PeerConnectionType.SUBSCRIBE -> subscribingPC
         } ?: throw BandwidthRTCError.SdpNegotiationFailed("$pcType peer connection not available")
+        if (pcType == PeerConnectionType.SUBSCRIBE) {
+            // A recoverSession answer's offer carries the details of the calls it presents; they are
+            // looked up as its tracks arrive, during setRemoteDescription below
+            metadata?.let { subscribedTrackMetadata.putAll(it) }
+            streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
+        }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
@@ -260,8 +374,8 @@ class PeerConnectionManager(
      *
      * Re-acquiring after a reconnect reuses the previous stream id so the RtcStream handle the
      * application is already holding keeps working: unpublish() matches on stream id, as does any
-     * application state keyed by it. The JavaScript and Swift SDKs keep the same stream object
-     * across a reconnect, so preserving the id here keeps all three consistent.
+     * application state keyed by it. A session recovery does not get here at all: the captured
+     * tracks survive it (see [closePeerConnections]) and are re-attached as they are.
      */
     private fun createLocalStream(audio: Boolean, streamId: String): MediaStream {
         val pc = publishingPC ?: throw BandwidthRTCError.PublishFailed("Publishing peer connection not set up")
@@ -537,7 +651,9 @@ class PeerConnectionManager(
 
     override fun removeLocalTracks(streamId: String) {
         useNative {
-            val pc = publishingPC ?: return@useNative
+            // No publishing peer connection during a recovery; the captured tracks are still
+            // released, so an unpublish then takes effect at once.
+            val pc = publishingPC
             val stream = publishedStreams[streamId]
             if (stream == null) {
                 log.warn("removeLocalTracks: stream $streamId not found")
@@ -545,9 +661,9 @@ class PeerConnectionManager(
             }
 
             for (track in stream.audioTracks) {
-                val matchingSenders = pc.senders.filter { it.track()?.id() == track.id() }
+                val matchingSenders = pc?.senders?.filter { it.track()?.id() == track.id() } ?: emptyList()
                 for (sender in matchingSenders) {
-                    pc.removeTrack(sender)
+                    pc?.removeTrack(sender)
                     log.debug("Removed sender for track ${track.id()}")
                 }
                 track.setEnabled(false)
@@ -795,34 +911,17 @@ class PeerConnectionManager(
         publishedAudioSources.clear()
         publishedAudioTracks.clear()
 
-        // 3. Close data channels
-        listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
-            .forEach { dc ->
-                log.debug("Closing data channel: ${dc.label()}")
-                dc.close()
-                dc.dispose()
-            }
-        publishHeartbeatDC = null
-        publishDiagnosticsDC = null
-        subscribeHeartbeatDC = null
-        subscribeDiagnosticsDC = null
+        // 3. Close data channels, then close and dispose peer connections, the retired one included
+        closeDataChannelsAndPeerConnections()
+        retiredSubscribingPC?.close()
+        retiredSubscribingPC?.dispose()
+        retiredSubscribingPC = null
 
-        // 4. Close and dispose peer connections
-        publishingPC?.close()
-        publishingPC?.dispose()
-        subscribingPC?.close()
-        subscribingPC?.dispose()
-        publishingPC = null
-        subscribingPC = null
-
-        // 5. Dispose factory and reset initialization flag so the next
+        // 4. Dispose factory and reset initialization flag so the next
         //    PeerConnectionManager can re-initialize the native WebRTC library
         factory.dispose()
         factoryInitialized = false
 
-        subscribeSdpRevision = 0
-        publishSdpRevision = 0
-        publishIceConnected = false
         log.info("Peer connections cleaned up")
     }
 
@@ -830,12 +929,31 @@ class PeerConnectionManager(
         private val pcType: PeerConnectionType
     ) : PeerConnection.Observer {
 
+        /** The connection this observes; set right after it is created. */
+        @Volatile
+        var pc: PeerConnection? = null
+
+        /**
+         * Whether this connection is still the manager's current one of its type. A connection that
+         * was closed for a recovery, or retired while its replacement is built, must not move the
+         * ICE flags, register data channels or report streams for the new one.
+         */
+        private fun isCurrent(): Boolean {
+            val own = pc ?: return false
+            val current = if (pcType == PeerConnectionType.PUBLISH) publishingPC else subscribingPC
+            return own === current
+        }
+
         override fun onSignalingChange(state: PeerConnection.SignalingState?) {
             log.debug("Signaling state [$pcType]: $state")
         }
 
         override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
             log.debug("ICE connection state [$pcType]: $state")
+            if (!isCurrent()) {
+                log.debug("Ignoring ICE state of a replaced $pcType connection")
+                return
+            }
 
             if (pcType == PeerConnectionType.PUBLISH) {
                 if (state == PeerConnection.IceConnectionState.CONNECTED ||
@@ -843,7 +961,10 @@ class PeerConnectionManager(
                 ) {
                     publishIceConnected = true
                 }
+                state?.let { onPublishingIceConnectionStateChange?.invoke(it) }
             } else if (pcType == PeerConnectionType.SUBSCRIBE) {
+                subscribeIceConnected = state == PeerConnection.IceConnectionState.CONNECTED ||
+                    state == PeerConnection.IceConnectionState.COMPLETED
                 state?.let { onSubscribingIceConnectionStateChange?.invoke(it) }
             }
         }
@@ -865,7 +986,9 @@ class PeerConnectionManager(
         }
 
         override fun onAddStream(stream: MediaStream?) {
-            if (stream == null) return
+            if (stream == null || !isCurrent()) {
+                return
+            }
             log.info("Stream added on $pcType PC: ${stream.id} (audio=${stream.audioTracks.size}, video=${stream.videoTracks.size})")
 
             for (track in stream.audioTracks) {
@@ -883,13 +1006,23 @@ class PeerConnectionManager(
         }
 
         override fun onRemoveStream(stream: MediaStream?) {
-            if (stream == null) return
+            if (stream == null || !isCurrent()) {
+                return
+            }
             log.info("Stream removed: ${stream.id}")
             onStreamUnavailable?.invoke(stream.id)
         }
 
         override fun onDataChannel(dataChannel: DataChannel?) {
-            if (dataChannel == null) return
+            if (dataChannel == null) {
+                return
+            }
+            if (!isCurrent()) {
+                // A late channel from a replaced connection is closed, not adopted
+                dataChannel.close()
+                dataChannel.dispose()
+                return
+            }
             log.debug("Data channel opened on $pcType PC: ${dataChannel.label()} (id=${dataChannel.id()})")
 
             dataChannel.registerObserver(DataChannelObserver(dataChannel))
@@ -911,7 +1044,9 @@ class PeerConnectionManager(
         }
 
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-            if (pcType != PeerConnectionType.SUBSCRIBE) return
+            if (pcType != PeerConnectionType.SUBSCRIBE || !isCurrent()) {
+                return
+            }
             val track = receiver?.track() ?: return
             if (track.kind() != MediaStreamTrack.AUDIO_TRACK_KIND) return
 
@@ -919,7 +1054,10 @@ class PeerConnectionManager(
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
             val trackId = track.id()
-            val metadata = subscribedTrackMetadata.remove(trackId)
+            // By stream id first, then by track id; both keys go, so nothing is left behind
+            val byStream = subscribedStreamMetadata.remove(stream.id)
+            val byTrack = subscribedTrackMetadata.remove(trackId)
+            val metadata = byStream ?: byTrack
             if (metadata != null) {
                 log.debug("Passing metadata for stream ${stream.id} from track $trackId")
             }
@@ -948,7 +1086,36 @@ class PeerConnectionManager(
                 val pong = DataChannel.Buffer(ByteBuffer.wrap("PONG".toByteArray(Charsets.UTF_8)), false)
                 dataChannel.send(pong)
                 log.debug("Heartbeat PONG sent")
+                onHeartbeat?.invoke()
             }
         }
     }
+}
+
+/**
+ * Pulls (stream id, mid) for every m-section of a remote description that still carries media to
+ * this side. A rejected section (port 0) or one the far end no longer sends on has no stream left.
+ */
+internal fun parseRemoteStreamRefs(sdp: String): List<SubscribeStreamRef> {
+    val refs = mutableListOf<SubscribeStreamRef>()
+    val sections = sdp.split(Regex("\r?\n(?=m=)")).drop(1)
+    for (section in sections) {
+        val lines = section.lines().map { it.trim() }
+        val mLine = lines.first()
+        if (mLine.split(" ").getOrNull(1) == "0") {
+            continue
+        }
+        if (lines.any { it == "a=inactive" || it == "a=recvonly" }) {
+            continue
+        }
+        val mid = lines.firstOrNull { it.startsWith("a=mid:") }?.removePrefix("a=mid:") ?: continue
+        val streamId = lines.firstOrNull { it.startsWith("a=msid:") }
+            ?.removePrefix("a=msid:")?.split(" ")?.firstOrNull()
+            ?: continue
+        if (streamId == "-") {
+            continue
+        }
+        refs.add(SubscribeStreamRef(streamId = streamId, mid = mid))
+    }
+    return refs
 }

@@ -12,6 +12,8 @@ android {
 
     defaultConfig {
         minSdk = 24
+        // Instrumented tests run real WebRTC natives on an emulator or device; see src/androidTest
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -38,4 +40,11 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("io.mockk:mockk:1.13.8")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.7.3")
+
+    androidTestImplementation("androidx.test:runner:1.5.2")
+    androidTestImplementation("androidx.test:rules:1.5.0")
+    androidTestImplementation("androidx.test.ext:junit:1.1.5")
+    // A WebSocket gateway for the device proof that runs through the real SignalingClient; same
+    // OkHttp version as the main dependency
+    androidTestImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
 }
