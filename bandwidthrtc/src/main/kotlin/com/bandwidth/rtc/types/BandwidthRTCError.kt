@@ -45,7 +45,16 @@ sealed class BandwidthRTCError(message: String) : Exception(message) {
     class InvalidToken : BandwidthRTCError("Invalid or expired endpoint token")
     class ConnectionFailed(detail: String) : BandwidthRTCError("Connection failed: $detail")
     class SignalingError(detail: String) : BandwidthRTCError("Signaling error: $detail")
-    class WebSocketDisconnected : BandwidthRTCError("WebSocket disconnected unexpectedly")
+    /**
+     * The socket ended under a pending request. [closeCode] is internal: the close code when the
+     * socket itself ended (the abnormal-closure code when there was no close frame), null when the
+     * SDK closed it. A connect() that sees a lost connection first, through its pending request,
+     * hands it on with this code to the same decision the socket's close event makes (R-14).
+     */
+    class WebSocketDisconnected internal constructor(internal val closeCode: Int?) :
+        BandwidthRTCError("WebSocket disconnected unexpectedly") {
+        constructor() : this(null)
+    }
     class SdpNegotiationFailed(detail: String) : BandwidthRTCError("SDP negotiation failed: $detail")
     class MediaAccessDenied : BandwidthRTCError("Camera or microphone access denied")
     class AlreadyConnected : BandwidthRTCError("Already connected to BRTC")

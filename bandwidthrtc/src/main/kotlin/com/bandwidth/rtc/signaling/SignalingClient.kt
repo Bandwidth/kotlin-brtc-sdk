@@ -376,10 +376,14 @@ internal class SignalingClient(
      * included. A timed-out request removes itself too (its cancellation handler), and a resume of a
      * cancelled one is ignored. Requests registered while this runs that it does not see are left to
      * their own reply or timeout, never dropped unresumed.
+     *
+     * [closeCode]: the socket's own close code when the socket ended (see [handleDisconnect]), null
+     * when the SDK closed it. The failure carries it, so a caller that sees the loss before the
+     * "close" event is delivered can act on it exactly as that event would.
      */
-    private fun failPendingRequests() {
+    private fun failPendingRequests(closeCode: Int? = null) {
         for (id in pendingRequests.keys.toList()) {
-            pendingRequests.remove(id)?.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
+            pendingRequests.remove(id)?.resumeWithException(BandwidthRTCError.WebSocketDisconnected(closeCode))
         }
     }
 
@@ -442,7 +446,9 @@ internal class SignalingClient(
 
         if (pendingRequests.isNotEmpty()) {
             log.debug("Failing ${pendingRequests.size} pending requests due to disconnect")
-            failPendingRequests()
+            // Each caller is resumed on its own dispatcher and may run before the "close" event
+            // below is delivered: the close code goes with the failure (R-14)
+            failPendingRequests(closeCode)
         }
 
         if (wasConnected) {

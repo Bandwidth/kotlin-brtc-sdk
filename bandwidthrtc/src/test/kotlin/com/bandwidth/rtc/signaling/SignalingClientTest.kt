@@ -980,6 +980,41 @@ class SignalingClientTest {
         }
     }
 
+    /**
+     * R-14: a request pending when the socket itself ends fails with that socket's close code (the
+     * abnormal-closure code when there was no close frame), so its caller can act on the loss as
+     * the "close" event would, whichever of the two it sees first. One the SDK closed carries none.
+     */
+    @Test
+    fun `R-14 a request pending when the socket ends fails with the socket's close code, and one the SDK closed with none`() = runTest {
+        for ((end, expected) in listOf("closed 4409" to 4409, "failure" to 1006, "closeWithoutLeave" to null, "disconnect" to null)) {
+            mockWebSocket = mockk(relaxed = true)
+            capturedListener = AtomicReference(null)
+            every { mockWebSocket.connect(any(), any()) } answers {
+                capturedListener.set(secondArg())
+                secondArg<WebSocketEventListener>().onOpen()
+            }
+            every { mockWebSocket.send(any()) } returns true
+            val c = SignalingClient(webSocketFactory = { mockWebSocket })
+            c.connect(authParams, defaultOptions)
+            val listener = capturedListener.get()!!
+            val pending = async { runCatching { c.answerSdp(sdpAnswer = "answer", peerType = "publish") } }
+            runCurrent()
+
+            when (end) {
+                "closed 4409" -> listener.onClosed(4409, "")
+                "failure" -> listener.onFailure(RuntimeException("connection reset"), null)
+                "closeWithoutLeave" -> c.closeWithoutLeave()
+                else -> c.disconnect()
+            }
+            runCurrent()
+
+            val error = pending.await().exceptionOrNull()
+            assertTrue("$end: $error", error is BandwidthRTCError.WebSocketDisconnected)
+            assertEquals(end, expected, (error as BandwidthRTCError.WebSocketDisconnected).closeCode)
+        }
+    }
+
     @Test
     fun `R-07 websocket failure after connect triggers disconnect`() = runTest {
         client.connect(authParams, defaultOptions)

@@ -596,6 +596,16 @@ class BandwidthRTC(
         try {
             establishSession()
         } catch (e: Exception) {
+            // The socket ended under the request connect() was waiting for. That request fails
+            // before the socket's "close" event is delivered, on another thread, so connect() can
+            // see the loss first. It hands it to the same decision the close event makes, with the
+            // close code the failure carries: whichever of the two comes first decides (a
+            // recovery after the setup reply, a final close for a reserved code, nothing before
+            // the reply), and the other finds the decision made and does nothing (R-14)
+            val closeCode = (e as? BandwidthRTCError.WebSocketDisconnected)?.closeCode
+            if (closeCode != null) {
+                onConnectionLost("socket closed under connect()'s request (code=$closeCode)", closeCode)
+            }
             val loss = takeSetupLoss()
             if (loss == null) {
                 // A partial failure here would otherwise leave `signaling` (and its open

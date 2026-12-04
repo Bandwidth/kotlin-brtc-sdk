@@ -3965,6 +3965,60 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    /**
+     * R-14 (b), the other order: the socket ends after the setup reply, and the request connect()
+     * is waiting for (its first answer) fails before the socket's "close" event is delivered (that
+     * event comes on another thread). Forced here: the request fails, connect() runs, and only
+     * then is the close delivered. The loss is still the session's: recovered, connect() returns
+     * once the session is back, and the late close does nothing more. A reserved code carried by
+     * the failure stays final, as from the close event. Each socket has its own client.
+     */
+    @Test
+    fun `R-14 (b) a loss after the setup reply that connect()'s request sees before the close event is recovered once, and a reserved code stays final`() = runTest {
+        for (code in listOf(1006, 4409)) {
+            val clients = OwnClients(this)
+            val events = recordEvents(clients.brtc)
+            val ownClient = clients.brtc.signalingClientFactory
+            clients.brtc.signalingClientFactory = { id ->
+                ownClient(id).also { client ->
+                    if (clients.made.size == 1) {
+                        coEvery { client.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+                            publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
+                            subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")
+                        )
+                        // The socket ended: the pending answer fails first, with the close code
+                        coEvery { client.answerSdp(any(), any()) } throws BandwidthRTCError.WebSocketDisconnected(code)
+                    }
+                }
+            }
+
+            val connecting = async { runCatching { clients.brtc.connect(authParams) } }
+            runCurrent()
+            // The close event, delivered only now
+            clients.handlers[0]["close"]?.invoke(code.toString())
+            runCurrent()
+            clients.recoverAnswer.complete(Unit)
+            advanceUntilIdle()
+
+            val result = connecting.await()
+            if (code == 1006) {
+                assertTrue("$code: connect() returned: ${result.exceptionOrNull()}", result.isSuccess)
+                assertTrue(clients.brtc.isConnected)
+                assertEquals("$code: one recovery, one attempt", 2, clients.made.size)
+                assertEquals(listOf("reconnecting", "reconnected"), events)
+                clients.brtc.disconnect()
+            } else {
+                val error = result.exceptionOrNull() as? BandwidthRTCError
+                assertTrue("$code: $error", error is BandwidthRTCError.ConnectionFailed)
+                assertTrue(error!!.terminal)
+                assertEquals(BandwidthRTCErrorCode.CONNECTION_CLOSED, error.errorCode)
+                assertFalse(clients.brtc.isConnected)
+                assertEquals("$code: no recovery", 1, clients.made.size)
+                assertEquals(listOf("error"), events)
+            }
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Streams across a recovery
     // -------------------------------------------------------------------------
