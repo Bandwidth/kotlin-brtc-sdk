@@ -16,6 +16,7 @@ import com.bandwidth.rtc.util.LogSink
 import com.bandwidth.rtc.util.Logger
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -3229,6 +3230,140 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.NotConnected)
         coVerify(exactly = 0) { sig.hangupConnection(any(), any()) }
         assertTrue(brtc.isConnected)
+    }
+
+    /**
+     * R-117 (f): publish() waiting across a loss (here for the publish peer's ICE) never writes its
+     * offer on the reconnection's connection: it keeps the signaling client it read when it checked
+     * the session, the loss closed that client without a leave, and a closed client refuses every
+     * request (SignalingClientTest, R-117 (f)). The caller gets NotConnected, whether the wait ends
+     * while the reconnection is still waiting for its recoverSession answer or only after the
+     * session is back. Each socket has its own client, made by the factory, as in the SDK.
+     */
+    @Test
+    fun `R-117 (f) publish() waiting across a loss never sends its offer on the reconnection's connection and fails with NotConnected`() = runTest {
+        for (wait in listOf("ends before the recoverSession answer", "outlasts the reconnection")) {
+            val clients = OwnClients(this)
+            every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+            clients.brtc.connect(authParams)
+            val iceWait = holdNextPublishIceWait()
+            val publishing = async { runCatching { clients.brtc.publish(audio = true) } }
+            runCurrent()
+
+            clients.handlers[0]["close"]?.invoke("1006")
+            runCurrent()
+            assertEquals(wait, 2, clients.made.size)
+            if (wait == "outlasts the reconnection") {
+                clients.recoverAnswer.complete(Unit)
+                advanceUntilIdle()
+                assertTrue(wait, clients.brtc.isConnected)
+            }
+            iceWait.complete(Unit)
+            runCurrent()
+
+            val error = publishing.await().exceptionOrNull()
+            assertTrue("$wait: $error", error is BandwidthRTCError.NotConnected)
+            coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+            clients.recoverAnswer.complete(Unit)
+            advanceUntilIdle()
+            assertTrue(wait, clients.brtc.isConnected)
+            coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+            clients.brtc.disconnect()
+        }
+    }
+
+    /**
+     * R-117 (f) for unpublish(): one waiting across a loss never writes its offer on the
+     * reconnection's connection. The stream is released locally before the wait, and the refused
+     * request reaches the caller as unpublish()'s PublishFailed, which carries NotConnected's message.
+     */
+    @Test
+    fun `R-117 (f) unpublish() waiting across a loss never sends its offer on the reconnection's connection`() = runTest {
+        for (wait in listOf("ends before the recoverSession answer", "outlasts the reconnection")) {
+            val clients = OwnClients(this)
+            every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+            clients.brtc.connect(authParams)
+            val stream = clients.brtc.publish(audio = true)
+            val iceWait = holdNextPublishIceWait()
+            val unpublishing = async { runCatching { clients.brtc.unpublish(stream) } }
+            runCurrent()
+
+            clients.handlers[0]["close"]?.invoke("1006")
+            runCurrent()
+            assertEquals(wait, 2, clients.made.size)
+            if (wait == "outlasts the reconnection") {
+                clients.recoverAnswer.complete(Unit)
+                advanceUntilIdle()
+                assertTrue(wait, clients.brtc.isConnected)
+            }
+            iceWait.complete(Unit)
+            runCurrent()
+
+            val error = unpublishing.await().exceptionOrNull()
+            assertTrue("$wait: $error", error is BandwidthRTCError.PublishFailed)
+            assertTrue("$wait: ${error?.message}", error?.message?.contains(BandwidthRTCError.NotConnected().message!!) == true)
+            coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+            clients.recoverAnswer.complete(Unit)
+            advanceUntilIdle()
+            assertTrue(wait, clients.brtc.isConnected)
+            coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+            clients.brtc.disconnect()
+        }
+    }
+
+    /** Holds the next wait for the publish peer's ICE until the returned deferred completes. */
+    private fun holdNextPublishIceWait(): CompletableDeferred<Unit> {
+        val released = CompletableDeferred<Unit>()
+        var armed = true
+        coEvery { pcm.waitForPublishIceConnected() } coAnswers {
+            if (armed) {
+                armed = false
+                released.await()
+            }
+        }
+        return released
+    }
+
+    /**
+     * An instance whose every signaling client, the connect's and each recovery attempt's, is a
+     * client of its own made by the factory, as in the SDK (an injected client is reused across
+     * attempts instead). A client closed without a leave refuses every request with NotConnected,
+     * as SignalingClient does; a reconnection's recoverSession is answered once [recoverAnswer]
+     * completes.
+     */
+    private inner class OwnClients(scope: TestScope) {
+        val made = mutableListOf<SignalingClientInterface>()
+        val handlers = mutableListOf<MutableMap<String, (String) -> Unit>>()
+        val recoverAnswer = CompletableDeferred<Unit>()
+        val brtc = BandwidthRTC(context = context, signaling = null, peerConnectionManager = pcm, scope = scope).also {
+            it.callStatsTraceIntervalMs = 0
+            it.inCallStatsTraceIntervalMs = 0
+            it.networkMonitor = network
+            it.clock = { scope.testScheduler.currentTime + suspendedMs }
+            it.signalingClientFactory = { _ -> newClient() }
+        }
+
+        private fun newClient(): SignalingClientInterface {
+            val own = mutableMapOf<String, (String) -> Unit>()
+            var closed = false
+            val client = mockk<SignalingClientInterface>(relaxed = true)
+            every { client.onEvent(any(), any()) } answers { own[firstArg()] = secondArg() }
+            every { client.closeWithoutLeave() } answers { closed = true }
+            coEvery { client.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
+            coEvery { client.recoverSession(any()) } coAnswers {
+                recoverAnswer.await()
+                recovered
+            }
+            coEvery { client.offerSdp(any(), any()) } answers {
+                if (closed) {
+                    throw BandwidthRTCError.NotConnected()
+                }
+                OfferSdpResult("answer")
+            }
+            made.add(client)
+            handlers.add(own)
+            return client
+        }
     }
 
     /** R-126 (unit level; the device test asserts the platform's state): a recovery leaves the audio device alone. */

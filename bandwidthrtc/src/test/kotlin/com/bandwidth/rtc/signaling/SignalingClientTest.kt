@@ -909,6 +909,24 @@ class SignalingClientTest {
         assertEquals(1, sent.count { it.contains("requestOutboundConnection") })
     }
 
+    /**
+     * R-117 (f): a client the SDK closed without a leave (a lost connection) refuses every later
+     * request: an app action that read this client before the loss and sends after it gets
+     * NotConnected, and nothing is written, on this socket or any other.
+     */
+    @Test
+    fun `R-117 (f) a request on a client closed without a leave throws NotConnected and is not written`() = runTest {
+        val sent = mutableListOf<String>()
+        every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
+        client.connect(authParams, defaultOptions)
+        client.closeWithoutLeave()
+
+        val result = runCatching { client.offerSdp(sdpOffer = "offer", peerType = "publish") }
+
+        assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.NotConnected)
+        assertEquals(0, sent.count { it.contains("offerSdp") })
+    }
+
     @Test
     fun `R-07 websocket failure after connect triggers disconnect`() = runTest {
         client.connect(authParams, defaultOptions)
