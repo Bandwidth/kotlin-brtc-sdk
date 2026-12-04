@@ -57,7 +57,7 @@ class BandwidthRTCInCallStatsTraceTest {
             peerConnectionManager = mockPCManager,
             scope = CoroutineScope(StandardTestDispatcher(scheduler))
         )
-        every { mockSignaling.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
         // A gateway that recovers the session with no call to bring back (R-105): this suite is
         // not about recovery outcomes, and without this the relaxed mock refuses every attempt

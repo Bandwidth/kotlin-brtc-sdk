@@ -1,6 +1,8 @@
 package com.bandwidth.rtc
 
+import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
+import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
 import org.webrtc.AudioTrack
@@ -36,4 +38,30 @@ internal fun PeerConnectionManagerInterface.stubStreamContainers(): MutableMap<S
         mockMediaStream(id).also { containers[id] = it }
     }
     return containers
+}
+
+/**
+ * connect() completes at the gateway's first ready (R-136). Makes this mocked client keep every
+ * handler the SDK registers in [handlers] and send ready, as the gateway does, when the SDK opens a
+ * session's first socket (a recovery socket's connect() carries an attempt number and gets none).
+ * [onRegister] and [onConnect] let a test record those calls; [enabled] lets a test about ready
+ * itself send it instead. Returns [handlers].
+ */
+internal fun SignalingClientInterface.sendsReadyOnConnect(
+    handlers: MutableMap<String, (String) -> Unit> = mutableMapOf(),
+    onRegister: (String) -> Unit = {},
+    onConnect: () -> Unit = {},
+    enabled: () -> Boolean = { true }
+): MutableMap<String, (String) -> Unit> {
+    every { onEvent(any(), any()) } answers {
+        onRegister(firstArg())
+        handlers[firstArg()] = secondArg()
+    }
+    coEvery { connect(any(), any(), null) } answers {
+        onConnect()
+        if (enabled()) {
+            handlers["ready"]?.invoke("{}")
+        }
+    }
+    return handlers
 }

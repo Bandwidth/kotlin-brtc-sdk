@@ -135,13 +135,17 @@ than 4401/4409, a socket that died or errored with no close frame, a ping with n
 heartbeat for `RtcOptions.heartbeatTimeoutMs` after the first one, a peer connection that failed, or
 a new default network becoming available) starts a recovery instead of ending the session:
 
+- `connect()` returns once the gateway's first `ready` has arrived, after `onReady`, as in the
+  JavaScript SDK. That is later than in earlier releases, which returned when the setup request was
+  answered. The session is up from that answer: `isConnected` reads true and actions work while
+  `connect()` waits for the `ready`, with no time limit. `disconnect()` before `connect()` has
+  returned makes it throw `NotConnected`.
 - Inside `connect()`: a loss before the gateway's reply to the setup request fails `connect()` once,
-  with no recovery. A loss after that reply, while `connect()` finishes setting the session up, is
-  a recovery like any other: `connect()` returns once it has completed and throws if it fails (the
-  same error the app gets in `onError`). A close with 4401 or 4409 there ends the session at once:
-  one terminal `onError`, and `connect()` throws that error. As built now, the app gets
-  `onReconnecting`, and `onReconnected` once the recovery completes, while `connect()` is still
-  waiting for that recovery.
+  with no recovery. A loss after that reply and before the `ready` is a recovery like any other:
+  `connect()` returns once it has completed and throws if it fails (the same error the app gets in
+  `onError`). A close with 4401 or 4409 there ends the session at once: one terminal `onError`, and
+  `connect()` throws that error. The app gets `onReconnecting`, and `onReconnected` once the
+  recovery completes, while `connect()` is still waiting for that recovery.
 
 - One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
   as the first request. N counts every recovery connect of the session and never restarts within
@@ -221,7 +225,7 @@ the terminal `onError`, do not wait on it; `disconnect()` never does.
 
 | Method | Description |
 |---|---|
-| `suspend connect(authParams, options?)` | Opens WebSocket, negotiates dual peer connections |
+| `suspend connect(authParams, options?)` | Opens WebSocket, negotiates dual peer connections; returns at the gateway's first `ready` |
 | `suspend disconnect()` | Tears down all connections and releases resources |
 | `suspend publish(audio, alias?)` | Publishes mic audio; returns the local `RtcStream` |
 | `suspend unpublish(stream)` | Removes tracks and renegotiates |

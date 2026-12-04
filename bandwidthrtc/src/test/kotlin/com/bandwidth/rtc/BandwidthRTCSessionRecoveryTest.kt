@@ -69,6 +69,13 @@ class BandwidthRTCSessionRecoveryTest {
     private val streamUnavailableSlot = slot<(String) -> Unit>()
     private val network = FakeNetworkMonitor()
 
+    /**
+     * connect() completes at the gateway's first ready (R-136). The mocked clients send it as the
+     * gateway does, when connect() opens the session's first socket (not a recovery socket). Tests
+     * about ready itself turn this off and send it themselves.
+     */
+    private var autoReady = true
+
     private val recovered = RecoverSessionResult(
         endpointId = "ep-1",
         publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
@@ -82,7 +89,7 @@ class BandwidthRTCSessionRecoveryTest {
         sig = mockk(relaxed = true)
         pcm = mockk(relaxed = true)
         pcm.stubStreamContainers()
-        every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        sig.sendsReadyOnConnect(handlers) { autoReady }
         coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
         coEvery { sig.offerSdp(any(), any()) } returns OfferSdpResult("answer")
         coEvery { sig.recoverSession(any()) } returns recovered
@@ -126,7 +133,7 @@ class BandwidthRTCSessionRecoveryTest {
             val s = mockk<SignalingClientInterface>(relaxed = true)
             val p = mockk<PeerConnectionManagerInterface>(relaxed = true)
             val h = mutableMapOf<String, (String) -> Unit>()
-            every { s.onEvent(any(), any()) } answers { h[firstArg()] = secondArg() }
+            s.sendsReadyOnConnect(h)
             coEvery { s.recoverSession(any()) } returns recovered
             val b = BandwidthRTC(context = ctx, signaling = s, peerConnectionManager = p, scope = this)
             b.callStatsTraceIntervalMs = 0
@@ -175,7 +182,7 @@ class BandwidthRTCSessionRecoveryTest {
             val s = mockk<SignalingClientInterface>(relaxed = true)
             val p = mockk<PeerConnectionManagerInterface>(relaxed = true)
             val h = mutableMapOf<String, (String) -> Unit>()
-            every { s.onEvent(any(), any()) } answers { h[firstArg()] = secondArg() }
+            s.sendsReadyOnConnect(h)
             val b = BandwidthRTC(context = ctx, signaling = s, peerConnectionManager = p, scope = this)
             b.callStatsTraceIntervalMs = 0
             b.networkMonitor = FakeNetworkMonitor()
@@ -503,11 +510,10 @@ class BandwidthRTCSessionRecoveryTest {
         val events = mutableListOf<String>()
         brtc.onStreamUnavailable = { events.add("unavailable $it") }
         brtc.onError = { events.add("error") }
-        brtc.connect(authParams, RtcOptions(autoAccept = false))
         var ready = 0
         brtc.onReady = { ready++ }
-        // The first connect's own ready: the session's one onReady (R-113)
-        handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+        // connect() returns at the first connect's own ready: the session's one onReady (R-113, R-136)
+        brtc.connect(authParams, RtcOptions(autoAccept = false))
         brtc.publish(audio = true)
         streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
         // The JSON-RPC reply to an unknown method, from a gateway without recoverSession
@@ -993,6 +999,8 @@ class BandwidthRTCSessionRecoveryTest {
         for (point in listOf("a pause", "a socket opening", "the recoverSession reply", "the rebuild")) {
             clearMocks(sig, pcm, answers = false, recordedCalls = true)
             coEvery { sig.connect(any(), any(), any()) } returns Unit
+            // The session's first socket still gets the gateway's ready (R-136)
+            sig.sendsReadyOnConnect(handlers) { autoReady }
             coEvery { sig.recoverSession(any()) } returns recovered
             coEvery { pcm.waitForIceConnected() } returns Unit
             every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
@@ -1148,6 +1156,8 @@ class BandwidthRTCSessionRecoveryTest {
         for (case in listOf("in a pause", "while an attempt's socket opens", "while an attempt awaits its reply")) {
             clearMocks(sig, pcm, answers = false, recordedCalls = true)
             coEvery { sig.connect(any(), any(), any()) } returns Unit
+            // The session's first socket still gets the gateway's ready (R-136)
+            sig.sendsReadyOnConnect(handlers) { autoReady }
             coEvery { sig.recoverSession(any()) } returns recovered
             val ids = mutableListOf<String>()
             val brtc = buildBrtcRecordingIds(this, ids)
@@ -1171,6 +1181,8 @@ class BandwidthRTCSessionRecoveryTest {
             runCurrent()
             clearMocks(sig, answers = false, recordedCalls = true)
             coEvery { sig.connect(any(), any(), any()) } returns Unit
+            // The session's first socket still gets the gateway's ready (R-136)
+            sig.sendsReadyOnConnect(handlers) { autoReady }
             coEvery { sig.recoverSession(any()) } returns recovered
             var ready = 0
             brtc.onReady = { ready++ }
@@ -1394,6 +1406,8 @@ class BandwidthRTCSessionRecoveryTest {
         for (case in listOf("a leave on a later attempt", "the window ends", "ready and offer before the leave", "4401", "4409")) {
             clearMocks(sig, pcm, answers = false, recordedCalls = true)
             coEvery { sig.connect(any(), any(), any()) } returns Unit
+            // The session's first socket still gets the gateway's ready (R-136)
+            sig.sendsReadyOnConnect(handlers) { autoReady }
             coEvery { sig.recoverSession(any()) } returns recovered
             every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
             val brtc = buildBrtc(this)
@@ -1437,7 +1451,8 @@ class BandwidthRTCSessionRecoveryTest {
             brtc.disconnect()
             advanceUntilIdle()
 
-            assertEquals("$case: before", listOf("available", "available"), before)
+            // connect() returned at the first connect's own ready (R-136)
+            assertEquals("$case: before", listOf("ready", "available", "available"), before)
             assertEquals("$case: nothing after disconnect() returned", before, events)
             assertFalse(case, brtc.isConnected)
             when (case) {
@@ -1689,12 +1704,15 @@ class BandwidthRTCSessionRecoveryTest {
      */
     @Test
     fun `R-113 (b) a session whose first connection is lost before ready gets onReady once, from the recovery connection`() = runTest {
+        autoReady = false
         val brtc = buildBrtc(this)
         val received = mutableListOf<ReadyMetadata>()
         brtc.onReady = { received.add(it) }
-        brtc.connect(authParams)
-        // No ready on the first connection: it is lost first. The gateway sends ready on the
-        // recovery connection once the rebuilt peers connect.
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        runCurrent()
+        // No ready on the first connection: it is lost first, while connect() waits for it
+        // (R-136 (b)). The gateway sends ready on the recovery connection once the rebuilt peers
+        // connect.
         coEvery { pcm.waitForIceConnected() } coAnswers {
             handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
         }
@@ -1702,6 +1720,7 @@ class BandwidthRTCSessionRecoveryTest {
         handlers["close"]?.invoke("1006")
         advanceUntilIdle()
 
+        assertTrue(connecting.await().isSuccess)
         assertTrue(brtc.isConnected)
         assertEquals("onReady once, from the recovery connection", 1, received.size)
         assertEquals("ep-1", received.single().endpointId)
@@ -2182,6 +2201,8 @@ class BandwidthRTCSessionRecoveryTest {
 
         // (e) The new session's first connect fires neither; a loss of it gives one onReconnecting
         coEvery { sig.connect(any(), any(), any()) } returns Unit
+        // The session's first socket still gets the gateway's ready (R-136)
+        sig.sendsReadyOnConnect(handlers) { autoReady }
         brtc.connect(authParams)
         advanceUntilIdle()
         assertEquals(listOf("reconnecting"), events)
@@ -2999,6 +3020,8 @@ class BandwidthRTCSessionRecoveryTest {
         }
         // The recovery has ended: a new session starts without waiting on it
         coEvery { sig.connect(any(), any(), any()) } returns Unit
+        // The session's first socket still gets the gateway's ready (R-136)
+        sig.sendsReadyOnConnect(handlers) { autoReady }
         brtc.connect(authParams)
         assertTrue(brtc.isConnected)
     }
@@ -3457,7 +3480,7 @@ class BandwidthRTCSessionRecoveryTest {
             val own = mutableMapOf<String, (String) -> Unit>()
             var closed = false
             val client = mockk<SignalingClientInterface>(relaxed = true)
-            every { client.onEvent(any(), any()) } answers { own[firstArg()] = secondArg() }
+            client.sendsReadyOnConnect(own) { autoReady }
             every { client.closeWithoutLeave() } answers { closed = true }
             coEvery { client.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
             coEvery { client.recoverSession(any()) } coAnswers {
@@ -3568,6 +3591,8 @@ class BandwidthRTCSessionRecoveryTest {
         for (point in listOf("a pause", "the rebuild")) {
             clearMocks(sig, pcm, answers = false, recordedCalls = true)
             coEvery { sig.connect(any(), any(), any()) } returns Unit
+            // The session's first socket still gets the gateway's ready (R-136)
+            sig.sendsReadyOnConnect(handlers) { autoReady }
             coEvery { pcm.waitForIceConnected() } returns Unit
             val mixing = mockk<MixingAudioDevice>(relaxed = true)
             val brtc = buildBrtc(this)
@@ -4017,6 +4042,218 @@ class BandwidthRTCSessionRecoveryTest {
                 assertEquals(listOf("error"), events)
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // R-136: connect() completes at the gateway's first ready
+    // -------------------------------------------------------------------------
+
+    /** R-136 (a): with no loss, connect() returns once the gateway's first ready has arrived, after onReady. */
+    @Test
+    fun `R-136 (a) connect() completes at the gateway's first ready, not when the setup is answered`() = runTest {
+        autoReady = false
+        val brtc = buildBrtc(this)
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        brtc.onReady = { events.add("ready ${it.endpointId}") }
+
+        val connecting = async {
+            brtc.connect(authParams)
+            events.add("connect() returned")
+        }
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.setMediaPreferences(any()) }
+        assertFalse("connect() waits for the gateway's ready after the setup is answered", connecting.isCompleted)
+        // Up from the setup answer: actions work while connect() waits (R-136 (e))
+        assertTrue(brtc.isConnected)
+
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1"}""")
+        advanceUntilIdle()
+
+        assertTrue("connect() returned at the ready", connecting.isCompleted)
+        connecting.await()
+        assertEquals(listOf("ready ep-1", "connect() returned"), events)
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    /**
+     * R-136 (b): the connection is lost after the setup reply and before the gateway's ready. The
+     * loss is recovered inside connect(): the app gets onReconnecting and onReconnected, and
+     * connect() returns once the recovery has completed, not before.
+     */
+    @Test
+    fun `R-136 (b) a loss after the setup reply and before ready is recovered inside connect(), which returns once the recovery has completed`() = runTest {
+        autoReady = false
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        val recoverAnswer = CompletableDeferred<Unit>()
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            recoverAnswer.await()
+            recovered
+        }
+
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        advanceUntilIdle()
+        assertFalse("connect() waits for the gateway's ready", connecting.isCompleted)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        assertFalse("connect() waits for the recovery", connecting.isCompleted)
+        assertEquals(listOf("reconnecting"), events)
+
+        recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+
+        val result = connecting.await()
+        assertTrue("connect() returned: ${result.exceptionOrNull()}", result.isSuccess)
+        assertTrue(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "reconnected"), events)
+        coVerify(exactly = 1) { sig.connect(any(), any(), 1) }
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        brtc.disconnect()
+    }
+
+    /**
+     * R-136: the app's coroutine is cancelled while connect() waits for the gateway's ready. The
+     * session it set up stays, and a loss after that, or one connect() had already been handed, is
+     * recovered as in a connected session: never left waiting for a connect() that is gone.
+     */
+    @Test
+    fun `R-136 a connect() cancelled while it waits for ready leaves a session whose loss is recovered`() = runTest {
+        for (lossFirst in listOf(false, true)) {
+            autoReady = false
+            val brtc = buildBrtc(this)
+            val events = recordEvents(brtc)
+            val connecting = launch { brtc.connect(authParams) }
+            advanceUntilIdle()
+            if (lossFirst) {
+                // Lost while connect() still waits: handed to it, and it is cancelled before it
+                // resumes
+                handlers["close"]?.invoke("1006")
+            }
+            connecting.cancel()
+            advanceUntilIdle()
+            if (!lossFirst) {
+                handlers["close"]?.invoke("1006")
+                advanceUntilIdle()
+            }
+
+            assertTrue("lossFirst=$lossFirst: the session recovered", brtc.isConnected)
+            assertEquals("lossFirst=$lossFirst", listOf("reconnecting", "reconnected"), events)
+            brtc.disconnect()
+        }
+    }
+
+    /** R-136 (c): the recovery started while connect() waited for ready ends for good: connect() throws the terminal error the app gets. */
+    @Test
+    fun `R-136 (c) a loss before ready whose recovery ends for good makes connect() throw the terminal error`() = runTest {
+        autoReady = false
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        var reported: Throwable? = null
+        brtc.onError = {
+            events.add("error")
+            reported = it
+        }
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+
+        val connecting = async { runCatching { brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000)) } }
+        advanceUntilIdle()
+        assertFalse("connect() waits for the gateway's ready", connecting.isCompleted)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        val result = connecting.await()
+        assertTrue(result.isFailure)
+        assertNotNull(reported)
+        assertSame("connect() throws the error the app was given", reported, result.exceptionOrNull())
+        assertTrue((reported as BandwidthRTCError).terminal)
+        assertFalse(brtc.isConnected)
+        assertEquals(listOf("reconnecting", "error"), events)
+    }
+
+    /**
+     * R-136 (d): a loss before the setup reply is unchanged: connect() fails with no recovery.
+     * Unchanged behaviour, so this passes on the code before R-136 too.
+     */
+    @Test
+    fun `R-136 (d) a loss before the setup reply still fails connect() with no recovery`() = runTest {
+        autoReady = false
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        coEvery { sig.setMediaPreferences(any()) } coAnswers {
+            handlers["close"]?.invoke("1006")
+            throw BandwidthRTCError.WebSocketDisconnected()
+        }
+
+        val result = runCatching { brtc.connect(authParams) }
+        advanceUntilIdle()
+
+        assertTrue(result.exceptionOrNull() is BandwidthRTCError.WebSocketDisconnected)
+        assertFalse(brtc.isConnected)
+        coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
+        assertEquals(emptyList<String>(), events)
+    }
+
+    /**
+     * R-136 (e): as in the JavaScript SDK, the session is up from the setup answer: an action the
+     * app makes while connect() waits for ready goes out at once, and connect() still returns at
+     * the ready.
+     */
+    @Test
+    fun `R-136 (e) a publish() made while connect() waits for ready is sent at once, and connect() still returns at the ready`() = runTest {
+        autoReady = false
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+
+        val connecting = async { brtc.connect(authParams) }
+        advanceUntilIdle()
+        assertFalse("connect() waits for the gateway's ready", connecting.isCompleted)
+
+        val stream = brtc.publish(audio = true)
+
+        assertEquals("local-1", stream.streamId)
+        coVerify(exactly = 1) { sig.offerSdp(any(), "publish") }
+        assertFalse("connect() still waits for the ready", connecting.isCompleted)
+
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1"}""")
+        advanceUntilIdle()
+
+        assertTrue(connecting.isCompleted)
+        connecting.await()
+        brtc.disconnect()
+    }
+
+    /**
+     * R-136 (g): disconnect() while connect() waits for ready. connect() fails with NotConnected
+     * (the JavaScript SDK's promise never settles there; this one does), the session ends with its
+     * leave, and a late ready is not forwarded.
+     */
+    @Test
+    fun `R-136 (g) disconnect() while connect() waits for ready makes connect() fail with NotConnected`() = runTest {
+        autoReady = false
+        val brtc = buildBrtc(this)
+        var readyCount = 0
+        brtc.onReady = { readyCount++ }
+
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        advanceUntilIdle()
+        assertFalse("connect() waits for the gateway's ready", connecting.isCompleted)
+
+        brtc.disconnect()
+        advanceUntilIdle()
+
+        assertTrue("connect() settled at the disconnect()", connecting.isCompleted)
+        val error = connecting.await().exceptionOrNull()
+        assertTrue("NotConnected, got $error", error is BandwidthRTCError.NotConnected)
+        assertFalse(brtc.isConnected)
+        coVerify(exactly = 1) { sig.disconnect() }
+
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1"}""")
+        advanceUntilIdle()
+        assertEquals("no onReady after disconnect()", 0, readyCount)
     }
 
     /**
@@ -5603,6 +5840,8 @@ class BandwidthRTCSessionRecoveryTest {
             handlers["ready"]?.invoke("""{"endpointId":"endpoint-1","deviceId":"device-1"}""")
             SetMediaPreferencesResult()
         }
+        // The ready is the one this test sends
+        autoReady = false
         val first = buildBrtc(this)
         var ready = 0
         first.onReady = { ready++ }
@@ -5615,6 +5854,7 @@ class BandwidthRTCSessionRecoveryTest {
 
         // The gateway's ready arriving after disconnect() on a session that was up
         coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
+        autoReady = true
         val second = buildBrtc(this)
         second.connect(authParams)
         advanceUntilIdle()

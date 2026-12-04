@@ -36,6 +36,8 @@ class BandwidthRTCCallStatsTraceTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         scheduler = TestCoroutineScheduler()
         brtc = BandwidthRTC(
             context = mockk<Context>(relaxed = true),

@@ -77,11 +77,15 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.logging.Level
 
 private const val TAG = "BRTC-PROOF"
 private const val CALL_STREAM_ID = "call-1"
+
+/** What the gateway's ready carries for the test session. */
+private const val READY_PARAMS = """{"endpointId":"endpoint-1","deviceId":"device-1"}"""
 
 /**
  * End-to-end device proof of session recovery (checks P-a..P-d).
@@ -1290,6 +1294,10 @@ class RecoveryDeviceProofInstrumentedTest {
             /** Counted down once the server side of this socket has closed or failed. */
             val closed = CountDownLatch(1)
 
+            /** Whether the gateway's ready went out on this socket: once, after its first setup. */
+            @Volatile
+            var readySent = false
+
             fun record(method: String) {
                 received.add(method)
             }
@@ -1385,6 +1393,8 @@ class RecoveryDeviceProofInstrumentedTest {
             // A notification (leave, deviceDiagnostics) gets no reply
             val id = message.id ?: return
             val params = message.params ?: JsonObject(emptyMap())
+            // The gateway's ready, sent once a first setup is answered: connect() returns at it (R-136)
+            var sendReady = false
             val reply = try {
                 val result: JsonElement = runBlocking {
                     when (method) {
@@ -1399,6 +1409,8 @@ class RecoveryDeviceProofInstrumentedTest {
                         "answerSdp" -> {
                             val answer = json.decodeFromJsonElement(AnswerSdpParams.serializer(), params)
                             gateway.answerSdp(answer.sdpAnswer, answer.peerType)
+                            sendReady = answer.peerType == "subscribe" && !socket.readySent &&
+                                "setMediaPreferences" in socket.methods()
                             JsonObject(emptyMap())
                         }
                         "offerSdp" -> {
@@ -1425,6 +1437,10 @@ class RecoveryDeviceProofInstrumentedTest {
                 }
             }
             webSocket.send(reply.toString())
+            if (sendReady) {
+                socket.readySent = true
+                webSocket.send("""{"jsonrpc":"2.0","method":"ready","params":$READY_PARAMS}""")
+            }
         }
     }
 
@@ -1434,6 +1450,13 @@ class RecoveryDeviceProofInstrumentedTest {
 
     private class FakeGateway(private val factory: PeerConnectionFactory) : SignalingClientInterface {
         private val handlers = ConcurrentHashMap<String, (String) -> Unit>()
+
+        /**
+         * The gateway sends ready once a first setup is answered, and connect() returns at it
+         * (R-136). Set by setMediaPreferences, sent after the subscribe answer; a recovery's
+         * setup gets none here.
+         */
+        private val readyOwed = AtomicBoolean(false)
         private val calls = Collections.synchronizedList(mutableListOf<String>())
         private val lossIndex = AtomicInteger(-1)
         val recoverParams: MutableList<RecoverSessionParams> = Collections.synchronizedList(mutableListOf())
@@ -1642,6 +1665,7 @@ class RecoveryDeviceProofInstrumentedTest {
 
         override suspend fun setMediaPreferences(autoAccept: Boolean): SetMediaPreferencesResult {
             calls.add("setMediaPreferences")
+            readyOwed.set(true)
             val (publishOffer, subscribeOffer) = buildPeers(recovery = false)
             return SetMediaPreferencesResult(
                 endpointId = "endpoint-1",
@@ -1670,6 +1694,11 @@ class RecoveryDeviceProofInstrumentedTest {
                 }
             } ?: error("no gateway $peerType peer")
             setDescription(pc, SessionDescription(SessionDescription.Type.ANSWER, sdpAnswer), local = false)
+            // Over the in-process interface the ready goes to the SDK's handler here; over
+            // WebSocketGateway there is none here, and that gateway sends it on the socket
+            if (peerType == "subscribe" && readyOwed.getAndSet(false)) {
+                handlers["ready"]?.invoke(READY_PARAMS)
+            }
         }
 
         override suspend fun requestOutboundConnection(id: String, type: EndpointType): OutboundConnectionResult =

@@ -223,6 +223,13 @@ class BandwidthRTC(
 
         /** Set by the one onReady this session gets (R-108, R-113). */
         val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * What the session's connect() waits for once the setup is answered (R-136): the gateway's
+         * first ready, a connection lost before it (connect() then settles with what that loss
+         * started), or disconnect(). There is no time limit, as in the JavaScript SDK.
+         */
+        val connectSettles = CompletableDeferred<Unit>()
     }
 
     @Volatile
@@ -230,8 +237,9 @@ class BandwidthRTC(
 
     /**
      * Whether the gateway has replied to this connect()'s setMediaPreferences. From then on a
-     * connection lost inside connect() is the session's, not connect()'s own failure (R-14).
-     * Guarded by [lifecycleLock].
+     * connection lost inside connect() is the session's, not connect()'s own failure (R-14). Stays
+     * set while connect() waits for the gateway's ready, until connect() stops setting the session
+     * up (R-136). Guarded by [lifecycleLock].
      */
     private var setupReplyReceived = false
 
@@ -537,10 +545,17 @@ class BandwidthRTC(
      * the session is back by recovery, and throws the terminal error
      * if the session ends instead. [authParams] and [options] are then not used.
      *
+     * This call returns once the gateway's first ready has arrived, after [onReady], not when the
+     * setup is answered. The session is up from the setup answer, so [isConnected] is true and
+     * actions work while it waits. There is no time limit on that wait, as in the JavaScript SDK
+     * (R-136).
+     *
      * A connection lost before the gateway replies to the setup request fails this call, with no
-     * recovery. One lost after that reply, while this call finishes setting the session up, starts
-     * a recovery: this call returns once it has completed and throws if it fails. A close with 4401
-     * or 4409 there ends the session (one terminal [onError]) and this call throws that error (R-14).
+     * recovery. One lost after that reply and before the ready starts a recovery: this call returns
+     * once it has completed and throws if it fails. A close with 4401 or 4409 there ends the
+     * session (one terminal [onError]) and this call throws that error (R-14, R-136).
+     *
+     * [disconnect] before this call has returned makes it throw [BandwidthRTCError.NotConnected].
      */
     suspend fun connect(authParams: RtcAuthParams, options: RtcOptions? = null) {
         Logger.info("BandwidthRTC connect() called")
@@ -559,7 +574,8 @@ class BandwidthRTC(
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
         // A new session of the application's: what is still said about an earlier one it left
         // stays unsaid, whatever this one does
-        appSession = AppSession()
+        val session = AppSession()
+        appSession = session
 
         // A recovery the application already asked to leave may still be running in the
         // background - stop and wait for it before starting a new session, or its attempt could
@@ -622,15 +638,51 @@ class BandwidthRTC(
             settleWithSetupLoss(loss)
             return
         }
+        // The session is up from the setup answer; connect() returns at the gateway's first ready,
+        // as in the JavaScript SDK. A connection lost before it is recovered here, and
+        // disconnect() ends the wait (R-136)
+        if (!session.connectSettles.isCompleted) {
+            Logger.info("Session set up - waiting for the gateway's ready")
+        }
+        try {
+            session.connectSettles.await()
+        } catch (e: CancellationException) {
+            // The caller's coroutine was cancelled while this call waited for the ready. The
+            // session it set up stays, as a connected one: a loss already handed to this call goes
+            // on without it (the recovery would otherwise wait for good to be handed over), and
+            // the network is followed as after a connect() that returned
+            val loss = takeSetupLoss()
+            val terminalError = loss?.terminalError
+            if (terminalError != null) {
+                endSession(terminalError, BandwidthRTCErrorCode.CONNECTION_CLOSED, loss.session)
+            } else if (loss != null) {
+                loss.recovery?.handOver?.complete(Unit)
+                hasActiveCall = true
+                startNetworkMonitor()
+            } else if (!session.left) {
+                startNetworkMonitor()
+            }
+            throw e
+        }
         val loss = takeSetupLoss()
         if (loss != null) {
             settleWithSetupLoss(loss)
             return
         }
+        if (session.left) {
+            // disconnect() came before this call returned: the session it set up is gone
+            Logger.info("connect() ends: disconnect() was called before the session was ready")
+            throw BandwidthRTCError.NotConnected()
+        }
         startNetworkMonitor()
     }
 
+    /**
+     * connect() has stopped setting the session up: a connection lost from now on is a connected
+     * session's (R-14, R-136). Returns what a loss before this started, if anything.
+     */
     private fun takeSetupLoss(): SetupLoss? = synchronized(lifecycleLock) {
+        setupReplyReceived = false
         setupLoss.also { setupLoss = null }
     }
 
@@ -785,8 +837,10 @@ class BandwidthRTC(
 
         val leaving = synchronized(lifecycleLock) {
             if (sessionState.value == SessionState.CONNECTING) {
+                // Up from here, while connect() waits for the gateway's ready. setupReplyReceived
+                // stays set until connect() returns: a connection lost meanwhile is handed to
+                // connect() (R-136)
                 sessionState.value = SessionState.CONNECTED
-                setupReplyReceived = false
                 false
             } else if (setupLoss != null) {
                 // The connection was lost after the setup reply: connect() hands the session over
@@ -827,6 +881,8 @@ class BandwidthRTC(
         // First: a callback of this session still being delivered, on this thread or another, is
         // the last one
         appSession.left = true
+        // A connect() still waiting for the gateway's ready fails with NotConnected (R-136 (g))
+        appSession.connectSettles.complete(Unit)
         // Decided and marked under lifecycleLock, where a completed attempt marks the session up:
         // either the recovery sees the leave before it marks the session up and delivers it on its
         // socket, or the session is already up and the leave goes out below. Exactly one leave,
@@ -1460,6 +1516,8 @@ class BandwidthRTC(
                 return@onEvent
             }
             safeCallback("onReady") { onReady?.invoke(metadata) }
+            // connect() returns at the session's first ready, after onReady (R-136)
+            session.connectSettles.complete(Unit)
         }
 
         signaling.onEvent("established") {
@@ -1504,13 +1562,16 @@ class BandwidthRTC(
         val pcMgr: PeerConnectionManagerInterface?
         val r: Recovery?
         val session: AppSession
-        // Inside connect(), after the reply to setMediaPreferences: the session's loss too (R-14),
-        // handed over by connect() once it stops setting the session up. Before that reply,
-        // connect() fails on its own.
+        // Inside connect(), after the reply to setMediaPreferences, while it sends its answers or
+        // waits for the gateway's ready: the session's loss too (R-14, R-136), handed over by
+        // connect() once it stops setting the session up. Before that reply, connect() fails on
+        // its own.
         val duringSetup: Boolean
         beforeConnectionLostLocked?.invoke()
         synchronized(lifecycleLock) {
-            duringSetup = sessionState.value == SessionState.CONNECTING && setupReplyReceived && setupLoss == null
+            val state = sessionState.value
+            duringSetup = (state == SessionState.CONNECTING || state == SessionState.CONNECTED) &&
+                setupReplyReceived && setupLoss == null
             if (sessionState.value != SessionState.CONNECTED && !duringSetup) {
                 Logger.info("Connection lost ($reason) while ${sessionState.value} - nothing to recover")
                 return
@@ -1546,6 +1607,10 @@ class BandwidthRTC(
                     setupLoss = SetupLoss(recovery = r, terminalError = null, session = session)
                 }
             }
+        }
+        if (duringSetup) {
+            // A connect() waiting for the gateway's ready settles with what this loss starts (R-136)
+            session.connectSettles.complete(Unit)
         }
         if (r != null) {
             // Read with no lock held: reading the remote description waits for WebRTC's signaling
