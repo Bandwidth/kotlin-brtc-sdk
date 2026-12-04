@@ -62,6 +62,7 @@ BandwidthRTC (public API)
 2. SDK answers both offers through `PeerConnectionManager`.
 3. Server pushes `sdpOffer` notifications for renegotiation (new streams joining); SDK answers each via `handleSubscribeSdpOffer`.
 4. `publish()` waits for publish ICE to connect, adds audio tracks, then client-initiates offer/answer via `createPublishOffer` → `offerSdp` RPC → `applyPublishAnswer`.
+5. A lost connection (any close the app did not ask for, or a default-network change from `net/NetworkChangeMonitor`) goes to `BandwidthRTC.onConnectionLost`, the single entry point of session recovery. `sessionState` (IDLE, CONNECTING, CONNECTED, RECOVERING, CLOSED) is the only lifecycle state; `isConnected` reads it. Recovery reconnects with `recover=N` (counted over the whole session) and `recoverSession`, rebuilds the peer connections (`closePeerConnections(retainSubscribing = true)` keeps the factory and local tracks, and keeps the old subscribing connection playing until `closeRetiredSubscribing` once the new one has delivered its tracks), republishes, and retries every `recoveryAttemptIntervalMs` for `recoveryWindowMs` (default 60 s) with the same `uniqueId`, which never changes for the life of the instance (there is no fresh connection). When the window ends the call streams are reported ended and the session ends with one terminal error. A refused `recoverSession` is a failed attempt (`recoveryRefused()` decides it), except method-not-found (-32601) from a gateway without recovery, which gets an ordinary `setMediaPreferences` setup on the same socket (R-43). Nothing is queued during a recovery: an app action fails at once with `NotConnected` (`rejectWhileRecovering`), DTMF is dropped and logged; `RecoveryOutcome` (RECOVERED, FAILED) settles only a `connect()` made during it (R-71). Timers that must survive a suspended process (the window, the heartbeat watchdog) run on `clock` (elapsed real time). Recovery callbacks are invoked inline, in event order, after `finishRecovery` where possible so a handler that waits on an SDK call is not waiting on the recovery itself.
 
 ### Peer connections
 
@@ -92,10 +93,13 @@ BandwidthRTC (public API)
 | `onStreamAvailable` | `((RtcStream) -> Unit)?` | Remote stream added |
 | `onStreamUnavailable` | `((String) -> Unit)?` | Remote stream removed (stream ID) |
 | `onReady` | `((ReadyMetadata) -> Unit)?` | Platform ready; carries `endpointId`, `deviceId`, etc. |
-| `onRemoteDisconnected` | `(() -> Unit)?` | Subscribe ICE disconnected or failed |
+| `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from mic |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from remote audio |
-| `onError` | `((Throwable) -> Unit)?` | Session failed unrecoverably (reconnect exhausted or republish failed) |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
+| `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
+| `onReconnecting` | `(() -> Unit)?` | A lost connection started a recovery (once per loss); calls stay up, actions fail with `NotConnected` until `onReconnected` |
+| `onReconnected` | `(() -> Unit)?` | The recovery completed (also when no call came back); after its `onStreamUnavailable`/`onStreamRecovered` calls. A failed recovery ends with `onError` instead |
 | `isConnected` | `Boolean` | Current session state |
 | `connect(authParams, options?)` | `suspend` | Opens WebSocket + sets up dual PCs |
 | `disconnect()` | `suspend` | Tears down everything |

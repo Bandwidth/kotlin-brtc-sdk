@@ -48,6 +48,9 @@ class BandwidthRTCConcurrencyTest {
         context = mockk(relaxed = true)
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -67,11 +70,7 @@ class BandwidthRTCConcurrencyTest {
         brtc.connect(authParams)
     }
 
-    private fun buildMockMediaStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun buildMockMediaStream(id: String): MediaStream = mockMediaStream(id)
 
     // =========================================================================
     // Concurrent callback invocations
