@@ -50,7 +50,10 @@ class BandwidthRTCInboundAfterHangupTest {
         context = mockk(relaxed = true)
         sig = mockk(relaxed = true)
         pcm = mockk(relaxed = true)
-        every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        // Stream objects are containers the SDK makes per stream id (RemoteStreamRegistry)
+        pcm.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        sig.sendsReadyOnConnect(handlers)
         coEvery { sig.setMediaPreferences(any()) } returns SetMediaPreferencesResult()
         coEvery { sig.hangupConnection(any(), any()) } returns HangupResult(result = "ok")
         every { pcm.onStreamAvailable = capture(streamAvailable) } just Runs
@@ -76,9 +79,8 @@ class BandwidthRTCInboundAfterHangupTest {
         return brtc
     }
 
-    private fun stream(id: String): MediaStream = mockk<MediaStream>(relaxed = true).also {
-        every { it.id } returns id
-    }
+    /** A native stream as WebRTC reports it: [id], with one audio track. */
+    private fun stream(id: String): MediaStream = mockMediaStream(id, listOf("track-$id"))
 
     /** The subscribing peer connection delivers [id], as applying an offer that adds its track does. */
     private fun delivered(id: String, from: String? = null) {
@@ -87,7 +89,7 @@ class BandwidthRTCInboundAfterHangupTest {
 
     /** A subscribe offer from the gateway; applying it delivers [streams], answered with [answer]. */
     private fun offer(revision: Int, answer: String, vararg streams: kotlin.Pair<String, String?>) {
-        coEvery { pcm.handleSubscribeSdpOffer(any(), revision.toLong(), any()) } answers {
+        coEvery { pcm.handleSubscribeSdpOffer(any(), revision.toLong(), any(), any()) } answers {
             for ((id, from) in streams) {
                 delivered(id, from)
             }
@@ -170,7 +172,7 @@ class BandwidthRTCInboundAfterHangupTest {
     fun `R-118 a stream offered while that hangupConnection() is in flight is another call, shown with its details`() = runTest {
         val brtc = connected(this)
         brtc.requestOutboundConnection("+15550004444", EndpointType.PHONE_NUMBER)
-        coEvery { pcm.handleSubscribeSdpOffer(any(), 5L, any()) } answers {
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 5L, any(), any()) } answers {
             delivered("call-1", "+15550004444")
             "answer"
         }
@@ -202,7 +204,7 @@ class BandwidthRTCInboundAfterHangupTest {
             publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
             subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")
         )
-        coEvery { pcm.handleSubscribeSdpOffer(any(), 2L, any()) } answers {
+        coEvery { pcm.handleSubscribeSdpOffer(any(), 2L, any(), any()) } answers {
             delivered("call-1", "+15550005555")
             "answer-call-1"
         }
@@ -219,7 +221,7 @@ class BandwidthRTCInboundAfterHangupTest {
         advanceUntilIdle()
 
         assertTrue(brtc.isConnected)
-        coVerify(exactly = 1) { pcm.handleSubscribeSdpOffer(any(), 2L, any()) }
+        coVerify(exactly = 1) { pcm.handleSubscribeSdpOffer(any(), 2L, any(), any()) }
         coVerify(exactly = 1) { sig.answerSdp("answer-call-1", "subscribe") }
         assertEquals(listOf("call-1"), available)
         assertEquals("+15550005555", fromOf["call-1"])

@@ -297,8 +297,11 @@ class PeerConnectionManagerConcurrencyTest {
 
         verify { mockPublishPc.removeTrack(mockSender) }
         verify { mockTrack.setEnabled(false) }
-        verify { mockTrack.dispose() }
-        verify { mockSource.dispose() }
+        // Disposed at the session's end (see PeerConnectionManager's lifetime rules)
+        verify(exactly = 0) { mockTrack.dispose() }
+        manager.cleanup()
+        verify(exactly = 1) { mockTrack.dispose() }
+        verify(exactly = 1) { mockSource.dispose() }
     }
 
     // =========================================================================

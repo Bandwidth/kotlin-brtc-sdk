@@ -423,6 +423,44 @@ class PeerConnectionManagerTest {
         assertEquals(5, manager.subscribeSdpRevision)
     }
 
+    /**
+     * R-38: an offer whose revision is not higher than the last one applied on that
+     * peer connection is dropped, an equal one as well as an older one. A subscribing connection
+     * rebuilt by a recovery starts again, so the first offer after a recovery, whose counter may
+     * start fresh, is applied whatever its revision.
+     */
+    @Test
+    fun `R-38 an offer whose revision is not newer is dropped, and a rebuilt subscribing connection starts again`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.handleSubscribeSdpOffer("offer1", sdpRevision = 5, metadata = null)
+
+        for (stale in listOf(5L, 3L)) {
+            try {
+                manager.handleSubscribeSdpOffer("offer-$stale", sdpRevision = stale, metadata = null)
+                fail("Expected SdpNegotiationFailed for revision $stale")
+            } catch (e: BandwidthRTCError.SdpNegotiationFailed) {
+                assertTrue(e.message!!.contains("Stale"))
+            }
+        }
+        assertEquals(5, manager.subscribeSdpRevision)
+
+        // A recovery retires the subscribing connection and builds a new one
+        manager.closePeerConnections(retainSubscribing = true)
+        assertEquals(0, manager.subscribeSdpRevision)
+        val rebuiltSubscribePc = mockk<PeerConnection>(relaxed = true)
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>())
+        } returnsMany listOf(mockPublishPc, rebuiltSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(rebuiltSubscribePc, buildRealSdp("sub-answer-2"))
+
+        manager.handleSubscribeSdpOffer("offer-after-recovery", sdpRevision = 2, metadata = null)
+        assertEquals(2, manager.subscribeSdpRevision)
+    }
+
     @Test
     fun `handleSubscribeSdpOffer rejects stale offer after first is accepted`() = runTest {
         manager.setupPublishingPeerConnection()
@@ -482,6 +520,210 @@ class PeerConnectionManagerTest {
     // -------------------------------------------------------------------------
     // handlePublishSdpOffer() - gateway-initiated ICE restart on the publishing connection
     // -------------------------------------------------------------------------
+
+    /**
+     * R-100 and R-101 at the manager: the order is the recovery's own (BandwidthRTC.runAttempt).
+     * The old connections are retired, new ones built and the recoverSession offers answered; the
+     * gateway's next offer then arrives before the retired subscribing connection has been closed.
+     * It must be applied to the new connection, never the old one. The session-level tests in
+     * BandwidthRTCSessionRecoveryTest mock this manager, so they cannot see which peer it used.
+     */
+    private fun rebuildAsARecovery(): Pair<PeerConnection, PeerConnection> = run {
+        manager.closePeerConnections(retainSubscribing = true)
+        val newPublishPc = mockk<PeerConnection>(relaxed = true)
+        val newSubscribePc = mockk<PeerConnection>(relaxed = true)
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), any<PeerConnection.Observer>())
+        } returnsMany listOf(newPublishPc, newSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        newPublishPc to newSubscribePc
+    }
+
+    @Test
+    fun `R-100 a subscribe offer during the recovery's answer is applied to the new subscribing peer, not the retired one`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockPublishPc, buildRealSdp("pub-answer"))
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.answerInitialOffer("pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("sub-offer", PeerConnectionType.SUBSCRIBE)
+        manager.handleSubscribeSdpOffer("call-1", sdpRevision = 4, metadata = null)
+
+        val (newPublishPc, newSubscribePc) = rebuildAsARecovery()
+        stubSdpAnswerFlow(newPublishPc, buildRealSdp("pub-answer-2"))
+        stubSdpAnswerFlow(newSubscribePc, buildRealSdp("sub-answer-2"))
+        clearMocks(mockSubscribePc, answers = false, recordedCalls = true)
+        manager.answerInitialOffer("recover-pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("recover-sub-offer", PeerConnectionType.SUBSCRIBE)
+
+        // The gateway's next offer, before closeRetiredSubscribing(): a call that came in during the outage
+        val answer = manager.handleSubscribeSdpOffer("call-2", sdpRevision = 1, metadata = null)
+
+        assertEquals("sub-answer-2", answer)
+        val applied = mutableListOf<SessionDescription>()
+        verify(exactly = 2) { newSubscribePc.setRemoteDescription(any(), capture(applied)) }
+        assertEquals(listOf("recover-sub-offer", "call-2"), applied.map { it.description })
+        verify(exactly = 0) { mockSubscribePc.setRemoteDescription(any(), any()) }
+        assertEquals(1, manager.subscribeSdpRevision)
+    }
+
+    @Test
+    fun `R-101 a publish offer during the recovery's answer is applied to the new publishing peer, not the retired one`() = runTest {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockPublishPc, buildRealSdp("pub-answer"))
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        manager.answerInitialOffer("pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("sub-offer", PeerConnectionType.SUBSCRIBE)
+        manager.handlePublishSdpOffer("pub-again", sdpRevision = 3)
+
+        val (newPublishPc, newSubscribePc) = rebuildAsARecovery()
+        stubSdpAnswerFlow(newPublishPc, buildRealSdp("pub-answer-2"))
+        stubSdpAnswerFlow(newSubscribePc, buildRealSdp("sub-answer-2"))
+        clearMocks(mockPublishPc, answers = false, recordedCalls = true)
+        manager.answerInitialOffer("recover-pub-offer", PeerConnectionType.PUBLISH)
+        manager.answerInitialOffer("recover-sub-offer", PeerConnectionType.SUBSCRIBE)
+
+        val answer = manager.handlePublishSdpOffer("pub-offer-after-recovery", sdpRevision = 1)
+
+        assertEquals("pub-answer-2", answer)
+        val applied = mutableListOf<SessionDescription>()
+        verify(exactly = 2) { newPublishPc.setRemoteDescription(any(), capture(applied)) }
+        assertEquals(listOf("recover-pub-offer", "pub-offer-after-recovery"), applied.map { it.description })
+        verify(exactly = 0) { mockPublishPc.setRemoteDescription(any(), any()) }
+        assertEquals(1, manager.publishSdpRevision)
+    }
+
+    /**
+     * R-26: the caller details a recoverSession answer's subscribe offer carries reach the stream
+     * its tracks arrive with, by stream id first, else by track id, each used once.
+     */
+    @Test
+    fun `R-26 an initial subscribe offer's caller details reach its streams, by stream id first, else by track id`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableMapOf<String, TrackMetadata?>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered[stream.id] = metadata }
+        fun receiverWith(trackId: String) = mockk<RtpReceiver>(relaxed = true).also { r ->
+            val track = mockk<AudioTrack>(relaxed = true)
+            every { track.id() } returns trackId
+            every { track.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+            every { r.track() } returns track
+        }
+        fun stream(id: String) = mockk<MediaStream>(relaxed = true).also { every { it.id } returns id }
+
+        manager.answerInitialOffer(
+            "sub-offer",
+            PeerConnectionType.SUBSCRIBE,
+            metadata = mapOf("a-audio" to TrackMetadata(from = "+1555000AAAA"), "b-audio" to TrackMetadata(from = "track-entry")),
+            streamMetadata = mapOf("b-stream" to TrackMetadata(from = "+1555000BBBB", fromType = "PHONE_NUMBER"))
+        )
+        observers[1].onAddTrack(receiverWith("a-audio"), arrayOf(stream("a-stream")))
+        observers[1].onAddTrack(receiverWith("b-audio"), arrayOf(stream("b-stream")))
+        observers[1].onAddTrack(receiverWith("b-audio"), arrayOf(stream("b-stream-again")))
+
+        assertEquals("+1555000AAAA", delivered["a-stream"]?.from)
+        assertEquals("the streamMetadata entry wins", "PHONE_NUMBER", delivered["b-stream"]?.fromType)
+        assertNull("used once: nothing left under b's track id", delivered["b-stream-again"])
+    }
+
+    /**
+     * R-110 R-118, a call the gateway moves onto a media section that is already receiving (one
+     * call's stream replaced by another's in one offer): WebRTC reports it only through onAddStream,
+     * never onAddTrack. It still reaches the SDK, with the caller details the offer carries.
+     */
+    @Test
+    fun `R-110 R-118 a stream reported only by onAddStream on the subscribe connection is delivered with its caller details`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        manager.handleSubscribeSdpOffer(
+            "sub-offer",
+            sdpRevision = 2,
+            metadata = mapOf("t1" to TrackMetadata(from = "+15550002222"))
+        )
+        // The moved call: the old one is removed, the new one only added as a stream
+        observers[1].onRemoveStream(com.bandwidth.rtc.mockMediaStream("call-1", listOf("t1")))
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-2", listOf("t1")))
+
+        assertEquals(listOf("call-2" to TrackMetadata(from = "+15550002222")), delivered)
+    }
+
+    /**
+     * An ordinary new call is reported by both onAddStream and onAddTrack, in either order. Both are
+     * delivered (the SDK's stream registry makes the second a duplicate), and the first carries the
+     * caller details: they are stored before the offer is applied, and both callbacks run while it
+     * is applied.
+     */
+    @Test
+    fun `R-110 a new stream reported by both callbacks carries its caller details on the first, in either order`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+        fun receiverWith(trackId: String) = mockk<RtpReceiver>(relaxed = true).also { r ->
+            val track = mockk<AudioTrack>(relaxed = true)
+            every { track.id() } returns trackId
+            every { track.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+            every { r.track() } returns track
+        }
+
+        manager.handleSubscribeSdpOffer(
+            "sub-offer",
+            sdpRevision = 2,
+            metadata = mapOf("ta" to TrackMetadata(from = "+1555000AAAA"), "tb" to TrackMetadata(from = "+1555000BBBB"))
+        )
+        // Call a: onAddStream first; call b: onAddTrack first
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-a", listOf("ta")))
+        observers[1].onAddTrack(receiverWith("ta"), arrayOf(com.bandwidth.rtc.mockMediaStream("call-a", listOf("ta"))))
+        observers[1].onAddTrack(receiverWith("tb"), arrayOf(com.bandwidth.rtc.mockMediaStream("call-b", listOf("tb"))))
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-b", listOf("tb")))
+
+        assertEquals(
+            listOf(
+                "call-a" to TrackMetadata(from = "+1555000AAAA"),
+                "call-a" to null,
+                "call-b" to TrackMetadata(from = "+1555000BBBB"),
+                "call-b" to null
+            ),
+            delivered
+        )
+    }
+
+    /** The publish connection is unchanged: its streams still come through onAddStream only. */
+    @Test
+    fun `a stream added on the publish connection is still delivered once, through onAddStream`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val delivered = mutableListOf<String>()
+        manager.onStreamAvailable = { stream, _, _ -> delivered.add(stream.id) }
+
+        observers[0].onAddStream(com.bandwidth.rtc.mockMediaStream("pub-1", listOf("p1")))
+
+        assertEquals(listOf("pub-1"), delivered)
+    }
 
     @Test(expected = BandwidthRTCError.SdpNegotiationFailed::class)
     fun `handlePublishSdpOffer throws when publish PC not set up`() = runTest {
@@ -573,8 +815,13 @@ class PeerConnectionManagerTest {
         manager.removeLocalTracks("nonexistent-stream-id") // should not throw
     }
 
+    /**
+     * An unpublished stream's sender goes and its capture stops at once, but its track and source
+     * are disposed only in cleanup(): a recovery's republish may have read the track just before the
+     * stream was taken out, and would call into a disposed track, a native crash.
+     */
     @Test
-    fun `removeLocalTracks removes senders and disposes tracks`() {
+    fun `removeLocalTracks removes the senders and stops the capture at once, and disposes the track and source only at cleanup`() {
         manager.setupPublishingPeerConnection()
 
         val mockAudioTrack = mockk<AudioTrack>(relaxed = true)
@@ -598,8 +845,12 @@ class PeerConnectionManagerTest {
 
         verify { mockPublishPc.removeTrack(mockSender) }
         verify { mockAudioTrack.setEnabled(false) }
-        verify { mockAudioTrack.dispose() }
-        verify { mockAudioSource.dispose() }
+        verify(exactly = 0) { mockAudioTrack.dispose() }
+        verify(exactly = 0) { mockAudioSource.dispose() }
+
+        manager.cleanup()
+        verify(exactly = 1) { mockAudioTrack.dispose() }
+        verify(exactly = 1) { mockAudioSource.dispose() }
     }
 
     // -------------------------------------------------------------------------
@@ -1094,9 +1345,14 @@ class PeerConnectionManagerTest {
 
         // A re-attached ended track produces a sender that never sends RTP, so it must be replaced.
         assertEquals(freshStream, result)
-        verify { endedTrack.dispose() }
         verify { mockPublishPc.addTrack(freshTrack, any()) }
         verify(exactly = 0) { mockPublishPc.addTrack(endedTrack, any()) }
+        // The ended track is disposed at the session's end, not while a republish may still read it
+        verify(exactly = 0) { endedTrack.dispose() }
+        // The fresh stream is a mock without a track list, which cleanup() would walk
+        publishedStreamsMap().clear()
+        manager.cleanup()
+        verify(exactly = 1) { endedTrack.dispose() }
     }
 
     @Test
@@ -1232,8 +1488,271 @@ class PeerConnectionManagerTest {
         manager.createPublishOffer()
     }
 
+    /**
+     * VAPI-4677. The gateway puts a second call on the media section the first call used, and keys
+     * that offer's trackMetadata by the new call track's own id. The receiving
+     * peer keeps the receiver and its track on a reused media section, so onAddTrack reports the
+     * first call's track id with the second call's stream. The offer's a=msid names the new track,
+     * which is how the caller details can be found. Today they are looked up by the receiver's
+     * track id only, so the second call is announced with none.
+     */
+    @Test
+    fun `R-39 VAPI-4677 a second call on the first call's reused receiver gets the caller details its offer carries`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val subscribeObserver = observers[1]
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        // The one receiver the subscribing peer has: its track keeps the first call's id
+        val receiverTrack = mockk<AudioTrack>(relaxed = true)
+        every { receiverTrack.id() } returns "ep-1-call-a-t1-audio"
+        every { receiverTrack.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiver = mockk<RtpReceiver>(relaxed = true)
+        every { receiver.track() } returns receiverTrack
+
+        // Call 1
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-a-stream", "ep-1-call-a-t1-audio"),
+            sdpRevision = 1,
+            metadata = mapOf("ep-1-call-a-t1-audio" to TrackMetadata(from = "+15550001111", autoAccepted = false))
+        )
+        subscribeObserver.onAddTrack(receiver, arrayOf(remoteStream("call-a-stream")))
+
+        // Call 2 on the same media section: a new stream and track in the offer, the same receiver
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            sdpRevision = 2,
+            metadata = mapOf("ep-1-call-b-t2-audio" to TrackMetadata(from = "+15550002222", autoAccepted = false))
+        )
+        subscribeObserver.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+
+        assertEquals(listOf("call-a-stream", "call-b-stream"), delivered.map { it.first })
+        assertEquals("+15550001111", delivered[0].second?.from)
+        val second = delivered[1].second
+        assertNotNull("the second call's caller details", second)
+        assertEquals("+15550002222", second?.from)
+        assertEquals(false, second?.autoAccepted)
+    }
+
+
+    /**
+     * R-112: newer gateways also list a call's details in the offer's
+     * `streamMetadata`, keyed by the stream id. Listed only there, keyed by nothing the offer's
+     * msid or the receiver names, the details are found.
+     */
+    @Test
+    fun `R-112 VAPI-4677 caller details listed only in streamMetadata are found`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            sdpRevision = 2,
+            metadata = null,
+            streamMetadata = mapOf("call-b-stream" to TrackMetadata(from = "+15550002222", autoAccepted = true))
+        )
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+
+        assertEquals("+15550002222", delivered.single().second?.from)
+        assertEquals(true, delivered.single().second?.autoAccepted)
+    }
+
+    /**
+     * R-112: with the details both in `trackMetadata` (by track id, as today) and in
+     * `streamMetadata` (by stream id), the call gets them once, the stream-id entry first, and
+     * nothing is left behind for a later call that brings no details of its own.
+     */
+    @Test
+    fun `R-112 VAPI-4677 caller details in both trackMetadata and streamMetadata are used once and not given to a later call`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        manager.handleSubscribeSdpOffer(
+            offerFor("call-a-stream", "ep-1-call-a-t1-audio"),
+            sdpRevision = 1,
+            metadata = mapOf("ep-1-call-a-t1-audio" to TrackMetadata(from = "+15550001111", autoAccepted = false)),
+            streamMetadata = mapOf("call-a-stream" to TrackMetadata(from = "+15550001111", fromType = "PHONE_NUMBER", autoAccepted = false))
+        )
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-a-stream")))
+        manager.handleSubscribeSdpOffer(offerFor("call-c-stream", "ep-1-call-c-t3-audio"), sdpRevision = 3, metadata = null)
+        observer.onAddTrack(receiver, arrayOf(remoteStream("call-c-stream")))
+
+        assertEquals(listOf("call-a-stream", "call-c-stream"), delivered.map { it.first })
+        assertEquals("the streamMetadata entry", "PHONE_NUMBER", delivered[0].second?.fromType)
+        assertNull("a later call with no details of its own", delivered[1].second)
+    }
+
+    /**
+     * R-99: two calls offered at once, each on a media section whose receiver the SDK already has,
+     * so neither receiver's track id is a key of the offer's trackMetadata. Each call gets its own
+     * details, none missing and none swapped.
+     */
+    @Test
+    fun `R-99 VAPI-4677 two calls offered at once on reused receivers each get their own caller details`() = runTest {
+        val (observer, receiverA) = subscribeWithReusedReceiver("ep-1-old-t1-audio")
+        val oldTrackB = mockk<AudioTrack>(relaxed = true)
+        every { oldTrackB.id() } returns "ep-1-old-t2-audio"
+        every { oldTrackB.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiverB = mockk<RtpReceiver>(relaxed = true)
+        every { receiverB.track() } returns oldTrackB
+        val delivered = mutableMapOf<String, TrackMetadata?>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered[stream.id] = metadata }
+        val offer = listOf(
+            "v=0", "o=- 1 2 IN IP4 127.0.0.1", "s=-", "t=0 0", "a=group:BUNDLE 0 1",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=mid:0", "a=sendonly",
+            "a=msid:call-c-stream ep-1-call-c-t3-audio", "a=rtpmap:111 opus/48000/2",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111", "c=IN IP4 0.0.0.0", "a=mid:1", "a=sendonly",
+            "a=msid:call-d-stream ep-1-call-d-t4-audio", "a=rtpmap:111 opus/48000/2", ""
+        ).joinToString("\r\n")
+
+        manager.handleSubscribeSdpOffer(
+            offer,
+            sdpRevision = 4,
+            metadata = mapOf(
+                "ep-1-call-c-t3-audio" to TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER", autoAccepted = true, tags = "c"),
+                "ep-1-call-d-t4-audio" to TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d")
+            )
+        )
+        // In the reverse order of the offer's sections, so a positional match would swap them
+        observer.onAddTrack(receiverB, arrayOf(remoteStream("call-d-stream")))
+        observer.onAddTrack(receiverA, arrayOf(remoteStream("call-c-stream")))
+
+        assertEquals(TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER", autoAccepted = true, tags = "c"), delivered["call-c-stream"])
+        assertEquals(TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d"), delivered["call-d-stream"])
+    }
+
+    /** Sets up both peers with the subscribing peer's one receiver holding [receiverTrackId]. */
+    private fun subscribeWithReusedReceiver(receiverTrackId: String): kotlin.Pair<PeerConnection.Observer, RtpReceiver> {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val receiverTrack = mockk<AudioTrack>(relaxed = true)
+        every { receiverTrack.id() } returns receiverTrackId
+        every { receiverTrack.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+        val receiver = mockk<RtpReceiver>(relaxed = true)
+        every { receiver.track() } returns receiverTrack
+        return observers[1] to receiver
+    }
+    /** A subscribe offer with one audio media section sending [trackId] in stream [streamId]. */
+    private fun offerFor(streamId: String, trackId: String): String = listOf(
+        "v=0",
+        "o=- 1 2 IN IP4 127.0.0.1",
+        "s=-",
+        "t=0 0",
+        "a=group:BUNDLE 0",
+        "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+        "c=IN IP4 0.0.0.0",
+        "a=mid:0",
+        "a=sendonly",
+        "a=msid:$streamId $trackId",
+        "a=rtpmap:111 opus/48000/2",
+        ""
+    ).joinToString("\r\n")
+
+    private fun remoteStream(id: String): MediaStream = mockk<MediaStream>(relaxed = true).also {
+        every { it.id } returns id
+    }
+
     private fun buildRealSdp(description: String): SessionDescription =
         SessionDescription(SessionDescription.Type.ANSWER, description)
+
+    // -------------------------------------------------------------------------
+    // Media objects closed at a lost connection, and data channel observers
+    // -------------------------------------------------------------------------
+
+    /**
+     * A data channel's observer is unregistered before the channel is closed and disposed. Closing
+     * makes WebRTC report a state change on its own thread; an observer still registered then reads
+     * a channel that another thread is disposing, which crashes the app on a device.
+     */
+    @Test
+    fun `a data channel's observer is unregistered before the channel is closed or disposed, at a lost connection and at cleanup`() {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val heartbeat = dataChannel("__heartbeat__")
+        val diagnostics = dataChannel("__diagnostics__")
+        observers[0].onDataChannel(heartbeat)
+        observers[1].onDataChannel(diagnostics)
+
+        manager.closePeerConnections(retainSubscribing = true)
+
+        for (dc in listOf(heartbeat, diagnostics)) {
+            verifyOrder {
+                dc.unregisterObserver()
+                dc.close()
+            }
+            verify(exactly = 0) { dc.dispose() }
+        }
+        manager.cleanup()
+        for (dc in listOf(heartbeat, diagnostics)) {
+            verify(exactly = 1) { dc.dispose() }
+        }
+    }
+
+    /**
+     * B2: the peer connections closed at a lost connection, and the retired subscribing one once the
+     * recovery replaces it, are closed at once and disposed only in cleanup(), once every call that
+     * took one has left: a publish() that read the publishing connection just before the loss then
+     * meets a closed connection, which throws, instead of a disposed one, which crashes the app.
+     */
+    @Test
+    fun `peer connections closed at a lost connection are disposed only at cleanup`() {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+
+        manager.closePeerConnections(retainSubscribing = true)
+        verify(exactly = 1) { mockPublishPc.close() }
+        verify(exactly = 0) { mockPublishPc.dispose() }
+        manager.closeRetiredSubscribing()
+        verify(exactly = 1) { mockSubscribePc.close() }
+        verify(exactly = 0) { mockSubscribePc.dispose() }
+
+        manager.cleanup()
+        verify(exactly = 1) { mockPublishPc.dispose() }
+        verify(exactly = 1) { mockSubscribePc.dispose() }
+    }
+
+    /**
+     * B2: a publish() whose publishing connection was closed after it read it (a loss at that
+     * moment) fails with PublishFailed, and nothing of the stream is kept.
+     */
+    @Test
+    fun `a publish onto a connection closed after it was read fails with PublishFailed and keeps nothing`() {
+        manager.setupPublishingPeerConnection()
+        val source = mockk<AudioSource>(relaxed = true)
+        val stream = mockk<MediaStream>(relaxed = true)
+        every { mockFactory.createAudioSource(any()) } returns source
+        every { mockFactory.createLocalMediaStream(any()) } returns stream
+        every { mockPublishPc.addTrack(any(), any()) } throws IllegalStateException("C++ addTrack failed.")
+
+        val result = runCatching { manager.addLocalTracks(audio = true) }
+
+        assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.PublishFailed)
+        verify(exactly = 1) { source.dispose() }
+        verify(exactly = 1) { stream.dispose() }
+        manager.cleanup()
+        verify(exactly = 1) { source.dispose() }
+    }
+
+    private fun dataChannel(label: String): DataChannel = mockk(relaxed = true) {
+        every { label() } returns label
+    }
 
     /** Stubs setRemoteDescription → onSetSuccess, createAnswer → onCreateSuccess(sdp), setLocalDescription → onSetSuccess. */
     private fun stubSdpAnswerFlow(pc: PeerConnection, answerSdp: SessionDescription) {
@@ -1253,6 +1772,13 @@ class PeerConnectionManagerTest {
         val field = PeerConnectionManager::class.java.getDeclaredField("publishedStreams")
         field.isAccessible = true
         (field.get(manager) as java.util.concurrent.ConcurrentHashMap<String, MediaStream>)[streamId] = stream
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun publishedStreamsMap(): java.util.concurrent.ConcurrentHashMap<String, MediaStream> {
+        val field = PeerConnectionManager::class.java.getDeclaredField("publishedStreams")
+        field.isAccessible = true
+        return field.get(manager) as java.util.concurrent.ConcurrentHashMap<String, MediaStream>
     }
 
     @Suppress("UNCHECKED_CAST")
