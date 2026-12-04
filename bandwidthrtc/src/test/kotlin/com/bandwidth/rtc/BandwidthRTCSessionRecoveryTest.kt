@@ -2622,6 +2622,63 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    /**
+     * R-128, a plain call end on the live session, as on a device: WebRTC disposes the ended call's
+     * remote track when the offer removes it from its stream, before it reports the stream removed,
+     * so that track can no longer be reached natively (removeTrack and id() throw "MediaStreamTrack
+     * has been disposed"). onStreamUnavailable is still called, once, and nothing escapes the
+     * handler (on a device an exception there aborts the app). The stream's container is released
+     * only after the callback has returned.
+     */
+    @Test
+    fun `R-128 a plain call end whose remote track WebRTC already disposed reaches onStreamUnavailable once, before the stream is released`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val native = liveStream("call-1", "t1")
+        streamAvailable.captured(native, listOf(MediaType.AUDIO), null)
+        val container = containers.getValue("call-1")
+        val events = mutableListOf<String>()
+        every { container.dispose() } answers { events.add("container disposed") }
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        // WebRTC disposed the remote track when the offer removed it from its stream
+        val disposed = native.audioTracks.single()
+        every { disposed.id() } throws IllegalStateException("MediaStreamTrack has been disposed.")
+        every { container.removeTrack(disposed) } throws IllegalStateException("MediaStreamTrack has been disposed.")
+
+        streamUnavailableSlot.captured("call-1")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1", "container disposed"), events)
+        assertTrue("the container keeps no remote track", container.audioTracks.isEmpty())
+    }
+
+    /**
+     * The same disposal on a renegotiation of the live session: a call's stream gets a new track
+     * after WebRTC has disposed the old one. The stream object is rewired onto the new track, and
+     * nothing escapes (this runs inside WebRTC's track callback on a device).
+     */
+    @Test
+    fun `R-27 a stream renegotiated onto a new track after WebRTC disposed the old one is rewired, and nothing escapes`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val available = mutableListOf<RtcStream>()
+        brtc.onStreamAvailable = { available.add(it) }
+        val first = liveStream("call-1", "t1")
+        streamAvailable.captured(first, listOf(MediaType.AUDIO), null)
+        val container = containers.getValue("call-1")
+        val disposed = first.audioTracks.single()
+        every { disposed.id() } throws IllegalStateException("MediaStreamTrack has been disposed.")
+        every { container.removeTrack(disposed) } throws IllegalStateException("MediaStreamTrack has been disposed.")
+
+        streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+        advanceUntilIdle()
+
+        assertEquals("announced once", 1, available.size)
+        assertEquals(listOf("t2"), container.audioTracks.map { it.id() })
+    }
+
     // -------------------------------------------------------------------------
     // R-133: where a recovery's callbacks run
     // -------------------------------------------------------------------------

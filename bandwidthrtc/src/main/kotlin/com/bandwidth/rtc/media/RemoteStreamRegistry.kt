@@ -84,23 +84,23 @@ internal class RemoteStreamRegistry {
         }
 
         val newIds = tracks.map { it.id() }
-        if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.map { it.id() }) {
+        if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.map { idOf(it) }) {
             return Result.Duplicate(known.stream)
         }
         val oldIds = known.lastTrackIds
         val previous = known.attached.toList()
         // A stream holds one track per id, so an old track whose id a new one repeats has to come
         // out first; both steps happen here, under this object's lock, with nothing in between
-        val clashing = previous.filter { it.id() in newIds }
+        val clashing = previous.filter { idOf(it) in newIds }
         for (track in clashing) {
-            known.container.removeTrack(track)
+            detach(known.container, track)
             known.attached.remove(track)
         }
         // Otherwise the new source goes in before the old one comes out, so the container is never
         // empty when there was a live track to begin with
         attach(known, tracks)
         for (track in previous - clashing.toSet()) {
-            known.container.removeTrack(track)
+            detach(known.container, track)
             known.attached.remove(track)
         }
         return Result.Rewired(known.stream, oldIds.zip(newIds).toMap())
@@ -114,7 +114,7 @@ internal class RemoteStreamRegistry {
     fun detachAll() {
         for (entry in entries.values) {
             for (track in entry.attached) {
-                entry.container.removeTrack(track)
+                detach(entry.container, track)
             }
             entry.attached.clear()
         }
@@ -133,7 +133,7 @@ internal class RemoteStreamRegistry {
                 continue
             }
             for (track in entry.attached) {
-                entry.container.removeTrack(track)
+                detach(entry.container, track)
             }
             entry.attached.clear()
         }
@@ -142,7 +142,7 @@ internal class RemoteStreamRegistry {
     /** The ids of the remote tracks attached to each stream now, by stream id. */
     @Synchronized
     fun attachedTrackIds(): Map<String, List<String>> =
-        entries.mapValues { (_, entry) -> entry.attached.map { it.id() } }
+        entries.mapValues { (_, entry) -> entry.attached.mapNotNull { idOf(it) } }
 
     /** Forgets a stream whose call ended and disposes its container. Returns it, or null if not held. */
     @Synchronized
@@ -164,7 +164,7 @@ internal class RemoteStreamRegistry {
     fun takeAll(): List<MediaStream> {
         val containers = entries.values.map { entry ->
             for (track in entry.attached) {
-                entry.container.removeTrack(track)
+                detach(entry.container, track)
             }
             entry.attached.clear()
             entry.container
@@ -193,9 +193,32 @@ internal class RemoteStreamRegistry {
     private fun release(entry: Entry) {
         // Remote tracks belong to their receivers; take them out so dispose() frees only the container
         for (track in entry.attached) {
-            entry.container.removeTrack(track)
+            detach(entry.container, track)
         }
         entry.attached.clear()
         entry.container.dispose()
     }
+
+    /**
+     * Takes a remote [track] out of [container]. WebRTC disposes a remote track's Java object as soon
+     * as an offer removes the track from its stream, before it reports the stream removed; such a
+     * track can no longer be reached natively (removeTrack throws), so it only leaves the container's
+     * own list, and the native container drops its reference when it is disposed. Never throws for
+     * that case: this runs inside WebRTC's observer callbacks too, where an exception aborts the app.
+     */
+    private fun detach(container: MediaStream, track: AudioTrack) {
+        try {
+            container.removeTrack(track)
+        } catch (e: IllegalStateException) {
+            container.audioTracks.remove(track)
+        }
+    }
+
+    /** The id of a remote track, or null once WebRTC has disposed it (see [detach]). */
+    private fun idOf(track: AudioTrack): String? =
+        try {
+            track.id()
+        } catch (e: IllegalStateException) {
+            null
+        }
 }

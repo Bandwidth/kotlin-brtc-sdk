@@ -1002,7 +1002,7 @@ class PeerConnectionManager(
             val mediaTypes = mutableListOf<MediaType>()
             if (stream.audioTracks.isNotEmpty()) mediaTypes.add(MediaType.AUDIO)
 
-            onStreamAvailable?.invoke(stream, mediaTypes, null)
+            deliver("onAddStream") { onStreamAvailable?.invoke(stream, mediaTypes, null) }
         }
 
         override fun onRemoveStream(stream: MediaStream?) {
@@ -1010,7 +1010,7 @@ class PeerConnectionManager(
                 return
             }
             log.info("Stream removed: ${stream.id}")
-            onStreamUnavailable?.invoke(stream.id)
+            deliver("onRemoveStream") { onStreamUnavailable?.invoke(stream.id) }
         }
 
         override fun onDataChannel(dataChannel: DataChannel?) {
@@ -1062,7 +1062,19 @@ class PeerConnectionManager(
                 log.debug("Passing metadata for stream ${stream.id} from track $trackId")
             }
 
-            onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata)
+            deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
+        }
+
+        /**
+         * Runs the SDK's handler for a WebRTC observer callback. Nothing may escape it: an exception
+         * that crosses back into WebRTC's native layer aborts the whole app.
+         */
+        private inline fun deliver(callback: String, block: () -> Unit) {
+            try {
+                block()
+            } catch (e: Throwable) {
+                log.error("$callback handler threw: ${e.message}")
+            }
         }
     }
 

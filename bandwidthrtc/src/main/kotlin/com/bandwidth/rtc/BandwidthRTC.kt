@@ -701,17 +701,18 @@ class BandwidthRTC(
             // onStreamUnavailable (R-124)
             val unannounced = !endedInBatch && r != null &&
                 synchronized(r.newStreams) { r.newStreams.remove(streamId) != null }
-            if (!endedInBatch) {
-                remoteStreams.remove(streamId)
-            }
             if (endedInBatch) {
                 Logger.info("Stream $streamId removed during the recovery - reported ended once it completes")
             } else if (unannounced) {
                 Logger.info("Stream $streamId ended before the recovery completed - never announced")
+                remoteStreams.remove(streamId)
             } else {
                 Logger.info("onStreamUnavailable: $streamId")
                 onCallStreamUnavailable(streamId)
                 safeCallback("onStreamUnavailable") { onStreamUnavailable?.invoke(streamId) }
+                // Disposed only now: the stream object stays valid until the callback has returned
+                // (facade contract point 13), as at a recovery's end and at the session's end
+                remoteStreams.remove(streamId)
             }
         }
         pcMgr.onDtmfSent = { event -> safeCallback("onDtmfSent") { onDtmfSent?.invoke(event) } }

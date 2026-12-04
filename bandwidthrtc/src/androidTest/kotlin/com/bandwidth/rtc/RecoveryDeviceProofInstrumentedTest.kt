@@ -752,6 +752,68 @@ class RecoveryDeviceProofInstrumentedTest {
         return "mode=$mode communicationDevice=$device speakerphoneOn=${audio.isSpeakerphoneOn}"
     }
 
+    /**
+     * R-128: an ordinary call end, with no recovery anywhere. The far end hangs up, so the gateway
+     * sends a subscribe offer without the call's track. WebRTC disposes the remote track's Java
+     * object while it applies that offer, before it reports the stream removed; the SDK must still
+     * tell the application exactly once, with the stream it announced still usable inside the
+     * callback, and nothing may escape back into WebRTC's observer (that aborts the whole app,
+     * which is how this test fails: the instrumentation reports the process crashed).
+     */
+    @Test
+    fun r128_aPlainCallEndReachesOnStreamUnavailableOnceAndTheAppKeepsRunning() {
+        val call = startCall("R-128", gateway)
+        val callStream = call.available.single()
+        assertEquals(CALL_STREAM_ID, callStream.streamId)
+
+        // Replaces startCall's handler: also records what the announced stream looks like while
+        // the application is being told it ended
+        val ended = Collections.synchronizedList(mutableListOf<String>())
+        val seenInside = Collections.synchronizedList(mutableListOf<String>())
+        call.sdk.onStreamUnavailable = { id ->
+            ended.add(id)
+            val media = callStream.mediaStream
+            seenInside.add(
+                runCatching { "id=${media.id} tracks=${media.audioTracks.size}" }
+                    .getOrElse { e -> "<${e.javaClass.simpleName}: ${e.message}>" }
+            )
+        }
+
+        // ---- The far end hangs up: a subscribe offer without the call's track ----
+        gateway.markLoss()
+        val offer = gateway.endStream(CALL_STREAM_ID)
+        val notification = buildJsonObject {
+            put("sdpOffer", offer)
+            put("peerType", "subscribe")
+        }
+        gateway.fire("sdpOffer", notification.toString())
+        Log.i(TAG, "R-128: fired a subscribe offer without $CALL_STREAM_ID")
+
+        assertTrue("onStreamUnavailable within 10 s", awaitSize(ended, 1, 10))
+        // Lets a second (wrong) onStreamUnavailable and the subscribe answer land before they are counted
+        val deadline = System.currentTimeMillis() + 5_000
+        while (gateway.callsSinceLoss().none { it == "answerSdp(subscribe)" } && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50)
+        }
+        Thread.sleep(500)
+        val calls = gateway.callsSinceLoss()
+        Log.i(
+            TAG,
+            "R-128 onStreamUnavailable=$ended insideCallback=$seenInside rpc=$calls " +
+                "connected=${call.sdk.isConnected} onStreamAvailable=${call.available.size} onStreamRecovered=${call.recovered.size}"
+        )
+
+        assertEquals("onStreamUnavailable exactly once, for the call", listOf(CALL_STREAM_ID), ended)
+        assertTrue(
+            "the announced stream is still usable inside onStreamUnavailable: $seenInside",
+            seenInside.single().startsWith("id=")
+        )
+        assertTrue("the subscribe offer was answered", calls.contains("answerSdp(subscribe)"))
+        assertTrue("the session is still connected after a call end", call.sdk.isConnected)
+        assertEquals("no recovery for a call end", 0, call.recovered.size)
+        Log.i(TAG, "R-128 PASS")
+    }
+
     // -------------------------------------------------------------------------
     // Shared steps
     // -------------------------------------------------------------------------
@@ -1185,6 +1247,23 @@ class RecoveryDeviceProofInstrumentedTest {
                 }
             }
             peers.forEach { runCatching { it.dispose() } }
+        }
+
+        /**
+         * The far end of [streamId] hangs up: the current subscribe peer stops sending its track,
+         * and the gateway's next subscribe offer, returned here, no longer carries it (as the
+         * server's offer after a call ends). The caller sends it to the SDK as an sdpOffer event.
+         */
+        fun endStream(streamId: String): String {
+            val pc = synchronized(lock) { gwSubscribe } ?: error("no gateway subscribe peer")
+            val trackId = synchronized(lock) { currentTracks[streamId] } ?: error("no track for $streamId")
+            val sender = pc.senders.firstOrNull { it.track()?.id() == trackId } ?: error("no sender for $trackId")
+            check(pc.removeTrack(sender)) { "removeTrack($trackId) failed" }
+            setDescription(pc, create(pc, offer = true), local = true)
+            synchronized(lock) {
+                currentTracks.remove(streamId)
+            }
+            return pc.localDescription.description
         }
 
         fun dispose() {
