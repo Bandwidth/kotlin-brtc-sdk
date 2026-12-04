@@ -1,6 +1,7 @@
 package com.bandwidth.rtc.media
 
 import android.Manifest
+import android.os.SystemClock
 import android.util.Log
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -27,6 +28,7 @@ import org.webrtc.PeerConnectionFactory
 import org.webrtc.RtpReceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -47,6 +49,10 @@ class RemoteStreamFacadeInstrumentedTest {
     private var trackCounter = 0
     private val localSources = mutableListOf<AudioSource>()
     private val localTracks = mutableListOf<AudioTrack>()
+
+    /** Run on WebRTC's thread at the start of every onAddTrack of a receiving peer, when set. */
+    @Volatile
+    private var inTrackCallback: (() -> Unit)? = null
 
     @Before
     fun setUp() {
@@ -206,6 +212,70 @@ class RemoteStreamFacadeInstrumentedTest {
         second.sender.dispose()
     }
 
+    /**
+     * A probe of the library, not of the SDK: which calls on a remote track and on a stream object
+     * run on WebRTC's own signaling thread? For each call, WebRTC's thread is held inside a peer
+     * connection callback (onAddTrack of a renegotiation, one round per call) while a second thread
+     * makes the call, given [HOLD_MS]. A call that completes only once the callback returns runs on
+     * that thread: a thread that holds a lock across such a call, while a callback waits for the
+     * same lock, never gets out (a deadlock). Logs one PROBE line under BRTC-PROOF; it asserts only
+     * that every round ran.
+     */
+    @Test
+    fun probeWhichThreadRunsStreamAndTrackCallsWhileAPeerConnectionCallbackIsRunning() {
+        val pair = connectPair("call-1")
+        val holding = factory.createLocalMediaStream("probe-holding")
+        assertTrue("the container takes the remote track", holding.addTrack(pair.remoteTrack))
+        val empty = factory.createLocalMediaStream("probe-empty")
+        val disposable = factory.createLocalMediaStream("probe-disposable")
+        val calls = listOf<kotlin.Pair<String, () -> Unit>>(
+            "track.id()" to { pair.remoteTrack.id() },
+            "stream.removeTrack" to { holding.removeTrack(pair.remoteTrack) },
+            "stream.addTrack" to { empty.addTrack(pair.remoteTrack) },
+            "stream.dispose()" to { disposable.dispose() }
+        )
+        val results = Collections.synchronizedList(mutableListOf<String>())
+        var callbackThread = ""
+        for ((round, call) in calls.withIndex()) {
+            val (name, block) = call
+            val probed = CountDownLatch(1)
+            val done = CountDownLatch(1)
+            inTrackCallback = {
+                inTrackCallback = null
+                callbackThread = Thread.currentThread().name
+                val started = SystemClock.elapsedRealtime()
+                Thread({
+                    block()
+                    done.countDown()
+                }, "probe-$name").start()
+                if (done.await(HOLD_MS, TimeUnit.MILLISECONDS)) {
+                    results.add("$name completed in ${SystemClock.elapsedRealtime() - started} ms while the callback was held")
+                } else {
+                    results.add("$name did NOT complete within $HOLD_MS ms while the callback was held")
+                }
+                probed.countDown()
+            }
+
+            // A renegotiation that adds a track: the receiver's onAddTrack runs on WebRTC's thread
+            pair.sender.addTrack(newLocalTrack(), listOf("probe-${round + 2}"))
+            setLocal(pair.sender, create(pair.sender, offer = true))
+            setRemote(pair.receiver, pair.sender.localDescription)
+            assertTrue("round $round ($name) ran inside onAddTrack", probed.await(20, TimeUnit.SECONDS))
+            // A call held up by the callback completes once it has returned
+            assertTrue("$name completed after the callback returned", done.await(10, TimeUnit.SECONDS))
+            setLocal(pair.receiver, create(pair.receiver, offer = false))
+            setRemote(pair.sender, pair.receiver.localDescription)
+        }
+        Log.i(TAG, "PROBE callback thread=$callbackThread; ${results.joinToString("; ")}")
+
+        holding.audioTracks.clear()
+        holding.dispose()
+        empty.audioTracks.clear()
+        empty.dispose()
+        pair.receiver.dispose()
+        pair.sender.dispose()
+    }
+
     // -------------------------------------------------------------------------
     // A loopback pair: [sender] plays the gateway, [receiver] the SDK's subscribing peer
     // -------------------------------------------------------------------------
@@ -261,6 +331,11 @@ class RemoteStreamFacadeInstrumentedTest {
             }
 
             override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+                val probe = inTrackCallback
+                if (probe != null) {
+                    probe()
+                    return
+                }
                 remoteStream = streams?.firstOrNull()
                 remoteTrack = receiver?.track() as? AudioTrack
                 trackAdded.countDown()
@@ -351,5 +426,9 @@ class RemoteStreamFacadeInstrumentedTest {
         override fun onRemoveStream(stream: MediaStream?) {}
         override fun onDataChannel(dataChannel: DataChannel?) {}
         override fun onRenegotiationNeeded() {}
+    }
+
+    private companion object {
+        const val HOLD_MS = 3_000L
     }
 }
