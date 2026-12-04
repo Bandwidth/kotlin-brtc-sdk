@@ -251,7 +251,6 @@ class BandwidthRTC(
     private class Recovery(
         /** The application's session this recovery belongs to. */
         val session: AppSession,
-        val subscribeStreams: List<SubscribeStreamRef>,
         val streamsAtLoss: Set<String>,
         /**
          * The remote track ids each stream's object held when the connection was lost: the tracks
@@ -268,6 +267,13 @@ class BandwidthRTC(
         val handOver: CompletableDeferred<Unit>? = null
     ) {
         lateinit var job: Job
+
+        /**
+         * The streams of the lost subscribing peer connection, by mid, that recoverSession asks the
+         * gateway for. Read once the loss has been decided, with no lock held (see
+         * [onConnectionLost]), and set before [job] starts, which is the only reader.
+         */
+        var subscribeStreams: List<SubscribeStreamRef> = emptyList()
 
         /** Completed when the window for starting new attempts has ended. */
         val windowEnded = CompletableDeferred<Unit>()
@@ -411,6 +417,15 @@ class BandwidthRTC(
      * It exists only so that test is deterministic; nothing in the SDK sets it.
      */
     internal var afterDisconnectDecided: (() -> Unit)? = null
+
+    /**
+     * Test hook, called in onConnectionLost before it takes the lifecycle lock. Lets a test hold
+     * WebRTC's thread there, with a failed peer connection already taken for a loss, while another
+     * thread handles a socket close, which no suspension point exposes otherwise. It exists only so
+     * that test is deterministic; nothing in the SDK sets it.
+     */
+    @Volatile
+    internal var beforeConnectionLostLocked: (() -> Unit)? = null
 
     private var callStatsTraceJob: Job? = null
 
@@ -1411,6 +1426,7 @@ class BandwidthRTC(
         // handed over by connect() once it stops setting the session up. Before that reply,
         // connect() fails on its own.
         val duringSetup: Boolean
+        beforeConnectionLostLocked?.invoke()
         synchronized(lifecycleLock) {
             duringSetup = sessionState.value == SessionState.CONNECTING && setupReplyReceived && setupLoss == null
             if (sessionState.value != SessionState.CONNECTED && !duringSetup) {
@@ -1436,7 +1452,6 @@ class BandwidthRTC(
                 val windowMs = options?.recoveryWindowMs ?: RtcOptions().recoveryWindowMs
                 r = Recovery(
                     session = session,
-                    subscribeStreams = pcMgr?.remoteStreamRefs() ?: emptyList(),
                     streamsAtLoss = remoteStreams.streamIds(),
                     trackIdsAtLoss = remoteStreams.attachedTrackIds(),
                     windowDeadline = clock() + windowMs,
@@ -1448,6 +1463,18 @@ class BandwidthRTC(
                 if (duringSetup) {
                     setupLoss = SetupLoss(recovery = r, terminalError = null, session = session)
                 }
+            }
+        }
+        if (r != null) {
+            // Read with no lock held: reading the remote description waits for WebRTC's signaling
+            // thread, which takes the lifecycle lock above when it reports a failed peer connection.
+            // A socket close and a failed peer connection arriving together would otherwise wait
+            // for each other for good, and connect() and disconnect() behind them. Reading it here
+            // rather than under the lock changes nothing: the lock never kept the description from
+            // changing, and the socket that offered it is gone. Guarded: the recovery has to start
+            // whatever the media layer throws
+            r.subscribeStreams = mediaCall("read the streams of the lost subscribing connection", emptyList()) {
+                pcMgr?.remoteStreamRefs() ?: emptyList()
             }
         }
         Logger.warn("Connection to the gateway lost: $reason")

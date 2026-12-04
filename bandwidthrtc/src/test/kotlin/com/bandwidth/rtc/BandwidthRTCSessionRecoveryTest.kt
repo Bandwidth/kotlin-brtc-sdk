@@ -40,6 +40,8 @@ import java.util.Collections
 import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 /**
  * Session recovery: any loss of the gateway connection the application did not ask for is
@@ -232,6 +234,57 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(listOf(SubscribeStreamRef("remote-1", "1")), params.captured.subscribeStreams)
         // setMediaPreferences is not sent on a recovery socket
         coVerify(exactly = 0) { sig.setMediaPreferences(any()) }
+    }
+
+    /**
+     * The streams held at a loss are read from the subscribing peer connection, and WebRTC answers
+     * that read only on its signaling thread. Here that thread is reporting a failed peer connection
+     * at the same moment: it has already taken the failure for a loss and is on its way into the
+     * SDK (held at the hook until the read has started) while the socket close is handled on another
+     * thread. The read must not wait for that thread with an SDK lock held, or neither gets out.
+     */
+    @Test
+    fun `R-01 R-20 a socket close and a failed peer connection at the same moment do not wait for each other`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val signalingThreadInSdk = CountDownLatch(1)
+        val readStarted = CountDownLatch(1)
+        val signalingThreadDone = CountDownLatch(1)
+        // WebRTC's signaling thread, delivering the failed peer connection
+        val signalingThread = Thread({
+            subscribeIce.captured(PeerConnection.IceConnectionState.FAILED)
+            signalingThreadDone.countDown()
+        }, "fake-signaling-thread")
+        brtc.beforeConnectionLostLocked = {
+            if (Thread.currentThread() === signalingThread) {
+                signalingThreadInSdk.countDown()
+                readStarted.await(5, TimeUnit.SECONDS)
+            }
+        }
+        var readGotItsAnswer = false
+        every { pcm.remoteStreamRefs() } answers {
+            readStarted.countDown()
+            // As the library's read does: answered once WebRTC's thread is free
+            readGotItsAnswer = signalingThreadDone.await(5, TimeUnit.SECONDS)
+            listOf(SubscribeStreamRef("remote-1", "1"))
+        }
+        signalingThread.start()
+        // The failure was taken for a loss of the connected session before the close below
+        assertTrue(signalingThreadInSdk.await(5, TimeUnit.SECONDS))
+
+        handlers["close"]?.invoke("1006")
+        signalingThread.join(10_000)
+
+        assertTrue("the read of the streams held at the loss waited on WebRTC's thread, which waited on the SDK", readGotItsAnswer)
+        assertFalse("WebRTC's thread got out", signalingThread.isAlive)
+        advanceUntilIdle()
+        // One recovery, with the streams read, and the session back
+        val params = slot<RecoverSessionParams>()
+        coVerify(exactly = 1) { sig.recoverSession(capture(params)) }
+        assertEquals(listOf(SubscribeStreamRef("remote-1", "1")), params.captured.subscribeStreams)
+        assertTrue(brtc.isConnected)
+        brtc.beforeConnectionLostLocked = null
+        brtc.disconnect()
     }
 
     @Test
