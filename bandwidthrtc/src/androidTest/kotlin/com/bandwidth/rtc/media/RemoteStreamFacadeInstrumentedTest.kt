@@ -232,6 +232,8 @@ class RemoteStreamFacadeInstrumentedTest {
                 empty.audioTracks.add(pair.remoteTrack)
                 empty.audioTracks.remove(pair.remoteTrack)
             },
+            // What a lost connection reads for the recovery: the subscribing connection's streams
+            "peerConnection.remoteDescription" to { pair.receiver.remoteDescription },
             "peerConnection.getStats" to { pair.receiver.getStats { } },
             "stream.removeTrack" to { holding.removeTrack(pair.remoteTrack) },
             "stream.addTrack" to { empty.addTrack(pair.remoteTrack) },
