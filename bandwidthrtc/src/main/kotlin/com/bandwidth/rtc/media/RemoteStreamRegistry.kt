@@ -222,7 +222,7 @@ internal class RemoteStreamRegistry {
      * [mediaCall]): this runs inside WebRTC's observer callbacks too, where an exception aborts the app.
      */
     private fun detach(container: MediaStream, track: AudioTrack) {
-        val removed = mediaCall("take a remote track out of its stream object", false) {
+        val removed = mediaCall("take a remote track out of its stream object", false, disposedTrackExpected = true) {
             container.removeTrack(track)
             true
         }
@@ -232,7 +232,8 @@ internal class RemoteStreamRegistry {
     }
 
     /** The id of a remote track, or null once WebRTC has disposed it (see [detach]). */
-    private fun idOf(track: AudioTrack): String? = mediaCall("read a remote track's id", null) { track.id() }
+    private fun idOf(track: AudioTrack): String? =
+        mediaCall("read a remote track's id", null, disposedTrackExpected = true) { track.id() }
 
     companion object {
         /**

@@ -11,6 +11,9 @@ import com.bandwidth.rtc.signaling.rpc.SdpOffer
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
 import com.bandwidth.rtc.signaling.rpc.SubscribeStreamRef
 import com.bandwidth.rtc.types.*
+import com.bandwidth.rtc.util.LogLevel
+import com.bandwidth.rtc.util.LogSink
+import com.bandwidth.rtc.util.Logger
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
@@ -2646,11 +2649,25 @@ class BandwidthRTCSessionRecoveryTest {
         every { disposed.id() } throws IllegalStateException("MediaStreamTrack has been disposed.")
         every { container.removeTrack(disposed) } throws IllegalStateException("MediaStreamTrack has been disposed.")
 
-        streamUnavailableSlot.captured("call-1")
-        advanceUntilIdle()
+        // A plain call end is not a fault: nothing at WARN or above, which an app developer would
+        // read as one (the disposed track is the expected case here)
+        val warnings = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val sink = LogSink { level, _, message ->
+            if (level <= LogLevel.WARN && level != LogLevel.OFF) {
+                warnings.add("$level $message")
+            }
+        }
+        Logger.addSink(sink)
+        try {
+            streamUnavailableSlot.captured("call-1")
+            advanceUntilIdle()
+        } finally {
+            Logger.removeSink(sink)
+        }
 
         assertEquals(listOf("unavailable call-1", "container disposed"), events)
         assertTrue("the container keeps no remote track", container.audioTracks.isEmpty())
+        assertEquals("no warning at a plain call end", emptyList<String>(), warnings)
     }
 
     /**

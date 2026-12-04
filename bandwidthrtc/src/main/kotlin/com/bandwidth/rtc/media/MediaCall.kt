@@ -15,17 +15,34 @@ import kotlinx.coroutines.CancellationException
  * of its objects on its own (a remote track is disposed as soon as an offer removes it), and every
  * later call on such an object throws IllegalStateException.
  */
-internal inline fun <T> mediaCall(what: String, fallback: T, block: () -> T): T =
+internal inline fun <T> mediaCall(
+    what: String,
+    fallback: T,
+    disposedTrackExpected: Boolean = false,
+    block: () -> T
+): T =
     try {
         block()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Logger.warn("Media layer: $what failed (${e.javaClass.simpleName}: ${e.message}) - going on")
+        if (disposedTrackExpected && isDisposedTrack(e)) {
+            // The known case at every ordinary call end, not a fault: only for whoever debugs
+            Logger.debug("Media layer: $what: the track was already disposed by WebRTC")
+        } else {
+            Logger.warn("Media layer: $what failed (${e.javaClass.simpleName}: ${e.message}) - going on")
+        }
         fallback
     }
 
 /** [mediaCall] for a call with no result. */
 internal inline fun mediaCall(what: String, block: () -> Unit) {
-    mediaCall(what, Unit, block)
+    mediaCall(what, Unit, block = block)
 }
+
+/**
+ * WebRTC's error for a track whose Java object it has already disposed. Expected where a call
+ * ended: an offer that removes a remote track disposes it before WebRTC reports the stream removed.
+ */
+internal fun isDisposedTrack(e: Exception): Boolean =
+    e is IllegalStateException && e.message?.startsWith("MediaStreamTrack has been disposed") == true
