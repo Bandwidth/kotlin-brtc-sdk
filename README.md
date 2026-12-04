@@ -306,6 +306,10 @@ Returned by `publish()` and delivered to `onStreamAvailable`.
 | `alias` | `String?` | Optional display name set at publish time |
 | `mediaStream` | `MediaStream` | Underlying WebRTC `MediaStream` |
 
+A stream object delivered to `onStreamAvailable` is for reading its tracks (to play, mute or
+measure them), not for adding to another peer connection of your own: its tracks are not attached
+to it inside the media library, so a peer connection given that object receives no tracks.
+
 ---
 
 ### `ReadyMetadata`
