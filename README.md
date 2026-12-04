@@ -182,7 +182,13 @@ a new default network becoming available) starts a recovery instead of ending th
   connection it was adding its track to closed under it) and leaves nothing published: the
   recovery neither presents nor republishes its stream; to try again, call `publish` at
   `onReconnected`, not at `onReady`: the session's first `ready` can arrive on the reconnection
-  shortly before `onReconnected`, while actions are still refused. `unpublish` always succeeds locally: the
+  shortly before `onReconnected`, while actions are still refused. The one exception: a `publish`
+  whose offer had already been sent when the connection was lost, and whose answer was lost with
+  it, is kept. The recovery presents and publishes its stream again with the others, and `publish`
+  returns that stream once the recovery has completed. It fails once instead, and its media is
+  released: with the terminal error if the session ends for good, with `NotConnected` on
+  `disconnect()` or if the stream is unpublished meanwhile, or with the republish error if the
+  session came back but the stream could not be offered again. `unpublish` always succeeds locally: the
   stream's media is released at once, and one in flight across a loss returns normally with
   nothing sent.
 - If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,

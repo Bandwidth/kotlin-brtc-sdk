@@ -18,6 +18,7 @@ import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -4155,6 +4156,266 @@ class BandwidthRTCSessionRecoveryTest {
             // Stops the client's ping loop, which runs on this test's clock, whatever happened
             client.closeWithoutLeave()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // R-135: a publish() whose offer was written and whose answer was lost with the connection is
+    // kept, republished, and completes with the recovery
+    // -------------------------------------------------------------------------
+
+    /**
+     * publish() of [local] writes its offer on the session's socket, and the connection is lost
+     * before the answer. With [requestFailsFirst] the pending request fails with the socket's code
+     * before the close event is delivered (that event comes on another thread); otherwise the close
+     * event comes first. Offers after it (the republish) are answered. Returns the publish() in flight.
+     */
+    private fun TestScope.publishWrittenThenLost(
+        brtc: BandwidthRTC,
+        local: MediaStream,
+        requestFailsFirst: Boolean = false
+    ): Deferred<Result<RtcStream>> {
+        every { pcm.addLocalTracks(any()) } returns local
+        every { pcm.republishLocalStream(any(), any()) } returns local
+        val answer = CompletableDeferred<OfferSdpResult>()
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers { answer.await() }
+        val publishing = async { runCatching { brtc.publish(audio = true) } }
+        runCurrent()
+        coVerify(exactly = 1) { sig.offerSdp(any(), "publish") }
+        coEvery { sig.offerSdp(any(), "publish") } returns OfferSdpResult("answer")
+        answer.completeExceptionally(BandwidthRTCError.WebSocketDisconnected(1006))
+        if (requestFailsFirst) {
+            runCurrent()
+        }
+        handlers["close"]?.invoke("1006")
+        return publishing
+    }
+
+    @Test
+    fun `R-135 (a) at the loss publish() does not fail - it stays pending while the recovery runs`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val recoverAnswer = CompletableDeferred<Unit>()
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            recoverAnswer.await()
+            recovered
+        }
+
+        val publishing = publishWrittenThenLost(brtc, mockStream("local-1"))
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        assertFalse("publish() stays pending while the recovery runs", publishing.isCompleted)
+        recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(publishing.await().isSuccess)
+        brtc.disconnect()
+    }
+
+    /**
+     * Each socket has its own client here, so the close event of the lost socket, whenever it is
+     * delivered, is that socket's and not the recovery's.
+     */
+    @Test
+    fun `R-135 (b) its stream is kept, presented in recoverSession and republished once by the recovery, with no second stream`() = runTest {
+        for (requestFailsFirst in listOf(false, true)) {
+            clearMocks(pcm, answers = false, recordedCalls = true)
+            val clients = OwnClients(this)
+            val brtc = clients.brtc
+            brtc.connect(authParams)
+            val first = clients.made.single()
+            val local = mockStream("local-1")
+            every { pcm.addLocalTracks(any()) } returns local
+            every { pcm.republishLocalStream(any(), any()) } returns local
+            val answer = CompletableDeferred<OfferSdpResult>()
+            coEvery { first.offerSdp(any(), "publish") } coAnswers { answer.await() }
+            val publishing = async { runCatching { brtc.publish(audio = true) } }
+            runCurrent()
+
+            // The loss: the written offer's request fails with the socket's code, and the close
+            // event comes after it or before it
+            answer.completeExceptionally(BandwidthRTCError.WebSocketDisconnected(1006))
+            if (requestFailsFirst) {
+                runCurrent()
+            }
+            clients.handlers[0]["close"]?.invoke("1006")
+            clients.recoverAnswer.complete(Unit)
+            advanceUntilIdle()
+
+            val order = "requestFailsFirst=$requestFailsFirst"
+            assertEquals("$order: one recovery, one attempt", 2, clients.made.size)
+            val attempt = clients.made[1]
+            coVerify(exactly = 1) { attempt.recoverSession(match { it.publishStreamIds == listOf("local-1") }) }
+            // The recovery's one republish offer
+            coVerify(exactly = 1) { attempt.offerSdp(any(), "publish") }
+            verify(exactly = 1) { pcm.republishLocalStream("local-1", true) }
+            // No second stream: the track was added once
+            verify(exactly = 1) { pcm.addLocalTracks(any()) }
+            assertTrue(order, publishing.await().isSuccess)
+            brtc.disconnect()
+        }
+    }
+
+    @Test
+    fun `R-135 (c) once the recovery has republished it, publish() completes with that same stream - no unavailable notice, the session callbacks as today`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        val local = mockStream("local-1")
+
+        val publishing = publishWrittenThenLost(brtc, local)
+        advanceUntilIdle()
+
+        val result = publishing.await()
+        assertTrue("publish() completed: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals("local-1", result.getOrThrow().streamId)
+        assertSame(local, result.getOrThrow().mediaStream)
+        assertEquals(listOf("reconnecting", "reconnected"), events)
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-135 (d) if the recovery ends for good, publish() fails with the terminal error and the media the SDK captured for it is released`() = runTest {
+        val brtc = buildBrtc(this)
+        var reported: Throwable? = null
+        brtc.onError = { reported = it }
+        brtc.connect(authParams, RtcOptions(recoveryWindowMs = 2_000))
+        coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
+
+        val publishing = publishWrittenThenLost(brtc, mockStream("local-1"))
+        advanceUntilIdle()
+
+        val error = publishing.await().exceptionOrNull() as? BandwidthRTCError
+        assertNotNull(error)
+        assertSame("the terminal error the app was given", reported, error)
+        assertTrue(error!!.terminal)
+        assertEquals(BandwidthRTCErrorCode.CONNECTION_LOST, error.errorCode)
+        // The session's media, the captured microphone track included, is released
+        verify(exactly = 1) { pcm.cleanup() }
+        assertFalse(brtc.isConnected)
+    }
+
+    @Test
+    fun `R-135 (e) disconnect() while it is pending - publish() fails with the not-connected error and its media is released`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val recoverAnswer = CompletableDeferred<Unit>()
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            recoverAnswer.await()
+            recovered
+        }
+        val publishing = publishWrittenThenLost(brtc, mockStream("local-1"))
+        advanceUntilIdle()
+        assertFalse(publishing.isCompleted)
+
+        brtc.disconnect()
+        runCurrent()
+
+        assertTrue("publish() failed as disconnect() was called", publishing.isCompleted)
+        val error = publishing.await().exceptionOrNull()
+        assertTrue("NotConnected, got $error", error is BandwidthRTCError.NotConnected)
+        verify(atLeast = 1) { pcm.removeLocalTracks("local-1") }
+        recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `R-135 (f) a second loss during the recovery - publish() stays pending across it and completes once, when the recovery completes`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val params = mutableListOf<RecoverSessionParams>()
+        coEvery { sig.recoverSession(capture(params)) } returns recovered
+        val local = mockStream("local-1")
+
+        val publishing = publishWrittenThenLost(brtc, local)
+        // The first attempt's republish offer is lost with that attempt's connection (R-125)
+        var republishOffers = 0
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers {
+            republishOffers++
+            if (republishOffers == 1) {
+                handlers["close"]?.invoke("1006")
+                throw BandwidthRTCError.WebSocketDisconnected(1006)
+            }
+            OfferSdpResult("answer")
+        }
+        advanceUntilIdle()
+
+        assertEquals("two attempts, both presenting the stream", listOf(listOf("local-1"), listOf("local-1")), params.map { it.publishStreamIds })
+        assertEquals(2, republishOffers)
+        val result = publishing.await()
+        assertTrue("completed once: ${result.exceptionOrNull()}", result.isSuccess)
+        assertSame(local, result.getOrThrow().mediaStream)
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-135 (g) nothing else is kept - a hang-up waiting for its reply at the same loss fails and is never sent again`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val hangupReply = CompletableDeferred<HangupResult>()
+        coEvery { sig.hangupConnection(any(), any()) } coAnswers { hangupReply.await() }
+        val hangingUp = async { runCatching { brtc.hangupConnection("call-1", EndpointType.CALL_ID) } }
+        runCurrent()
+        // The same loss fails the hang-up waiting for its reply
+        hangupReply.completeExceptionally(BandwidthRTCError.WebSocketDisconnected(1006))
+
+        val publishing = publishWrittenThenLost(brtc, mockStream("local-1"))
+        advanceUntilIdle()
+
+        assertTrue(hangingUp.await().isFailure)
+        assertTrue(publishing.await().isSuccess)
+        coVerify(exactly = 1) { sig.hangupConnection(any(), any()) }
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-135 (h) the recovery completes but the republish of that stream fails - publish() fails once with that republish error, and the stream is taken off the peer`() = runTest {
+        val brtc = buildBrtc(this)
+        val errors = mutableListOf<Throwable>()
+        brtc.onError = { errors.add(it) }
+        brtc.connect(authParams)
+
+        val publishing = publishWrittenThenLost(brtc, mockStream("local-1"))
+        coEvery { sig.offerSdp(any(), "publish") } throws BandwidthRTCError.RpcError(500, "offer rejected")
+        advanceUntilIdle()
+
+        val error = publishing.await().exceptionOrNull() as? BandwidthRTCError
+        assertNotNull(error)
+        assertEquals(BandwidthRTCErrorCode.REPUBLISH_FAILED, error!!.errorCode)
+        assertEquals("the same error the app got in onError", listOf<Throwable>(error), errors)
+        verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+        // The session stays up
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-135 (i) the stream is unpublished while its publish() is pending - publish() fails with the not-connected error and the recovery does not offer it`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val params = mutableListOf<RecoverSessionParams>()
+        coEvery { sig.recoverSession(capture(params)) } returns recovered
+        val socketOpens = CompletableDeferred<Unit>()
+        coEvery { sig.connect(any(), any(), 1) } coAnswers { socketOpens.await() }
+        val local = mockStream("local-1")
+        val publishing = publishWrittenThenLost(brtc, local)
+        runCurrent()
+        assertFalse(publishing.isCompleted)
+
+        // By the stream's id: the app has no stream object until publish() returns
+        brtc.unpublish(RtcStream(mediaStream = local, mediaTypes = listOf(MediaType.AUDIO)))
+        runCurrent()
+
+        val error = publishing.await().exceptionOrNull()
+        assertTrue("NotConnected, got $error", error is BandwidthRTCError.NotConnected)
+        socketOpens.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(listOf(emptyList<String>()), params.map { it.publishStreamIds })
+        // Only the written offer: nothing republished
+        coVerify(exactly = 1) { sig.offerSdp(any(), "publish") }
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
     }
 
     // -------------------------------------------------------------------------
