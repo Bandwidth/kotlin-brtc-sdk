@@ -1128,7 +1128,15 @@ class BandwidthRTC(
         }
     }
 
-    /** Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp. */
+    /**
+     * Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp.
+     *
+     * Fails at once with [BandwidthRTCError.NotConnected] during a session recovery. One already in
+     * flight when the connection is lost (still waiting for the publishing connection, say) fails
+     * too and is never sent later, also when its wait outlasts the reconnection: it throws
+     * [BandwidthRTCError.NotConnected], or [BandwidthRTCError.PublishFailed] when the connection it
+     * was adding its track to was closed under it, and leaves nothing published.
+     */
     suspend fun publish(audio: Boolean = true, alias: String? = null): RtcStream {
         Logger.info("BandwidthRTC publish() called audio=$audio alias=$alias")
         rejectWhileRecovering("publish")
@@ -1148,10 +1156,25 @@ class BandwidthRTC(
         val stream = publishMutex.withLock {
             val mediaStream = pcManager.addLocalTracks(audio = audio)
 
-            val localOffer = pcManager.createPublishOffer()
-            Logger.debug("Created publish offer with local tracks")
-
-            val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
+            var offerAttempted = false
+            val result = try {
+                val localOffer = pcManager.createPublishOffer()
+                Logger.debug("Created publish offer with local tracks")
+                offerAttempted = true
+                signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
+            } catch (e: Exception) {
+                // Refused because the connection was lost before the offer went out (the closed
+                // client refuses a request with NotConnected and writes nothing, or the offer
+                // could not even be made after the loss): nothing stays published, so a later
+                // recovery neither presents nor republishes the stream. An offer that was written
+                // and whose answer was lost keeps its stream, as before.
+                val lost = signaling !== signalingClient || !isConnected
+                val neverSent = e is BandwidthRTCError.NotConnected || (!offerAttempted && lost)
+                if (e !is CancellationException && neverSent) {
+                    mediaCall("take back a stream whose offer never went out") { pcManager.removeLocalTracks(mediaStream.id) }
+                }
+                throw e
+            }
             Logger.debug("Server answered publish offer")
 
             pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)
@@ -1168,7 +1191,16 @@ class BandwidthRTC(
         return stream
     }
 
-    /** Unpublish a previously published stream. */
+    /**
+     * Unpublish a previously published stream. The stream's media is released at once, then the
+     * change is renegotiated with the gateway.
+     *
+     * Always succeeds locally. During a session recovery it only releases the media, at once, and
+     * returns. One already in flight when the connection is lost releases the media too and returns
+     * normally; its renegotiation is never sent, also when its wait outlasts the reconnection. On a
+     * live session, a renegotiation the gateway does not answer throws
+     * [BandwidthRTCError.PublishFailed]; the media is released all the same.
+     */
     suspend fun unpublish(stream: RtcStream) {
         Logger.info("BandwidthRTC unpublish() called: ${stream.streamId}")
         if (recoveryInProgress() != null) {
@@ -1214,7 +1246,16 @@ class BandwidthRTC(
                 val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
                 pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
+            if (signaling !== signalingClient || !isConnected) {
+                // In flight when the connection was lost: the stream is released and nothing is
+                // sent, as for an unpublish() made during the recovery. unpublish() always
+                // succeeds locally; the recovery presents the streams still published
+                Logger.info("unpublish() across a lost connection: released ${stream.streamId} locally (${e.message})")
+                return
+            }
             throw BandwidthRTCError.PublishFailed(
                 "Stream ${stream.streamId} was unpublished locally, but renegotiation with the gateway failed: ${e.message}"
             )
@@ -1349,7 +1390,8 @@ class BandwidthRTC(
             // coroutine cancelled before it starts never runs its body, and would hold the count.
             offersInProgress.update { it + 1 }
             scope.launch {
-                handleSdpOffer(data)
+                // Answered on the client the offer came on, never on one a later attempt installed
+                handleSdpOffer(data, signaling)
             }.invokeOnCompletion {
                 offersInProgress.update { it - 1 }
             }
@@ -2408,7 +2450,7 @@ class BandwidthRTC(
      * restart on the publishing connection; anything else (including a missing peerType, for
      * older gateways) is the existing subscribe renegotiation.
      */
-    private suspend fun handleSdpOffer(data: String) {
+    private suspend fun handleSdpOffer(data: String, via: SignalingClientInterface) {
         Logger.debug("SDP offer received (${data.length} chars)")
         // Every offer is applied and answered, whatever the app did before (VAPI-4678).
         // The session-wide hasActiveCall gate that stood here dropped the next inbound call after a
@@ -2424,17 +2466,21 @@ class BandwidthRTC(
         }
 
         if (notification.peerType == "publish") {
-            handlePublishSdpOffer(notification)
+            handlePublishSdpOffer(notification, via)
         } else {
-            handleSubscribeSdpOffer(notification)
+            handleSubscribeSdpOffer(notification, via)
         }
     }
 
-    private suspend fun handleSubscribeSdpOffer(notification: SDPOfferNotification) {
+    private suspend fun handleSubscribeSdpOffer(notification: SDPOfferNotification, sig: SignalingClientInterface) {
         val pcManager = peerConnectionManager
-        val sig = signaling
-        if (pcManager == null || sig == null) {
-            Logger.error("Subscribe SDP offer received but pcManager or signaling is null")
+        if (pcManager == null) {
+            Logger.error("Subscribe SDP offer received but pcManager is null")
+            return
+        }
+        if (signaling !== sig) {
+            // Came on a connection that is gone: never applied, never answered on another one
+            Logger.info("Subscribe SDP offer from a connection that is no longer the session's - not applied")
             return
         }
 
@@ -2462,11 +2508,15 @@ class BandwidthRTC(
      * for the publish side - this only answers what it sends, it never initiates one itself. Runs
      * under [publishMutex] so it can't interleave with publish()/unpublish()/republishStreams().
      */
-    private suspend fun handlePublishSdpOffer(notification: SDPOfferNotification) {
+    private suspend fun handlePublishSdpOffer(notification: SDPOfferNotification, sig: SignalingClientInterface) {
         val pcManager = peerConnectionManager
-        val sig = signaling
-        if (pcManager == null || sig == null) {
-            Logger.error("Publish SDP offer received but pcManager or signaling is null")
+        if (pcManager == null) {
+            Logger.error("Publish SDP offer received but pcManager is null")
+            return
+        }
+        if (signaling !== sig) {
+            // Came on a connection that is gone: never applied, never answered on another one
+            Logger.info("Publish SDP offer from a connection that is no longer the session's - not applied")
             return
         }
 

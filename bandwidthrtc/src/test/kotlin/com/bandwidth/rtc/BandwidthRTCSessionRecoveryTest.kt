@@ -3238,7 +3238,9 @@ class BandwidthRTCSessionRecoveryTest {
      * the session, the loss closed that client without a leave, and a closed client refuses every
      * request (SignalingClientTest, R-117 (f)). The caller gets NotConnected, whether the wait ends
      * while the reconnection is still waiting for its recoverSession answer or only after the
-     * session is back. Each socket has its own client, made by the factory, as in the SDK.
+     * session is back, and nothing stays published: the local stream it added is taken back, so the
+     * recovery neither presents nor republishes it. Each socket has its own client, made by the
+     * factory, as in the SDK.
      */
     @Test
     fun `R-117 (f) publish() waiting across a loss never sends its offer on the reconnection's connection and fails with NotConnected`() = runTest {
@@ -3263,19 +3265,23 @@ class BandwidthRTCSessionRecoveryTest {
 
             val error = publishing.await().exceptionOrNull()
             assertTrue("$wait: $error", error is BandwidthRTCError.NotConnected)
+            verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
             coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
             clients.recoverAnswer.complete(Unit)
             advanceUntilIdle()
             assertTrue(wait, clients.brtc.isConnected)
             coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+            verify(exactly = 0) { pcm.republishLocalStream(any(), any()) }
             clients.brtc.disconnect()
+            clearMocks(pcm, answers = false, recordedCalls = true)
         }
     }
 
     /**
      * R-117 (f) for unpublish(): one waiting across a loss never writes its offer on the
-     * reconnection's connection. The stream is released locally before the wait, and the refused
-     * request reaches the caller as unpublish()'s PublishFailed, which carries NotConnected's message.
+     * reconnection's connection, and returns normally: the stream is released locally before the
+     * wait and nothing is sent, as for an unpublish() made during the recovery. unpublish() always
+     * succeeds locally.
      */
     @Test
     fun `R-117 (f) unpublish() waiting across a loss never sends its offer on the reconnection's connection`() = runTest {
@@ -3300,15 +3306,43 @@ class BandwidthRTCSessionRecoveryTest {
             runCurrent()
 
             val error = unpublishing.await().exceptionOrNull()
-            assertTrue("$wait: $error", error is BandwidthRTCError.PublishFailed)
-            assertTrue("$wait: ${error?.message}", error?.message?.contains(BandwidthRTCError.NotConnected().message!!) == true)
+            assertNull("$wait: unpublish() returns normally", error)
+            verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
             coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
             clients.recoverAnswer.complete(Unit)
             advanceUntilIdle()
             assertTrue(wait, clients.brtc.isConnected)
             coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
             clients.brtc.disconnect()
+            clearMocks(pcm, answers = false, recordedCalls = true)
         }
+    }
+
+    /**
+     * An sdpOffer is applied and answered only on the connection it came on: a handler launched
+     * for an offer of the lost connection that starts only once the reconnection has installed its
+     * own client applies nothing and answers nothing, on either connection.
+     */
+    @Test
+    fun `R-117 (f) an offer of the lost connection handled after the reconnection installed its client is neither applied nor answered`() = runTest {
+        val clients = OwnClients(this)
+        coEvery { pcm.handleSubscribeSdpOffer(any(), any(), any()) } returns "late-answer"
+        clients.brtc.connect(authParams)
+        clients.handlers[0]["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(2, clients.made.size)
+
+        // The lost connection's offer, its handler starting now
+        clients.handlers[0]["sdpOffer"]?.invoke("{\"sdpOffer\":\"late-offer\",\"peerType\":\"subscribe\",\"sdpRevision\":9}")
+        runCurrent()
+
+        coVerify(exactly = 0) { pcm.handleSubscribeSdpOffer("late-offer", any(), any()) }
+        coVerify(exactly = 0) { clients.made[1].answerSdp("late-answer", any()) }
+        coVerify(exactly = 0) { clients.made[0].answerSdp("late-answer", any()) }
+        clients.recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(clients.brtc.isConnected)
+        clients.brtc.disconnect()
     }
 
     /** Holds the next wait for the publish peer's ICE until the returned deferred completes. */

@@ -171,6 +171,14 @@ a new default network becoming available) starts a recovery instead of ending th
   if the user ended a call while the SDK was recovering, hang it up again then, since the call
   itself survived. `unpublish` releases the stream's media at once. `disconnect()` returns at once and leaves once the session is back. `connect()`
   starts nothing new: it returns when the session is back and throws if it ends.
+- An action already in flight when the connection is lost (one whose request has not gone out yet,
+  such as a `publish` still waiting for the publishing connection) fails and is never sent later,
+  also when its wait outlasts the reconnection: it never goes out on the reconnection's connection.
+  A `publish` refused this way throws an SDK error (`NotConnected`, or `PublishFailed` when the
+  connection it was adding its track to closed under it) and leaves nothing published: the
+  recovery neither presents nor republishes its stream. `unpublish` always succeeds locally: the
+  stream's media is released at once, and one in flight across a loss returns normally with
+  nothing sent.
 - If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,
   then `onError` fires once with `terminal = true` and the last attempt's error. Nothing else
   follows: the SDK never connects as a new device. An attempt whose socket is open when the window
