@@ -841,6 +841,12 @@ class BandwidthRTC(
             // restoring the audio mode from before connect() and clearing the communication
             // device, as at every session end (R-129). An attempt still running reads
             // the media only to rebuild, which it no longer does.
+            // The stream objects first: they were made by the media factory releaseMedia() disposes,
+            // and one disposed after its factory crashes the app. The recovery, which would have
+            // disposed them once answered, finds none left.
+            for (container in remoteStreams.takeAll()) {
+                RemoteStreamRegistry.disposeContainer(container)
+            }
             releaseMedia()
             Logger.info("Disconnect requested during recovery - leaving once the session is back")
             return
@@ -2177,9 +2183,7 @@ class BandwidthRTC(
             hasActiveCall = false
         }
         finishRecovery(r, RecoveryOutcome.FAILED)
-        for (container in containers) {
-            RemoteStreamRegistry.disposeContainer(container)
-        }
+        disposeWhileTheFactoryLives(containers, pcMgrToRelease)
         mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
         mediaCall("release the audio device") { mixingToRelease?.release() }
     }
@@ -2293,11 +2297,28 @@ class BandwidthRTC(
             safeCallback("onError") { onError?.invoke(error) }
         }
 
+        disposeWhileTheFactoryLives(containers, pcMgrToRelease)
+        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
+        mediaCall("release the audio device") { mixingToRelease?.release() }
+    }
+
+    /**
+     * Disposes stream objects the registry handed out, before [owner] (the peer connection manager
+     * whose media factory made them) is released. With no owner left, the factory is already gone
+     * (disconnect() released it during a recovery) and a dispose would call into it: the app would
+     * crash. Such objects are dropped instead; disconnect() disposes the stream objects before it
+     * releases the media, so none is expected here.
+     */
+    private fun disposeWhileTheFactoryLives(containers: List<MediaStream>, owner: PeerConnectionManagerInterface?) {
+        if (owner == null) {
+            if (containers.isNotEmpty()) {
+                Logger.warn("${containers.size} stream object(s) outlived the media that made them - dropped, not disposed")
+            }
+            return
+        }
         for (container in containers) {
             RemoteStreamRegistry.disposeContainer(container)
         }
-        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
-        mediaCall("release the audio device") { mixingToRelease?.release() }
     }
 
     /**

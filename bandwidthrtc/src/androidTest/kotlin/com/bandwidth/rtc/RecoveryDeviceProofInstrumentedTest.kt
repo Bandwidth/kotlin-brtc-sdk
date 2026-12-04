@@ -30,6 +30,7 @@ import com.bandwidth.rtc.types.RtcStream
 import com.bandwidth.rtc.types.StreamRecoveredEvent
 import com.bandwidth.rtc.util.LogLevel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -807,6 +808,57 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "LOCK PASS")
     }
 
+    /**
+     * Scenario 18 leave-connect: disconnect() during a recovery, the recovery then answered and
+     * the leave sent, and connect() at once. disconnect() releases the media, the media factory
+     * included; the leave after the recovery used to dispose the application's stream objects
+     * through that released factory, and the app crashed (SIGSEGV in MediaStream.dispose) or a
+     * connect() waiting for that leave never returned. (A connect() made before the recovery is
+     * answered stops it instead, with no leave: R-114, a unit test.)
+     */
+    @Test
+    fun r129_aConnectRightAfterADisconnectDuringARecoveryStartsANewSessionAndTheAppKeepsRunning() {
+        val call = startCall("LEAVE", gateway)
+        val hold = CountDownLatch(1)
+        gateway.holdRecover = hold
+        loseConnection("LEAVE loss")
+        assertTrue("recoverSession reached", awaitTrue(10) { gateway.callsSinceLoss().contains("recoverSession") })
+        runBlocking { call.sdk.disconnect() }
+        Log.i(TAG, "LEAVE: disconnect() returned during the recovery; the recovery is answered now")
+        gateway.holdRecover = null
+        hold.countDown()
+        val left = awaitTrue(10) { gateway.callsSinceLoss().contains("disconnect") }
+        // The peers the gateway built for the recovery's answer: never used, disposed below
+        val recoveryPeers = gateway.currentPeers()
+        Log.i(TAG, "LEAVE: the leave went out on the recovered connection=$left")
+        val connected = runBlocking {
+            withTimeoutOrNull(20_000) {
+                call.sdk.connect(RtcAuthParams(endpointToken = "device-proof-token"), RtcOptions())
+                true
+            }
+        } ?: false
+        if (!connected) {
+            wedged = true
+        }
+        gateway.disposePeers(recoveryPeers)
+        Log.i(TAG, "LEAVE connected=$connected isConnected=${call.sdk.isConnected} calls=${gateway.callsSinceLoss()}")
+        assertTrue("the leave went out on the recovered connection", left)
+        assertTrue("connect() right after the leave returns", connected)
+        assertTrue("the new session is up", call.sdk.isConnected)
+        Log.i(TAG, "LEAVE PASS")
+    }
+
+    private fun awaitTrue(seconds: Long, condition: () -> Boolean): Boolean {
+        val deadline = System.currentTimeMillis() + seconds * 1000
+        while (!condition()) {
+            if (System.currentTimeMillis() >= deadline) {
+                return false
+            }
+            Thread.sleep(50)
+        }
+        return true
+    }
+
     /** A subscribe sdpOffer event carrying caller details by track id. */
     private fun subscribeOffer(sdp: String, fromByTrackId: Map<String, String>): String = buildJsonObject {
         put("sdpOffer", sdp)
@@ -1338,6 +1390,10 @@ class RecoveryDeviceProofInstrumentedTest {
         @Volatile
         var refuseRecoveries = 0
 
+        /** When set, recoverSession is answered only once it is counted down (up to 30 s). */
+        @Volatile
+        var holdRecover: CountDownLatch? = null
+
         // Stream id -> the track id the first (setMediaPreferences) peer sent it on
         private val firstTrackIds = LinkedHashMap<String, String>()
 
@@ -1474,6 +1530,7 @@ class RecoveryDeviceProofInstrumentedTest {
         override suspend fun recoverSession(params: RecoverSessionParams): RecoverSessionResult {
             calls.add("recoverSession")
             recoverParams.add(params)
+            holdRecover?.await(30, TimeUnit.SECONDS)
             if (refuseRecoveries > 0) {
                 refuseRecoveries--
                 return RecoverSessionResult(recovered = false, reason = "cannotRecover")

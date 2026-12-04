@@ -3489,6 +3489,41 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     /**
+     * R-129 R-66: disconnect() during a recovery disposes the application's stream objects before it
+     * releases the media factory that made them, and the leave once the recovery is answered
+     * disposes none. On a device a stream object disposed after its factory crashes the app (the
+     * leave after the recovery did, on a connect() made at once after the disconnect()).
+     */
+    @Test
+    fun `R-129 R-66 disconnect() during a recovery disposes the stream objects before the media factory, and the leave after the recovery disposes none`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        val container = containers.getValue("call-1")
+        coEvery { sig.recoverSession(any()) } coAnswers {
+            delay(1_000)
+            recovered
+        }
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        brtc.disconnect()
+
+        verifyOrder {
+            container.dispose()
+            pcm.cleanup()
+        }
+        advanceUntilIdle()
+        // The leave went out once the recovery was answered, and nothing was disposed after the media
+        coVerify(exactly = 1) { sig.disconnect() }
+        verify(exactly = 1) { container.dispose() }
+        brtc.connect(authParams)
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    /**
      * R-130 (Kotlin only): hasActiveCall keeps main's values and gates nothing: true from connect()
      * (with no call at all) and from requestOutboundConnection(), false after a successful
      * hang-up and at the session's end. Only these four points here; an ICE
