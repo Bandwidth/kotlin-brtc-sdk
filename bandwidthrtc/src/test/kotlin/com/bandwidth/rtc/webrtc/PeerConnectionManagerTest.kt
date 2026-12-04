@@ -815,8 +815,13 @@ class PeerConnectionManagerTest {
         manager.removeLocalTracks("nonexistent-stream-id") // should not throw
     }
 
+    /**
+     * An unpublished stream's sender goes and its capture stops at once, but its track and source
+     * are disposed only in cleanup(): a recovery's republish may have read the track just before the
+     * stream was taken out, and would call into a disposed track, a native crash.
+     */
     @Test
-    fun `removeLocalTracks removes senders and disposes tracks`() {
+    fun `removeLocalTracks removes the senders and stops the capture at once, and disposes the track and source only at cleanup`() {
         manager.setupPublishingPeerConnection()
 
         val mockAudioTrack = mockk<AudioTrack>(relaxed = true)
@@ -840,8 +845,12 @@ class PeerConnectionManagerTest {
 
         verify { mockPublishPc.removeTrack(mockSender) }
         verify { mockAudioTrack.setEnabled(false) }
-        verify { mockAudioTrack.dispose() }
-        verify { mockAudioSource.dispose() }
+        verify(exactly = 0) { mockAudioTrack.dispose() }
+        verify(exactly = 0) { mockAudioSource.dispose() }
+
+        manager.cleanup()
+        verify(exactly = 1) { mockAudioTrack.dispose() }
+        verify(exactly = 1) { mockAudioSource.dispose() }
     }
 
     // -------------------------------------------------------------------------
@@ -1336,9 +1345,14 @@ class PeerConnectionManagerTest {
 
         // A re-attached ended track produces a sender that never sends RTP, so it must be replaced.
         assertEquals(freshStream, result)
-        verify { endedTrack.dispose() }
         verify { mockPublishPc.addTrack(freshTrack, any()) }
         verify(exactly = 0) { mockPublishPc.addTrack(endedTrack, any()) }
+        // The ended track is disposed at the session's end, not while a republish may still read it
+        verify(exactly = 0) { endedTrack.dispose() }
+        // The fresh stream is a mock without a track list, which cleanup() would walk
+        publishedStreamsMap().clear()
+        manager.cleanup()
+        verify(exactly = 1) { endedTrack.dispose() }
     }
 
     @Test
@@ -1581,6 +1595,13 @@ class PeerConnectionManagerTest {
         val field = PeerConnectionManager::class.java.getDeclaredField("publishedStreams")
         field.isAccessible = true
         (field.get(manager) as java.util.concurrent.ConcurrentHashMap<String, MediaStream>)[streamId] = stream
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun publishedStreamsMap(): java.util.concurrent.ConcurrentHashMap<String, MediaStream> {
+        val field = PeerConnectionManager::class.java.getDeclaredField("publishedStreams")
+        field.isAccessible = true
+        return field.get(manager) as java.util.concurrent.ConcurrentHashMap<String, MediaStream>
     }
 
     @Suppress("UNCHECKED_CAST")

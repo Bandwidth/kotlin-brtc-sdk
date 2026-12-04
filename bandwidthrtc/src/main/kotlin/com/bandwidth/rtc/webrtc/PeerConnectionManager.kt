@@ -31,8 +31,9 @@ private const val NATIVE_DRAIN_TIMEOUT_MS = 2_000L
  *     null once the object has been taken: it then fails cleanly and calls nothing.
  *  3. Dispose comes only once no registered user can still hold the object, and never by blocking
  *     a thread that may be WebRTC's own: a peer connection or data channel closed at a lost
- *     connection is closed at once and kept, then disposed in [cleanup], which waits for every
- *     user and refuses later ones. A user already inside meets a closed object, which throws.
+ *     connection, and an unpublished stream's local track and source, are closed or disabled at
+ *     once and kept, then disposed in [cleanup], which waits for every user and refuses later
+ *     ones. A user already inside meets a closed object, which throws, or a disabled track.
  *  4. Observers are unregistered before their object is closed and disposed.
  *  5. Objects the factory made are disposed before the factory.
  */
@@ -80,9 +81,10 @@ class PeerConnectionManager(
 
     /**
      * Peer connections and data channels closed at a lost connection, or when a recovery's new
-     * subscribing connection took over: closed but not disposed, because a call that took one
-     * before it was closed may still be inside it, or suspended in a negotiation that resumes on it.
-     * Disposed in [cleanup], once every registered user has left. Guarded by [nativeLock].
+     * subscribing connection took over, and the local tracks and sources of an unpublished stream:
+     * closed or disabled but not disposed, because a call that took one before it was closed may
+     * still be inside it, or suspended in a negotiation that resumes on it. Disposed in [cleanup],
+     * once every registered user has left. Guarded by [nativeLock].
      */
     private val closedAwaitingDispose = mutableListOf<() -> Unit>()
 
@@ -735,28 +737,38 @@ class PeerConnectionManager(
 
     override fun removeLocalTracks(streamId: String) {
         useNative {
-            // No publishing peer connection during a recovery; the captured tracks are still
-            // released, so an unpublish then takes effect at once.
+            // No publishing peer connection during a recovery; the capture still stops at once,
+            // so an unpublish then takes effect at once.
             val pc = publishingPC
-            val stream = publishedStreams[streamId]
+            // Taken out under the lock, so a user that registers later finds none (rule 1)
+            val (stream, source) = synchronized(nativeLock) {
+                val taken = publishedStreams.remove(streamId)
+                publishedAudioTracks.remove(streamId)
+                taken to publishedAudioSources.remove(streamId)
+            }
             if (stream == null) {
                 log.warn("removeLocalTracks: stream $streamId not found")
                 return@useNative
             }
 
-            for (track in stream.audioTracks) {
+            val tracks = stream.audioTracks.toList()
+            for (track in tracks) {
                 val matchingSenders = pc?.senders?.filter { it.track()?.id() == track.id() } ?: emptyList()
                 for (sender in matchingSenders) {
                     pc?.removeTrack(sender)
                     log.debug("Removed sender for track ${track.id()}")
                 }
+                // The capture stops now: no enabled track is left to record for
                 track.setEnabled(false)
-                track.dispose()
             }
-
-            publishedAudioSources.remove(streamId)?.dispose()
-            publishedAudioTracks.remove(streamId)
-            publishedStreams.remove(streamId)
+            // Disposed in cleanup(), not here: a recovery's republish may have read this stream's
+            // track just before it was taken out, and calls into it next (rule 3)
+            synchronized(nativeLock) {
+                for (track in tracks) {
+                    closedAwaitingDispose.add { track.dispose() }
+                }
+                source?.let { closedAwaitingDispose.add { it.dispose() } }
+            }
             log.debug("Removed local tracks for stream $streamId")
         }
     }
