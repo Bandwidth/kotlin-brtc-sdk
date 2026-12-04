@@ -223,6 +223,21 @@ class BandwidthRTC(
 
         /** Set by the one onReady this session gets (R-108, R-113). */
         val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * What the session's connect() waits for once the setup is answered (R-136): the gateway's
+         * first ready, a connection lost before it (connect() then settles with what that loss
+         * started), or disconnect(). There is no time limit, as in the JavaScript SDK.
+         */
+        val connectSettles = CompletableDeferred<Unit>()
+
+        /**
+         * The terminal error this session ended with, set as it ends (endSession). A publish()
+         * whose offer was written and whose answer was lost with a final close fails with it
+         * (R-135 (d)).
+         */
+        @Volatile
+        var endError: BandwidthRTCError? = null
     }
 
     @Volatile
@@ -230,8 +245,9 @@ class BandwidthRTC(
 
     /**
      * Whether the gateway has replied to this connect()'s setMediaPreferences. From then on a
-     * connection lost inside connect() is the session's, not connect()'s own failure (R-14).
-     * Guarded by [lifecycleLock].
+     * connection lost inside connect() is the session's, not connect()'s own failure (R-14). Stays
+     * set while connect() waits for the gateway's ready, until connect() stops setting the session
+     * up (R-136). Guarded by [lifecycleLock].
      */
     private var setupReplyReceived = false
 
@@ -477,7 +493,22 @@ class BandwidthRTC(
     // that created it. Capturing the id up front means republishStreams() and unpublish() never
     // have to make that call against a stream whose owning PeerConnectionManager (and therefore
     // whose native factory) may have already been disposed by an earlier reconnect's cleanup.
-    private class PublishRecord(val id: String, val audio: Boolean, val alias: String?, @Volatile var stream: RtcStream)
+    private class PublishRecord(val id: String, val audio: Boolean, val alias: String?, @Volatile var stream: RtcStream) {
+        /**
+         * Completed when unpublish() removes this record. A publish() kept across a loss (R-135)
+         * then fails with NotConnected, and the recovery no longer offers its stream (R-135 (i)).
+         */
+        val unpublished = CompletableDeferred<Unit>()
+    }
+
+    /**
+     * What a publish() whose offer was written, and whose answer was lost with the connection,
+     * comes to (R-135): kept for the recovery that loss started, or failed at once.
+     */
+    private sealed class LostOffer {
+        class Kept(val record: PublishRecord, val recovery: Recovery) : LostOffer()
+        class Failed(val error: BandwidthRTCError) : LostOffer()
+    }
 
     /** Custom audio device - owns mic capture and remote audio playout. */
     var mixingDevice: MixingAudioDevice? = null
@@ -537,10 +568,17 @@ class BandwidthRTC(
      * the session is back by recovery, and throws the terminal error
      * if the session ends instead. [authParams] and [options] are then not used.
      *
+     * This call returns once the gateway's first ready has arrived, after [onReady], not when the
+     * setup is answered. The session is up from the setup answer, so [isConnected] is true and
+     * actions work while it waits. There is no time limit on that wait, as in the JavaScript SDK
+     * (R-136).
+     *
      * A connection lost before the gateway replies to the setup request fails this call, with no
-     * recovery. One lost after that reply, while this call finishes setting the session up, starts
-     * a recovery: this call returns once it has completed and throws if it fails. A close with 4401
-     * or 4409 there ends the session (one terminal [onError]) and this call throws that error (R-14).
+     * recovery. One lost after that reply and before the ready starts a recovery: this call returns
+     * once it has completed and throws if it fails. A close with 4401 or 4409 there ends the
+     * session (one terminal [onError]) and this call throws that error (R-14, R-136).
+     *
+     * [disconnect] before this call has returned makes it throw [BandwidthRTCError.NotConnected].
      */
     suspend fun connect(authParams: RtcAuthParams, options: RtcOptions? = null) {
         Logger.info("BandwidthRTC connect() called")
@@ -559,7 +597,8 @@ class BandwidthRTC(
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
         // A new session of the application's: what is still said about an earlier one it left
         // stays unsaid, whatever this one does
-        appSession = AppSession()
+        val session = AppSession()
+        appSession = session
 
         // A recovery the application already asked to leave may still be running in the
         // background - stop and wait for it before starting a new session, or its attempt could
@@ -596,13 +635,15 @@ class BandwidthRTC(
         try {
             establishSession()
         } catch (e: Exception) {
-            // The socket ended under the request connect() was waiting for. That request fails
-            // before the socket's "close" event is delivered, on another thread, so connect() can
-            // see the loss first. It hands it to the same decision the close event makes, with the
-            // close code the failure carries: whichever of the two comes first decides (a
-            // recovery after the setup reply, a final close for a reserved code, nothing before
-            // the reply), and the other finds the decision made and does nothing (R-14)
+            // The socket ended under the request connect() was waiting for, or refused a request
+            // because it was ending. Either failure can come before the socket's "close" event is
+            // delivered, on another thread, so connect() can see the loss first. It hands it to the
+            // same decision the close event makes, with the close code the failure carries:
+            // whichever of the two comes first decides (a recovery after the setup reply, a final
+            // close for a reserved code, nothing before the reply), and the other finds the
+            // decision made and does nothing (R-14)
             val closeCode = (e as? BandwidthRTCError.WebSocketDisconnected)?.closeCode
+                ?: (e as? BandwidthRTCError.NotConnected)?.closeCode
             if (closeCode != null) {
                 onConnectionLost("socket closed under connect()'s request (code=$closeCode)", closeCode)
             }
@@ -622,15 +663,51 @@ class BandwidthRTC(
             settleWithSetupLoss(loss)
             return
         }
+        // The session is up from the setup answer; connect() returns at the gateway's first ready,
+        // as in the JavaScript SDK. A connection lost before it is recovered here, and
+        // disconnect() ends the wait (R-136)
+        if (!session.connectSettles.isCompleted) {
+            Logger.info("Session set up - waiting for the gateway's ready")
+        }
+        try {
+            session.connectSettles.await()
+        } catch (e: CancellationException) {
+            // The caller's coroutine was cancelled while this call waited for the ready. The
+            // session it set up stays, as a connected one: a loss already handed to this call goes
+            // on without it (the recovery would otherwise wait for good to be handed over), and
+            // the network is followed as after a connect() that returned
+            val loss = takeSetupLoss()
+            val terminalError = loss?.terminalError
+            if (terminalError != null) {
+                endSession(terminalError, BandwidthRTCErrorCode.CONNECTION_CLOSED, loss.session)
+            } else if (loss != null) {
+                loss.recovery?.handOver?.complete(Unit)
+                hasActiveCall = true
+                startNetworkMonitor()
+            } else if (!session.left) {
+                startNetworkMonitor()
+            }
+            throw e
+        }
         val loss = takeSetupLoss()
         if (loss != null) {
             settleWithSetupLoss(loss)
             return
         }
+        if (session.left) {
+            // disconnect() came before this call returned: the session it set up is gone
+            Logger.info("connect() ends: disconnect() was called before the session was ready")
+            throw BandwidthRTCError.NotConnected()
+        }
         startNetworkMonitor()
     }
 
+    /**
+     * connect() has stopped setting the session up: a connection lost from now on is a connected
+     * session's (R-14, R-136). Returns what a loss before this started, if anything.
+     */
     private fun takeSetupLoss(): SetupLoss? = synchronized(lifecycleLock) {
+        setupReplyReceived = false
         setupLoss.also { setupLoss = null }
     }
 
@@ -785,8 +862,10 @@ class BandwidthRTC(
 
         val leaving = synchronized(lifecycleLock) {
             if (sessionState.value == SessionState.CONNECTING) {
+                // Up from here, while connect() waits for the gateway's ready. setupReplyReceived
+                // stays set until connect() returns: a connection lost meanwhile is handed to
+                // connect() (R-136)
                 sessionState.value = SessionState.CONNECTED
-                setupReplyReceived = false
                 false
             } else if (setupLoss != null) {
                 // The connection was lost after the setup reply: connect() hands the session over
@@ -827,6 +906,8 @@ class BandwidthRTC(
         // First: a callback of this session still being delivered, on this thread or another, is
         // the last one
         appSession.left = true
+        // A connect() still waiting for the gateway's ready fails with NotConnected (R-136 (g))
+        appSession.connectSettles.complete(Unit)
         // Decided and marked under lifecycleLock, where a completed attempt marks the session up:
         // either the recovery sees the leave before it marks the session up and delivers it on its
         // socket, or the session is already up and the leave goes out below. Exactly one leave,
@@ -1147,10 +1228,18 @@ class BandwidthRTC(
      * [BandwidthRTCError.NotConnected], or [BandwidthRTCError.PublishFailed] when the connection it
      * was adding its track to was closed under it, and leaves nothing published. It never adds a
      * track to, or makes an offer on, the reconnection's new publishing connection.
+     *
+     * One whose offer had already been sent when the connection was lost, and whose answer was lost
+     * with it, is kept (R-135): its stream is presented and published again by the recovery, and
+     * this call returns that stream once the recovery has completed. It fails once instead: with
+     * the terminal error if the session ends for good, with [BandwidthRTCError.NotConnected] on
+     * [disconnect] or if the stream is unpublished meanwhile, or with the republish error if the
+     * session came back but the stream could not be offered again. Its media is then released.
      */
     suspend fun publish(audio: Boolean = true, alias: String? = null): RtcStream {
         Logger.info("BandwidthRTC publish() called audio=$audio alias=$alias")
         rejectWhileRecovering("publish")
+        val session = appSession
         val pcManager = peerConnectionManager
         val signalingClient = signaling
         if (!isConnected || pcManager == null || signalingClient == null) {
@@ -1164,6 +1253,7 @@ class BandwidthRTC(
         // Attach the new track and renegotiate atomically: an unpublish() or a gateway-initiated
         // ICE restart racing in between would otherwise mutate transceivers mid-offer or
         // renegotiate before this stream's track is even attached.
+        var kept: LostOffer.Kept? = null
         val stream = publishMutex.withLock {
             // Still on the connection this publish() started on? The wait above polls a flag that a
             // reconnection's new publishing connection sets too, so a publish() that was waiting when
@@ -1183,11 +1273,25 @@ class BandwidthRTC(
                 offerAttempted = true
                 signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
             } catch (e: Exception) {
+                // Written, and its answer lost with the connection: the socket's end failed the
+                // request. Kept for the recovery that loss starts, or failed at once (R-135)
+                if (e is BandwidthRTCError.WebSocketDisconnected) {
+                    when (val lostOffer = decideLostOffer(e, session, signalingClient, mediaStream, audio, alias)) {
+                        is LostOffer.Kept -> {
+                            kept = lostOffer
+                            return@withLock null
+                        }
+                        is LostOffer.Failed -> {
+                            mediaCall("release a stream whose publish() ended with the session") { pcManager.removeLocalTracks(mediaStream.id) }
+                            throw lostOffer.error
+                        }
+                        null -> Unit
+                    }
+                }
                 // Refused because the connection was lost before the offer went out (the closed
                 // client refuses a request with NotConnected and writes nothing, or the offer
                 // could not even be made after the loss): nothing stays published, so a later
-                // recovery neither presents nor republishes the stream. An offer that was written
-                // and whose answer was lost keeps its stream, as before.
+                // recovery neither presents nor republishes the stream (R-117 (f)).
                 val lost = signaling !== signalingClient || !isConnected
                 val neverSent = e is BandwidthRTCError.NotConnected || (!offerAttempted && lost)
                 if (e !is CancellationException && neverSent) {
@@ -1203,7 +1307,7 @@ class BandwidthRTC(
             val mediaTypes = mutableListOf<MediaType>()
             if (audio) mediaTypes.add(MediaType.AUDIO)
 
-            try {
+            val published = try {
                 // Reads the stream object's id from WebRTC, which throws IllegalStateException once
                 // the object is disposed: disconnect() releases the media (cleanup() disposes the
                 // published streams) and does not wait for a publish() finishing its renegotiation.
@@ -1212,11 +1316,116 @@ class BandwidthRTC(
             } catch (e: IllegalStateException) {
                 throw BandwidthRTCError.PublishFailed("The media was released while publishing: ${e.message}")
             }
+            // Recorded under the lock, where a recovery reads the published streams
+            publishRecords.add(PublishRecord(id = published.streamId, audio = audio, alias = alias, stream = published))
+            published
         }
 
-        publishRecords.add(PublishRecord(id = stream.streamId, audio = audio, alias = alias, stream = stream))
+        val keptPublish = kept
+        if (stream == null && keptPublish != null) {
+            return awaitKeptPublish(keptPublish)
+        }
+        checkNotNull(stream)
         Logger.info("Published stream ${stream.streamId}")
         return stream
+    }
+
+    /**
+     * A publish() whose offer was written and whose answer was lost with the connection (R-135).
+     * The socket's end failed the request, possibly before its close event was delivered: the loss
+     * is decided here as that event would decide it, whichever comes first (R-14). Then, under
+     * [lifecycleLock]: a recovery of this publish()'s session keeps the stream, recorded as
+     * published, so the recovery presents and republishes it like any other; a session the
+     * application left fails it with NotConnected, and one that ended for good with its terminal
+     * error. Null for anything else (the request fails as before). Called under the publish lock.
+     */
+    private fun decideLostOffer(
+        e: BandwidthRTCError.WebSocketDisconnected,
+        session: AppSession,
+        signalingClient: SignalingClientInterface,
+        mediaStream: MediaStream,
+        audio: Boolean,
+        alias: String?
+    ): LostOffer? {
+        val closeCode = e.closeCode
+        if (closeCode != null && signaling === signalingClient) {
+            onConnectionLost("socket closed under publish()'s offer (code=$closeCode)", closeCode)
+        }
+        val mediaTypes = if (audio) listOf(MediaType.AUDIO) else emptyList()
+        synchronized(lifecycleLock) {
+            val r = recovery
+            if (sessionState.value == SessionState.RECOVERING && r != null && r.session === session &&
+                !r.leaveRequested.isCompleted && !session.left
+            ) {
+                val stream = try {
+                    RtcStream(mediaStream = mediaStream, mediaTypes = mediaTypes, alias = alias)
+                } catch (e: IllegalStateException) {
+                    // The media was released meanwhile: nothing to keep
+                    return null
+                }
+                val record = PublishRecord(id = stream.streamId, audio = audio, alias = alias, stream = stream)
+                publishRecords.add(record)
+                Logger.info("publish() of ${record.id}: offer written, answer lost with the connection - kept for the recovery")
+                return LostOffer.Kept(record, r)
+            }
+            if (session.left) {
+                return LostOffer.Failed(BandwidthRTCError.NotConnected())
+            }
+            val ended = session.endError ?: setupLoss?.takeIf { it.session === session }?.terminalError
+            if (ended != null) {
+                return LostOffer.Failed(ended)
+            }
+        }
+        return null
+    }
+
+    /**
+     * Waits, outside the publish lock, for the recovery a kept publish() belongs to (R-135). It
+     * completes with the stream once that recovery has completed with the stream republished. It
+     * fails once: with NotConnected on disconnect() or when the stream is unpublished meanwhile,
+     * with the terminal error when the session ends for good, or with the republish error when the
+     * session came back but the stream could not be offered again. On failure the stream is no
+     * longer published and its media is released.
+     */
+    private suspend fun awaitKeptPublish(kept: LostOffer.Kept): RtcStream {
+        val r = kept.recovery
+        val record = kept.record
+        val failure: BandwidthRTCError? = try {
+            select {
+                record.unpublished.onAwait { BandwidthRTCError.NotConnected() }
+                r.leaveRequested.onAwait { BandwidthRTCError.NotConnected() }
+                r.outcome.onAwait { outcome ->
+                    if (outcome == RecoveryOutcome.FAILED) {
+                        r.terminalError ?: BandwidthRTCError.NotConnected()
+                    } else {
+                        r.republishError
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            // The caller stopped waiting: nothing is left published without a handle
+            publishRecords.remove(record)
+            mediaCall("release a kept publish's stream") { peerConnectionManager?.removeLocalTracks(record.id) }
+            throw e
+        }
+        if (failure != null) {
+            Logger.info("publish() of ${record.id} kept across the loss fails: ${failure.message}")
+            publishRecords.remove(record)
+            mediaCall("release a kept publish's stream") { peerConnectionManager?.removeLocalTracks(record.id) }
+            throw failure
+        }
+        Logger.info("publish() of ${record.id} kept across the loss completes: republished by the recovery")
+        return record.stream
+    }
+
+    /** Removes a stream's record; a publish() kept across a loss for it then fails (R-135 (i)). */
+    private fun removePublishRecord(streamId: String): Boolean {
+        val removed = publishRecords.filter { it.id == streamId }
+        publishRecords.removeAll(removed.toSet())
+        for (record in removed) {
+            record.unpublished.complete(Unit)
+        }
+        return removed.isNotEmpty()
     }
 
     /**
@@ -1234,7 +1443,7 @@ class BandwidthRTC(
         if (recoveryInProgress() != null) {
             // Released at once rather than queued: the next recovery attempt then no longer
             // presents the stream, and there is nothing to renegotiate away afterwards
-            publishRecords.removeIf { it.id == stream.streamId }
+            removePublishRecord(stream.streamId)
             peerConnectionManager?.removeLocalTracks(streamId = stream.streamId)
             Logger.info("unpublish() during recovery: released ${stream.streamId} locally")
             return
@@ -1245,12 +1454,12 @@ class BandwidthRTC(
             // Session already torn down (disconnect(), or a fatal close beat this call here) -
             // every native track is already disposed, so just drop the bookkeeping rather than
             // throwing for a call whose intent is already satisfied.
-            publishRecords.removeIf { it.id == stream.streamId }
+            removePublishRecord(stream.streamId)
             Logger.info("unpublish() called after disconnect; dropped local record for ${stream.streamId}")
             return
         }
 
-        if (!publishRecords.removeIf { it.id == stream.streamId }) {
+        if (!removePublishRecord(stream.streamId)) {
             // Unknown id: nothing to remove, so renegotiating would be a no-op.
             Logger.warn("unpublish: stream ${stream.streamId} is not currently published")
             return
@@ -1460,6 +1669,8 @@ class BandwidthRTC(
                 return@onEvent
             }
             safeCallback("onReady") { onReady?.invoke(metadata) }
+            // connect() returns at the session's first ready, after onReady (R-136)
+            session.connectSettles.complete(Unit)
         }
 
         signaling.onEvent("established") {
@@ -1504,13 +1715,16 @@ class BandwidthRTC(
         val pcMgr: PeerConnectionManagerInterface?
         val r: Recovery?
         val session: AppSession
-        // Inside connect(), after the reply to setMediaPreferences: the session's loss too (R-14),
-        // handed over by connect() once it stops setting the session up. Before that reply,
-        // connect() fails on its own.
+        // Inside connect(), after the reply to setMediaPreferences, while it sends its answers or
+        // waits for the gateway's ready: the session's loss too (R-14, R-136), handed over by
+        // connect() once it stops setting the session up. Before that reply, connect() fails on
+        // its own.
         val duringSetup: Boolean
         beforeConnectionLostLocked?.invoke()
         synchronized(lifecycleLock) {
-            duringSetup = sessionState.value == SessionState.CONNECTING && setupReplyReceived && setupLoss == null
+            val state = sessionState.value
+            duringSetup = (state == SessionState.CONNECTING || state == SessionState.CONNECTED) &&
+                setupReplyReceived && setupLoss == null
             if (sessionState.value != SessionState.CONNECTED && !duringSetup) {
                 Logger.info("Connection lost ($reason) while ${sessionState.value} - nothing to recover")
                 return
@@ -1546,6 +1760,10 @@ class BandwidthRTC(
                     setupLoss = SetupLoss(recovery = r, terminalError = null, session = session)
                 }
             }
+        }
+        if (duringSetup) {
+            // A connect() waiting for the gateway's ready settles with what this loss starts (R-136)
+            session.connectSettles.complete(Unit)
         }
         if (r != null) {
             // Read with no lock held: reading the remote description waits for WebRTC's signaling
@@ -1806,12 +2024,15 @@ class BandwidthRTC(
 
         // The two offers to answer on the new peer connections: recoverSession's, or, from a gateway
         // that does not know recoverSession, those of an ordinary setup on this same socket (R-43)
+        // Read per attempt, so a stream unpublished during the recovery is not presented. Under the
+        // publish lock: a publish() whose offer was written when the connection was lost decides
+        // under it whether its stream is kept, so a kept one is presented on every attempt (R-135)
+        val publishStreamIds = publishMutex.withLock { publishRecords.map { it.id } }
         val (publishOffer, subscribeOffer) = try {
             val result = sig.recoverSession(
                 RecoverSessionParams(
                     attempt = attempt,
-                    // Read per attempt, so a stream unpublished during the recovery is not presented
-                    publishStreamIds = publishRecords.map { it.id },
+                    publishStreamIds = publishStreamIds,
                     subscribeStreams = r.subscribeStreams,
                     // The value this session's setMediaPreferences carried (R-116)
                     autoAccept = options?.autoAccept ?: true
@@ -2329,6 +2550,7 @@ class BandwidthRTC(
         }
         error.terminal = true
         error.errorCode = code
+        session.endError = error
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
         diagnosticsBatcher.stop()

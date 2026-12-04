@@ -135,13 +135,17 @@ than 4401/4409, a socket that died or errored with no close frame, a ping with n
 heartbeat for `RtcOptions.heartbeatTimeoutMs` after the first one, a peer connection that failed, or
 a new default network becoming available) starts a recovery instead of ending the session:
 
+- `connect()` returns once the gateway's first `ready` has arrived, after `onReady`, as in the
+  JavaScript SDK. That is later than in earlier releases, which returned when the setup request was
+  answered. The session is up from that answer: `isConnected` reads true and actions work while
+  `connect()` waits for the `ready`, with no time limit. `disconnect()` before `connect()` has
+  returned makes it throw `NotConnected`.
 - Inside `connect()`: a loss before the gateway's reply to the setup request fails `connect()` once,
-  with no recovery. A loss after that reply, while `connect()` finishes setting the session up, is
-  a recovery like any other: `connect()` returns once it has completed and throws if it fails (the
-  same error the app gets in `onError`). A close with 4401 or 4409 there ends the session at once:
-  one terminal `onError`, and `connect()` throws that error. As built now, the app gets
-  `onReconnecting`, and `onReconnected` once the recovery completes, while `connect()` is still
-  waiting for that recovery.
+  with no recovery. A loss after that reply and before the `ready` is a recovery like any other:
+  `connect()` returns once it has completed and throws if it fails (the same error the app gets in
+  `onError`). A close with 4401 or 4409 there ends the session at once: one terminal `onError`, and
+  `connect()` throws that error. The app gets `onReconnecting`, and `onReconnected` once the
+  recovery completes, while `connect()` is still waiting for that recovery.
 
 - One attempt at a time, with the same `uniqueId` and `recover=<N>` on the URL, and `recoverSession`
   as the first request. N counts every recovery connect of the session and never restarts within
@@ -178,7 +182,13 @@ a new default network becoming available) starts a recovery instead of ending th
   connection it was adding its track to closed under it) and leaves nothing published: the
   recovery neither presents nor republishes its stream; to try again, call `publish` at
   `onReconnected`, not at `onReady`: the session's first `ready` can arrive on the reconnection
-  shortly before `onReconnected`, while actions are still refused. `unpublish` always succeeds locally: the
+  shortly before `onReconnected`, while actions are still refused. The one exception: a `publish`
+  whose offer had already been sent when the connection was lost, and whose answer was lost with
+  it, is kept. The recovery presents and publishes its stream again with the others, and `publish`
+  returns that stream once the recovery has completed. It fails once instead, and its media is
+  released: with the terminal error if the session ends for good, with `NotConnected` on
+  `disconnect()` or if the stream is unpublished meanwhile, or with the republish error if the
+  session came back but the stream could not be offered again. `unpublish` always succeeds locally: the
   stream's media is released at once, and one in flight across a loss returns normally with
   nothing sent.
 - If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,
@@ -221,7 +231,7 @@ the terminal `onError`, do not wait on it; `disconnect()` never does.
 
 | Method | Description |
 |---|---|
-| `suspend connect(authParams, options?)` | Opens WebSocket, negotiates dual peer connections |
+| `suspend connect(authParams, options?)` | Opens WebSocket, negotiates dual peer connections; returns at the gateway's first `ready` |
 | `suspend disconnect()` | Tears down all connections and releases resources |
 | `suspend publish(audio, alias?)` | Publishes mic audio; returns the local `RtcStream` |
 | `suspend unpublish(stream)` | Removes tracks and renegotiates |
@@ -295,6 +305,10 @@ Returned by `publish()` and delivered to `onStreamAvailable`.
 | `mediaTypes` | `List<MediaType>` | `AUDIO`, `VIDEO` |
 | `alias` | `String?` | Optional display name set at publish time |
 | `mediaStream` | `MediaStream` | Underlying WebRTC `MediaStream` |
+
+A stream object delivered to `onStreamAvailable` is for reading its tracks (to play, mute or
+measure them), not for adding to another peer connection of your own: its tracks are not attached
+to it inside the media library, so a peer connection given that object receives no tracks.
 
 ---
 

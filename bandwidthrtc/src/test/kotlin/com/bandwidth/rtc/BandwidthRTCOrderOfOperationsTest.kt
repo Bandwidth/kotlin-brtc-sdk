@@ -9,7 +9,9 @@ import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -43,6 +45,8 @@ class BandwidthRTCOrderOfOperationsTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -77,12 +81,10 @@ class BandwidthRTCOrderOfOperationsTest {
     fun `connect registers event handlers before signaling connect`() = runTest {
         val callOrder = mutableListOf<String>()
 
-        every { mockSignaling.onEvent(any(), any()) } answers {
-            callOrder.add("onEvent:${firstArg<String>()}")
-        }
-        coEvery { mockSignaling.connect(any(), any()) } answers {
-            callOrder.add("signaling.connect")
-        }
+        mockSignaling.sendsReadyOnConnect(
+            onRegister = { callOrder.add("onEvent:$it") },
+            onConnect = { callOrder.add("signaling.connect") }
+        )
         coEvery { mockSignaling.setMediaPreferences() } answers {
             callOrder.add("setMediaPreferences")
             SetMediaPreferencesResult()
@@ -102,9 +104,7 @@ class BandwidthRTCOrderOfOperationsTest {
     fun `connect calls setMediaPreferences after signaling connect`() = runTest {
         val callOrder = mutableListOf<String>()
 
-        coEvery { mockSignaling.connect(any(), any()) } answers {
-            callOrder.add("signaling.connect")
-        }
+        mockSignaling.sendsReadyOnConnect(onConnect = { callOrder.add("signaling.connect") })
         coEvery { mockSignaling.setMediaPreferences() } answers {
             callOrder.add("setMediaPreferences")
             SetMediaPreferencesResult()
@@ -153,11 +153,16 @@ class BandwidthRTCOrderOfOperationsTest {
         }
 
         brtc.onReady = { callOrder.add("onReady") }
-        brtc.connect(authParams)
+        // A gateway that has not sent its ready yet: connect() waits for it (R-136)
+        mockSignaling.sendsReadyOnConnect { false }
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        runCurrent()
 
         // onReady comes with the gateway's ready notification, not from connect()
         assertTrue(callOrder.contains("answerOffer"))
         assertFalse(callOrder.contains("onReady"))
+        brtc.disconnect()
+        connecting.await()
     }
 
     @Test
@@ -369,6 +374,7 @@ class BandwidthRTCOrderOfOperationsTest {
         val newSignaling = mockk<SignalingClientInterface>(relaxed = true)
         val newPCManager = mockk<PeerConnectionManagerInterface>(relaxed = true)
         coEvery { newSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        newSignaling.sendsReadyOnConnect()
 
         // After disconnect, internal signaling/pcManager are null, so a new connect
         // should create new instances. Since we use the internal constructor,
@@ -391,7 +397,7 @@ class BandwidthRTCOrderOfOperationsTest {
     fun `full connect-publish-unpublish-disconnect lifecycle`() = runTest {
         val callOrder = mutableListOf<String>()
 
-        coEvery { mockSignaling.connect(any(), any()) } answers { callOrder.add("sig.connect") }
+        mockSignaling.sendsReadyOnConnect(onConnect = { callOrder.add("sig.connect") })
         coEvery { mockSignaling.setMediaPreferences() } answers {
             callOrder.add("setMediaPrefs")
             SetMediaPreferencesResult()
@@ -448,7 +454,7 @@ class BandwidthRTCOrderOfOperationsTest {
             val b = BandwidthRTC(context = ctx, signaling = sig, peerConnectionManager = pcm)
 
             val callOrder = mutableListOf<String>()
-            coEvery { sig.connect(any(), any()) } answers { callOrder.add("connect") }
+            sig.sendsReadyOnConnect(onConnect = { callOrder.add("connect") })
             coEvery { sig.setMediaPreferences() } answers {
                 callOrder.add("setMedia")
                 SetMediaPreferencesResult()
@@ -474,9 +480,7 @@ class BandwidthRTCOrderOfOperationsTest {
     @Test
     fun `connect registers sdpOffer, ready, established, close handlers`() = runTest {
         val registeredEvents = mutableListOf<String>()
-        every { mockSignaling.onEvent(any(), any()) } answers {
-            registeredEvents.add(firstArg())
-        }
+        mockSignaling.sendsReadyOnConnect(onRegister = { registeredEvents.add(it) })
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
 
         brtc.connect(authParams)
@@ -490,9 +494,7 @@ class BandwidthRTCOrderOfOperationsTest {
     @Test
     fun `a close that ends the session sets isConnected to false`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { mockSignaling.onEvent(any(), any()) } answers {
-            handlers[firstArg()] = secondArg()
-        }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
 
         brtc.connect(authParams)

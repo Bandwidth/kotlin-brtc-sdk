@@ -11,7 +11,11 @@ import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -35,6 +39,8 @@ class BandwidthRTCTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         // A gateway that recovers the session with no call to bring back (R-105): this suite is
         // not about recovery outcomes, and without this the relaxed mock refuses every attempt
         coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
@@ -94,7 +100,7 @@ class BandwidthRTCTest {
     @Test
     fun `R-113 onReady comes with the gateway's ready, not with the setMediaPreferences answer`() = runTest {
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { mockSignaling.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        mockSignaling.sendsReadyOnConnect(handlers) { false }
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult(
             endpointId = "ep-123",
             deviceId = "dev-456"
@@ -102,10 +108,13 @@ class BandwidthRTCTest {
         val received = mutableListOf<ReadyMetadata>()
         brtc.onReady = { received.add(it) }
 
-        brtc.connect(authParams)
-        assertEquals("nothing when connect() returns", 0, received.size)
+        // connect() waits for the gateway's ready (R-136)
+        val connecting = async { brtc.connect(authParams) }
+        runCurrent()
+        assertEquals("nothing when the setup is answered", 0, received.size)
 
         handlers["ready"]?.invoke("""{"endpointId":"ep-gw","deviceId":"dev-gw"}""")
+        connecting.await()
 
         assertEquals(1, received.size)
         assertEquals("ep-gw", received.single().endpointId)
@@ -115,11 +124,12 @@ class BandwidthRTCTest {
     /** R-108: a second gateway ready on the same session does not call onReady again. */
     @Test
     fun `R-108 a repeated gateway ready on the same session does not call onReady again`() = runTest {
-        val handlers = captureEventHandlers()
         var ready = 0
         brtc.onReady = { ready++ }
+        val (handlers, connecting) = connectAwaitingReady()
 
         handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+        connecting.await()
         handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
 
         assertEquals(1, ready)
@@ -765,12 +775,12 @@ class BandwidthRTCTest {
 
     @Test
     fun `ready event fires onReady callback with parsed metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var received: ReadyMetadata? = null
         brtc.onReady = { received = it }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("""{"endpointId":"ep-evt","deviceId":"dev-evt"}""")
+        connecting.await()
 
         assertNotNull(received)
         assertEquals("ep-evt", received?.endpointId)
@@ -779,24 +789,24 @@ class BandwidthRTCTest {
 
     @Test
     fun `ready event with empty data fires onReady with default metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var called = false
         brtc.onReady = { called = true }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("")
+        connecting.await()
 
         assertTrue(called)
     }
 
     @Test
     fun `ready event with malformed JSON fires onReady with default metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var called = false
         brtc.onReady = { called = true }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("not-json")
+        connecting.await()
 
         assertTrue(called)
     }
@@ -904,12 +914,23 @@ class BandwidthRTCTest {
     /** Connects brtc and captures all event handlers registered with the signaling mock. */
     private suspend fun captureEventHandlers(): MutableMap<String, (String) -> Unit> {
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { mockSignaling.onEvent(any(), any()) } answers {
-            handlers[firstArg()] = secondArg()
-        }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
         brtc.connect(authParams)
         return handlers
+    }
+
+    /**
+     * Starts connect() on a gateway that has not sent its ready yet, and captures the handlers the
+     * SDK registered. connect() returns at the ready (R-136), which the test sends.
+     */
+    private fun TestScope.connectAwaitingReady(): Pair<MutableMap<String, (String) -> Unit>, Deferred<Unit>> {
+        val handlers = mutableMapOf<String, (String) -> Unit>()
+        mockSignaling.sendsReadyOnConnect(handlers) { false }
+        coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        val connecting = async { brtc.connect(authParams) }
+        runCurrent()
+        return handlers to connecting
     }
 
     private suspend fun captureIceHandler(): ((PeerConnection.IceConnectionState) -> Unit)? {

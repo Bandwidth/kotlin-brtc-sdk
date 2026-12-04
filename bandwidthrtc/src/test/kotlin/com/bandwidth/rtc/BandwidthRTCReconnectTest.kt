@@ -42,6 +42,8 @@ class BandwidthRTCReconnectTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
     }
 
     @After
@@ -199,7 +201,7 @@ class BandwidthRTCReconnectTest {
         val sig = mockk<SignalingClientInterface>(relaxed = true)
         val pcm = mockk<PeerConnectionManagerInterface>(relaxed = true)
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        sig.sendsReadyOnConnect(handlers)
         coEvery { sig.setMediaPreferences() } returns SetMediaPreferencesResult()
         coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
 
@@ -224,7 +226,7 @@ class BandwidthRTCReconnectTest {
         val sig = mockk<SignalingClientInterface>(relaxed = true)
         val pcm = mockk<PeerConnectionManagerInterface>(relaxed = true)
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { sig.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        sig.sendsReadyOnConnect(handlers)
         coEvery { sig.setMediaPreferences() } returns SetMediaPreferencesResult()
         coEvery { sig.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
 
@@ -361,7 +363,7 @@ class BandwidthRTCReconnectTest {
         scope: CoroutineScope,
         handlers: MutableMap<String, (String) -> Unit>
     ): BandwidthRTC {
-        every { mockSignaling.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
         coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")

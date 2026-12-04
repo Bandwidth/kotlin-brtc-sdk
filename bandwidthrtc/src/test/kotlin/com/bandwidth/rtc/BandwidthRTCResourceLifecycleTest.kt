@@ -42,6 +42,8 @@ class BandwidthRTCResourceLifecycleTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -380,6 +382,7 @@ class BandwidthRTCResourceLifecycleTest {
         val brtc2 = BandwidthRTC(context = context, signaling = sig2, peerConnectionManager = pcm2)
 
         coEvery { sig1.setMediaPreferences() } returns SetMediaPreferencesResult()
+        sig1.sendsReadyOnConnect()
 
         brtc1.connect(authParams)
 
@@ -414,6 +417,7 @@ class BandwidthRTCResourceLifecycleTest {
             val sig = mockk<SignalingClientInterface>(relaxed = true)
             val pcm = mockk<PeerConnectionManagerInterface>(relaxed = true)
             coEvery { sig.setMediaPreferences() } returns SetMediaPreferencesResult()
+            sig.sendsReadyOnConnect()
 
             val instance = BandwidthRTC(context = context, signaling = sig, peerConnectionManager = pcm)
 

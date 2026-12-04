@@ -58,7 +58,16 @@ sealed class BandwidthRTCError(message: String) : Exception(message) {
     class SdpNegotiationFailed(detail: String) : BandwidthRTCError("SDP negotiation failed: $detail")
     class MediaAccessDenied : BandwidthRTCError("Camera or microphone access denied")
     class AlreadyConnected : BandwidthRTCError("Already connected to BRTC")
-    class NotConnected : BandwidthRTCError("Not connected to BRTC")
+    /**
+     * Not connected: the request was not sent. [closeCode] is internal: set when the request was
+     * refused because its socket was ending, to the code that end was reported with (the
+     * abnormal-closure code when it had not been reported yet); null otherwise, a socket the SDK
+     * closed itself included. connect() hands a refusal that carries it to the same decision the
+     * socket's close event makes (R-14).
+     */
+    class NotConnected internal constructor(internal val closeCode: Int?) : BandwidthRTCError("Not connected to BRTC") {
+        constructor() : this(null)
+    }
     class PublishFailed(detail: String) : BandwidthRTCError("Publish failed: $detail")
     class RpcError(val code: Int, val rpcMessage: String) : BandwidthRTCError("RPC error ($code): $rpcMessage")
     class NotSupported(detail: String) : BandwidthRTCError("Operation not supported: $detail")

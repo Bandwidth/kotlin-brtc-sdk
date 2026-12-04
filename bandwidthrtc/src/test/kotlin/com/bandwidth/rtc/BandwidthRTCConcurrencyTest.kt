@@ -49,6 +49,8 @@ class BandwidthRTCConcurrencyTest {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
         mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
