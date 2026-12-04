@@ -4019,6 +4019,39 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    /**
+     * A publish() finishing its renegotiation while disconnect() releases the media: the media
+     * release disposes the published stream objects, and WebRTC then throws IllegalStateException
+     * from the stream object's id, which publish() reads to make the stream it returns. publish()
+     * fails with the documented PublishFailed, never with that raw error, and nothing is published.
+     * Forced here: disconnect() runs, and the stream object is disposed, just as the answer is applied.
+     */
+    @Test
+    fun `R-134 (b) a publish() whose media disconnect() releases as it finishes fails with PublishFailed, not a raw IllegalStateException`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val stream = mockStream("local-1")
+        var disposed = false
+        every { stream.id } answers {
+            if (disposed) {
+                throw IllegalStateException("MediaStream has been disposed.")
+            }
+            "local-1"
+        }
+        every { pcm.addLocalTracks(any()) } returns stream
+        coEvery { pcm.applyPublishAnswer(any()) } coAnswers {
+            brtc.disconnect()
+            disposed = true
+        }
+
+        val result = runCatching { brtc.publish(audio = true) }
+        advanceUntilIdle()
+
+        val error = result.exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.PublishFailed)
+        assertFalse(brtc.isConnected)
+    }
+
     // -------------------------------------------------------------------------
     // Streams across a recovery
     // -------------------------------------------------------------------------

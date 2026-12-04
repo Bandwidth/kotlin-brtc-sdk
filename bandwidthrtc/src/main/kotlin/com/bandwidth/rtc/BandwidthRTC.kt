@@ -1203,7 +1203,15 @@ class BandwidthRTC(
             val mediaTypes = mutableListOf<MediaType>()
             if (audio) mediaTypes.add(MediaType.AUDIO)
 
-            RtcStream(mediaStream = mediaStream, mediaTypes = mediaTypes, alias = alias)
+            try {
+                // Reads the stream object's id from WebRTC, which throws IllegalStateException once
+                // the object is disposed: disconnect() releases the media (cleanup() disposes the
+                // published streams) and does not wait for a publish() finishing its renegotiation.
+                // Given as the documented error, never as a raw one; nothing is published
+                RtcStream(mediaStream = mediaStream, mediaTypes = mediaTypes, alias = alias)
+            } catch (e: IllegalStateException) {
+                throw BandwidthRTCError.PublishFailed("The media was released while publishing: ${e.message}")
+            }
         }
 
         publishRecords.add(PublishRecord(id = stream.streamId, audio = audio, alias = alias, stream = stream))
