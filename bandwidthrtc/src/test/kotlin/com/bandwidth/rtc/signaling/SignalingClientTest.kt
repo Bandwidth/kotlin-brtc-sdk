@@ -719,8 +719,9 @@ class SignalingClientTest {
         client.setMediaPreferences()
     }
 
-    @Test(expected = BandwidthRTCError.SignalingError::class)
-    fun `RPC call throws SignalingError when send fails`() = runTest {
+    /** The socket refuses a send only once it is ending: nothing was written, so NotConnected. */
+    @Test(expected = BandwidthRTCError.NotConnected::class)
+    fun `RPC call throws NotConnected when send fails`() = runTest {
         client.connect(authParams, defaultOptions)
 
         // First send succeeds (for connect), subsequent sends fail
@@ -731,6 +732,71 @@ class SignalingClientTest {
         }
 
         client.setMediaPreferences()
+    }
+
+    /**
+     * R-14 (b): the socket refuses a send once it is ending: after the peer's close frame (the
+     * client closes in reply, and the close event comes only once that handshake completes), or
+     * once it has failed and before the failure is reported. The request fails with NotConnected,
+     * carrying the close frame's code, or the abnormal-closure code when no end was reported yet.
+     */
+    @Test
+    fun `R-14 (b) a request whose send the ending socket refuses fails with NotConnected and the end's code`() = runTest {
+        for ((end, expected) in listOf("close frame 4409" to 4409, "close frame 1001" to 1001, "failed, not reported yet" to 1006)) {
+            mockWebSocket = mockk(relaxed = true)
+            capturedListener = AtomicReference(null)
+            every { mockWebSocket.connect(any(), any()) } answers {
+                capturedListener.set(secondArg())
+                secondArg<WebSocketEventListener>().onOpen()
+            }
+            every { mockWebSocket.send(any()) } returns true
+            val c = SignalingClient(webSocketFactory = { mockWebSocket })
+            c.connect(authParams, defaultOptions)
+            val listener = capturedListener.get()!!
+            when (end) {
+                "close frame 4409" -> listener.onClosing(4409, "")
+                "close frame 1001" -> listener.onClosing(1001, "")
+                else -> Unit
+            }
+            every { mockWebSocket.send(any()) } returns false
+
+            val error = runCatching { c.answerSdp(sdpAnswer = "answer", peerType = "publish") }.exceptionOrNull()
+
+            assertTrue("$end: $error", error is BandwidthRTCError.NotConnected)
+            assertEquals(end, expected, (error as BandwidthRTCError.NotConnected).closeCode)
+        }
+    }
+
+    /**
+     * R-14 (b): a request made once the socket's end is reported fails with NotConnected, as
+     * before, now carrying that end's code; one made after the SDK closed the socket itself carries
+     * none.
+     */
+    @Test
+    fun `R-14 (b) a request made after the socket's end was reported carries the end's code, and one after the SDK closed it none`() = runTest {
+        for ((end, expected) in listOf("closed 4409" to 4409, "failure" to 1006, "closeWithoutLeave" to null, "disconnect" to null)) {
+            mockWebSocket = mockk(relaxed = true)
+            capturedListener = AtomicReference(null)
+            every { mockWebSocket.connect(any(), any()) } answers {
+                capturedListener.set(secondArg())
+                secondArg<WebSocketEventListener>().onOpen()
+            }
+            every { mockWebSocket.send(any()) } returns true
+            val c = SignalingClient(webSocketFactory = { mockWebSocket })
+            c.connect(authParams, defaultOptions)
+            val listener = capturedListener.get()!!
+            when (end) {
+                "closed 4409" -> listener.onClosed(4409, "")
+                "failure" -> listener.onFailure(RuntimeException("connection reset"), null)
+                "closeWithoutLeave" -> c.closeWithoutLeave()
+                else -> c.disconnect()
+            }
+
+            val error = runCatching { c.answerSdp(sdpAnswer = "answer", peerType = "publish") }.exceptionOrNull()
+
+            assertTrue("$end: $error", error is BandwidthRTCError.NotConnected)
+            assertEquals(end, expected, (error as BandwidthRTCError.NotConnected).closeCode)
+        }
     }
 
     @Test(expected = BandwidthRTCError.NotConnected::class)

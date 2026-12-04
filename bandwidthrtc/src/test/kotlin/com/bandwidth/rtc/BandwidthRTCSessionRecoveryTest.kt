@@ -4044,6 +4044,119 @@ class BandwidthRTCSessionRecoveryTest {
         }
     }
 
+    /**
+     * R-14 (b): after the setup reply, a request of connect()'s is refused because its socket
+     * is ending (the client stopped accepting requests, or the socket refused the send), before
+     * the socket's "close" event is delivered. The refusal carries the end's code, and connect()
+     * hands it to the same decision the close event makes: recovered once, and a reserved code
+     * stays final.
+     */
+    @Test
+    fun `R-14 (b) a request of connect() refused after the setup reply because its socket is ending is recovered once, and a reserved code stays final`() = runTest {
+        for (code in listOf(1006, 4409)) {
+            val clients = OwnClients(this)
+            val events = recordEvents(clients.brtc)
+            val ownClient = clients.brtc.signalingClientFactory
+            clients.brtc.signalingClientFactory = { id ->
+                ownClient(id).also { client ->
+                    if (clients.made.size == 1) {
+                        coEvery { client.setMediaPreferences(any()) } returns SetMediaPreferencesResult(
+                            publishSdpOffer = SdpOffer(peerType = "publish", sdpOffer = "pub-offer"),
+                            subscribeSdpOffer = SdpOffer(peerType = "subscribe", sdpOffer = "sub-offer")
+                        )
+                        // The socket is ending: its first answer is refused, nothing written
+                        coEvery { client.answerSdp(any(), any()) } throws BandwidthRTCError.NotConnected(code)
+                    }
+                }
+            }
+
+            val connecting = async { runCatching { clients.brtc.connect(authParams) } }
+            runCurrent()
+            // The close event, delivered only now
+            clients.handlers[0]["close"]?.invoke(code.toString())
+            runCurrent()
+            clients.recoverAnswer.complete(Unit)
+            advanceUntilIdle()
+
+            val result = connecting.await()
+            if (code == 1006) {
+                assertTrue("$code: connect() returned: ${result.exceptionOrNull()}", result.isSuccess)
+                assertTrue(clients.brtc.isConnected)
+                assertEquals("$code: one recovery, one attempt", 2, clients.made.size)
+                assertEquals(listOf("reconnecting", "reconnected"), events)
+                clients.brtc.disconnect()
+            } else {
+                val error = result.exceptionOrNull() as? BandwidthRTCError
+                assertTrue("$code: $error", error is BandwidthRTCError.ConnectionFailed)
+                assertTrue(error!!.terminal)
+                assertEquals(BandwidthRTCErrorCode.CONNECTION_CLOSED, error.errorCode)
+                assertFalse(clients.brtc.isConnected)
+                assertEquals("$code: no recovery", 1, clients.made.size)
+                assertEquals(listOf("error"), events)
+            }
+        }
+    }
+
+    /**
+     * R-117 (f), with the SDK's own signaling client over a socket that has failed and not yet
+     * reported it: the socket refuses the offer, so nothing was written. publish() throws
+     * NotConnected, the documented error for an action that never went out, and takes its stream
+     * back, so the app's retry after onReconnected is the only publish.
+     */
+    @Test
+    fun `R-117 (f) a publish() whose offer the ending socket refuses throws NotConnected and takes its stream back`() = runTest {
+        val socket = mockk<com.bandwidth.rtc.signaling.WebSocketInterface>(relaxed = true)
+        var listener: com.bandwidth.rtc.signaling.WebSocketEventListener? = null
+        var failed = false
+        val sent = mutableListOf<String>()
+        val rpcJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+        every { socket.connect(any(), any()) } answers {
+            listener = secondArg()
+            secondArg<com.bandwidth.rtc.signaling.WebSocketEventListener>().onOpen()
+        }
+        every { socket.send(any()) } answers {
+            val message = firstArg<String>()
+            if (failed) {
+                // OkHttp refuses every send once the socket has failed
+                return@answers false
+            }
+            sent.add(message)
+            if (message.contains("\"setMediaPreferences\"")) {
+                val request = rpcJson.decodeFromString(com.bandwidth.rtc.signaling.rpc.JsonRpcRequest.serializer(), message)
+                listener!!.onMessage("""{"jsonrpc":"2.0","id":"${request.id}","result":{}}""")
+                listener!!.onMessage("""{"jsonrpc":"2.0","method":"ready","params":{}}""")
+            }
+            true
+        }
+        val client = com.bandwidth.rtc.signaling.SignalingClient(webSocketFactory = { socket }).also {
+            it.dispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        }
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        val brtc = BandwidthRTC(context = context, signaling = client, peerConnectionManager = pcm, scope = this).also {
+            it.callStatsTraceIntervalMs = 0
+            it.inCallStatsTraceIntervalMs = 0
+            it.networkMonitor = network
+            it.clock = { testScheduler.currentTime }
+        }
+        try {
+            brtc.connect(authParams)
+            assertTrue(brtc.isConnected)
+
+            // The socket has failed; OkHttp reports it only after releasing its lock
+            failed = true
+            val result = runCatching { brtc.publish(audio = true) }
+
+            val error = result.exceptionOrNull()
+            assertTrue("NotConnected, got $error", error is BandwidthRTCError.NotConnected)
+            verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+            assertTrue("the offer was never written", sent.none { it.contains("\"offerSdp\"") })
+            brtc.disconnect()
+        } finally {
+            // Stops the client's ping loop, which runs on this test's clock, whatever happened
+            client.closeWithoutLeave()
+        }
+    }
+
     // -------------------------------------------------------------------------
     // R-136: connect() completes at the gateway's first ready
     // -------------------------------------------------------------------------

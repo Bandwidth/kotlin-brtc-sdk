@@ -71,6 +71,16 @@ internal class SignalingClient(
     var isConnected = false
         private set
 
+    /**
+     * The close code this client's socket ended with, recorded as soon as the end begins: at the
+     * peer's close frame ([WebSocketEventListener.onClosing]) or when the end is reported
+     * ([handleDisconnect]). Null while the socket is up and when the SDK closed it. A request
+     * refused because the socket is ending carries it, so connect() can act on that refusal as
+     * the "close" event would (R-14).
+     */
+    @Volatile
+    private var endCloseCode: Int? = null
+
     override suspend fun connect(authParams: RtcAuthParams, options: RtcOptions?, recoverAttempt: Int?) {
         log.info("SignalingClient.connect() called (recoverAttempt=$recoverAttempt)")
         if (isConnected) throw BandwidthRTCError.AlreadyConnected()
@@ -95,6 +105,7 @@ internal class SignalingClient(
 
         val ws = webSocketFactory()
         this.webSocket = ws
+        endCloseCode = null
 
         scope = CoroutineScope(dispatcher + SupervisorJob())
 
@@ -124,6 +135,12 @@ internal class SignalingClient(
 
                 override fun onClosing(code: Int, reason: String) {
                     log.info("WebSocket closing: code=$code, reason=$reason")
+                    // The end has begun: the reply below makes the socket refuse every send from
+                    // now on, while the close event comes only once the handshake completes
+                    // (onClosed). A request refused in between carries this code
+                    if (webSocket === ws) {
+                        endCloseCode = code
+                    }
                     // The remote peer (the gateway, e.g. evicting this endpoint during a deploy
                     // drain) has sent a close frame and is waiting for us to reciprocate before
                     // completing the closing handshake. Without this, OkHttp holds the
@@ -296,7 +313,8 @@ internal class SignalingClient(
         val ws = webSocket
         if (ws == null || !isConnected) {
             log.error("Cannot call RPC method '$method': Not connected")
-            throw BandwidthRTCError.NotConnected()
+            // Marked with the end's code when the socket ended rather than the SDK closing it
+            throw BandwidthRTCError.NotConnected(if (ws == null) null else endCloseCode)
         }
 
         val id = generateRequestId()
@@ -313,10 +331,15 @@ internal class SignalingClient(
 
                     if (!ws.send(message)) {
                         log.error("Failed to send RPC message for id=$id")
-                        // Only if a disconnect has not failed it meanwhile (see failPendingRequests)
-                        pendingRequests.remove(id)?.resumeWithException(
-                            BandwidthRTCError.SignalingError("Failed to send message")
-                        )
+                        // The socket refuses a send only once it is ending: it failed, or a close
+                        // is under way (OkHttp also closes it first when its outgoing queue is
+                        // full). Nothing was written: NotConnected, the documented error for a
+                        // request that never went out, with the end's code (the abnormal-closure
+                        // code if the end has not been reported yet). None when the SDK itself
+                        // let the socket go. Only if a disconnect has not failed it meanwhile
+                        // (see failPendingRequests)
+                        val closeCode = if (webSocket === ws) endCloseCode ?: CLOSE_CODE_ABNORMAL else null
+                        pendingRequests.remove(id)?.resumeWithException(BandwidthRTCError.NotConnected(closeCode))
                     }
                 }
             }
@@ -439,6 +462,9 @@ internal class SignalingClient(
      * retrying rather than always assuming it is.
      */
     private fun handleDisconnect(closeCode: Int) {
+        // First: a request refused from here on carries the code (see callOrTimeOut). The order
+        // stays: no request is accepted once the end is reported, and the "close" event comes last
+        endCloseCode = closeCode
         val wasConnected = isConnected
         isConnected = false
 
