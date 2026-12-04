@@ -7,6 +7,8 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -925,6 +927,57 @@ class SignalingClientTest {
 
         assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.NotConnected)
         assertEquals(0, sent.count { it.contains("offerSdp") })
+    }
+
+    /**
+     * A pending request is completed exactly once when its reply and a disconnect come together:
+     * the disconnect fails it, and its reply, arriving while the disconnect is still failing the
+     * pending requests, is dropped. Resuming it a second time threw IllegalStateException ("Already
+     * resumed") into whoever came second, which an app saw as connect()'s error. Made deterministic
+     * by running the request on an unconfined dispatcher: the disconnect's resume runs the caller
+     * at once, and the caller delivers the reply at that very moment. For each way a socket ends.
+     */
+    @Test
+    fun `R-14 a reply and a disconnect together complete a pending request once and throw into no one`() = runTest {
+        for (end in listOf("closeWithoutLeave", "disconnect", "socket failure")) {
+            mockWebSocket = mockk(relaxed = true)
+            capturedListener = AtomicReference(null)
+            every { mockWebSocket.connect(any(), any()) } answers {
+                capturedListener.set(secondArg())
+                secondArg<WebSocketEventListener>().onOpen()
+            }
+            val sent = mutableListOf<String>()
+            every { mockWebSocket.send(any()) } answers { sent.add(firstArg()); true }
+            val c = SignalingClient(webSocketFactory = { mockWebSocket })
+            c.connect(authParams, defaultOptions)
+            val listener = capturedListener.get()!!
+
+            val outcomes = mutableListOf<String>()
+            var lateReplyError: Throwable? = null
+            launch(UnconfinedTestDispatcher(testScheduler)) {
+                val result = runCatching { c.setMediaPreferences() }
+                outcomes.add(result.exceptionOrNull()?.javaClass?.simpleName ?: "reply")
+                // The reply arrives now, while the disconnect is still failing pending requests
+                val request = json.decodeFromString(JsonRpcRequest.serializer(), sent.last { it.contains("setMediaPreferences") })
+                lateReplyError = runCatching {
+                    listener.onMessage("""{"jsonrpc":"2.0","id":"${request.id}","result":{}}""")
+                }.exceptionOrNull()
+            }
+            assertTrue(end, sent.any { it.contains("setMediaPreferences") })
+
+            val endError = runCatching {
+                when (end) {
+                    "closeWithoutLeave" -> c.closeWithoutLeave()
+                    "disconnect" -> c.disconnect()
+                    else -> listener.onFailure(RuntimeException("connection reset"), null)
+                }
+            }.exceptionOrNull()
+            runCurrent()
+
+            assertNull("$end: the second event threw into the disconnect: $endError", endError)
+            assertNull("$end: the late reply threw: $lateReplyError", lateReplyError)
+            assertEquals(end, listOf("WebSocketDisconnected"), outcomes)
+        }
     }
 
     @Test

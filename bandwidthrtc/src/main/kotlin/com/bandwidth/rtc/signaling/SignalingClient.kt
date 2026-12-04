@@ -188,10 +188,7 @@ internal class SignalingClient(
         isConnected = false
 
         log.debug("Failing ${pendingRequests.size} pending requests due to disconnect")
-        for ((_, continuation) in pendingRequests) {
-            continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
-        }
-        pendingRequests.clear()
+        failPendingRequests()
         eventHandlers.clear()
         nextRequestId = 1
         log.info("SignalingClient disconnected")
@@ -208,10 +205,7 @@ internal class SignalingClient(
         webSocket?.close()
         webSocket = null
         isConnected = false
-        for ((_, continuation) in pendingRequests) {
-            continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
-        }
-        pendingRequests.clear()
+        failPendingRequests()
     }
 
     override suspend fun recoverSession(params: RecoverSessionParams): RecoverSessionResult {
@@ -319,8 +313,8 @@ internal class SignalingClient(
 
                     if (!ws.send(message)) {
                         log.error("Failed to send RPC message for id=$id")
-                        pendingRequests.remove(id)
-                        continuation.resumeWithException(
+                        // Only if a disconnect has not failed it meanwhile (see failPendingRequests)
+                        pendingRequests.remove(id)?.resumeWithException(
                             BandwidthRTCError.SignalingError("Failed to send message")
                         )
                     }
@@ -370,6 +364,22 @@ internal class SignalingClient(
             handleNotification(incoming, text)
         } else {
             log.warn("Received unknown JSON-RPC message type: $text")
+        }
+    }
+
+    /**
+     * Fails every pending request with WebSocketDisconnected. A request is completed exactly once:
+     * by whichever of its reply ([handleResponse]), a disconnect (here) or a failed send removes it
+     * from [pendingRequests] first. Removal is atomic, so a reply and a disconnect arriving together
+     * (on OkHttp's thread and on the thread closing the socket) never both resume it: resuming twice
+     * throws IllegalStateException into whoever comes second, the caller of connect() or disconnect()
+     * included. A timed-out request removes itself too (its cancellation handler), and a resume of a
+     * cancelled one is ignored. Requests registered while this runs that it does not see are left to
+     * their own reply or timeout, never dropped unresumed.
+     */
+    private fun failPendingRequests() {
+        for (id in pendingRequests.keys.toList()) {
+            pendingRequests.remove(id)?.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
         }
     }
 
@@ -432,10 +442,7 @@ internal class SignalingClient(
 
         if (pendingRequests.isNotEmpty()) {
             log.debug("Failing ${pendingRequests.size} pending requests due to disconnect")
-            for ((_, continuation) in pendingRequests) {
-                continuation.resumeWithException(BandwidthRTCError.WebSocketDisconnected())
-            }
-            pendingRequests.clear()
+            failPendingRequests()
         }
 
         if (wasConnected) {
