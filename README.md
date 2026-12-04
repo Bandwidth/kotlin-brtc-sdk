@@ -178,9 +178,14 @@ a new default network becoming available) starts a recovery instead of ending th
 - An action already in flight when the connection is lost (one whose request has not gone out yet,
   such as a `publish` still waiting for the publishing connection) fails and is never sent later,
   also when its wait outlasts the reconnection: it never goes out on the reconnection's connection.
-  A `publish` refused this way throws an SDK error (`NotConnected`, or `PublishFailed` when the
-  connection it was adding its track to closed under it) and leaves nothing published: the
-  recovery neither presents nor republishes its stream; to try again, call `publish` at
+  A `publish` refused this way throws an SDK error and leaves nothing published: `NotConnected`,
+  or `PublishFailed` with a message saying what happened when the connection it was adding its
+  track to closed under it ("Publish failed: The publishing peer connection was closed: ..."). The
+  same holds at `disconnect()`: a `publish` still in progress when `disconnect()` releases the media
+  throws `PublishFailed` naming the step that met the released media ("Publish failed: The media
+  was released while publishing: ...", or "Publish failed: Peer connection manager has been
+  cleaned up"). Both are intended: the message tells the app why its publish ended. After a lost
+  connection the recovery neither presents nor republishes the stream; to try again, call `publish` at
   `onReconnected`, not at `onReady`: the session's first `ready` can arrive on the reconnection
   shortly before `onReconnected`, while actions are still refused. The one exception: a `publish`
   whose offer had already been sent when the connection was lost, and whose answer was lost with
@@ -366,7 +371,7 @@ All SDK errors extend `BandwidthRTCError` (a `sealed class` / `Exception`):
 | `MediaAccessDenied` | Microphone or camera permission denied |
 | `AlreadyConnected` | `connect()` called while already connected |
 | `NotConnected` | `publish()`, `unpublish()`, etc. called before `connect()` |
-| `PublishFailed(detail)` | Track negotiation failed during `publish()` |
+| `PublishFailed(detail)` | Track negotiation failed during `publish()`, or its media was closed or released under it (a lost connection, `disconnect()`); `detail` says which |
 | `RpcError(code, message)` | The gateway returned a JSON-RPC error response |
 | `NotSupported(detail)` | Operation not supported on this platform/version |
 | `NoActiveCall` | `hangupConnection()` called with no active call |

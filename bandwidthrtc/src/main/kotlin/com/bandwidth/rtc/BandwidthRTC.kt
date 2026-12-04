@@ -1227,7 +1227,9 @@ class BandwidthRTC(
      * too and is never sent later, also when its wait outlasts the reconnection: it throws
      * [BandwidthRTCError.NotConnected], or [BandwidthRTCError.PublishFailed] when the connection it
      * was adding its track to was closed under it, and leaves nothing published. It never adds a
-     * track to, or makes an offer on, the reconnection's new publishing connection.
+     * track to, or makes an offer on, the reconnection's new publishing connection. One still in
+     * progress when [disconnect] releases the media throws [BandwidthRTCError.PublishFailed] too.
+     * Both are intended: the error's message says which step met the closed or released media.
      *
      * One whose offer had already been sent when the connection was lost, and whose answer was lost
      * with it, is kept (R-135): its stream is presented and published again by the recovery, and
