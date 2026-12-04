@@ -157,7 +157,7 @@ class PeerConnectionManager(
      * proxy calls (dispose, insertDtmf, createPeerConnection) block on its signaling thread, and
      * that same thread delivers the observer callbacks that reach application code - an
      * application handler calling back into the SDK while a lock was held across one of those
-     * would deadlock.
+     * would deadlock. The SDK-wide lock rule and lock order are written at the top of BandwidthRTC.
      */
     private inline fun <T> useNative(block: () -> T): T? {
         synchronized(nativeLock) {

@@ -112,6 +112,33 @@ class BandwidthRTC(
     logLevel: LogLevel = LogLevel.WARN
 ) {
 
+    // ---------------------------------------------------------------------------------------------
+    // Locks: the order, and the one rule
+    //
+    // The rule: no call that waits for WebRTC's own thread is made while one of the SDK's locks is
+    // held, because WebRTC's thread takes those same locks in its callbacks (a failed peer
+    // connection reaches onConnectionLost; a stream added or removed reaches the stream registry,
+    // the in-call trace and the recovery's completion state). Such a call waits for good. Calls
+    // that wait for WebRTC's thread include a peer connection's remoteDescription, getStats,
+    // addTrack, removeTrack and dispose(), a stream object's addTrack/removeTrack, and a data
+    // channel's unregisterObserver() (the device probe in RecoveryDeviceProofInstrumentedTest).
+    // A track's id() and a stream's id do not. What the media layer is asked under a lock is
+    // therefore limited to reads that do not wait; the rest is done once the lock is released.
+    //
+    // The order, outermost first. A lock is only ever taken while holding the ones above it:
+    // 1. publishMutex (a coroutine Mutex, held across suspensions; never taken with a monitor held)
+    // 2. lifecycleLock: the session's state, the recovery in progress, the setup-loss hand-over
+    // 3. a recovery's completion state (Recovery's newStreams lock, see the "Session recovery"
+    //    region below), and inside it that recovery's recoveredEvents lock
+    // 4. inCallTraceLock (taken inside lifecycleLock when a recovery's returned calls start the
+    //    in-call trace)
+    // 5. the stream registry's own lock (RemoteStreamRegistry; taken inside lifecycleLock to read
+    //    the streams held at a loss)
+    // heartbeatLock and mediaLock are leaves: nothing is taken while holding them, and they are
+    // not taken while holding another lock. PeerConnectionManager's nativeLock is held only to
+    // register a native user, never across a native call (see useNative there).
+    // ---------------------------------------------------------------------------------------------
+
     /** Called when a new remote stream becomes available. */
     var onStreamAvailable: ((RtcStream) -> Unit)? = null
 
@@ -1068,7 +1095,8 @@ class BandwidthRTC(
      * Stops the in-call trace; called with [inCallTraceLock] held. Returns the final read for the
      * caller to start once it has released every lock, or null when there is none to make. The read
      * calls into WebRTC, which waits for WebRTC's own thread, and that thread takes this lock when
-     * a call starts or ends: a read started under the lock could wait for it for good.
+     * a call starts or ends: a read started under the lock could wait for it for good (the lock
+     * rule at the top of the class).
      */
     private fun stopInCallStatsTraceLocked(reason: String, useStashedStats: Boolean): (() -> Unit)? {
         activeCallStreamIds.clear()
@@ -1768,8 +1796,9 @@ class BandwidthRTC(
             session.connectSettles.complete(Unit)
         }
         if (r != null) {
-            // Read with no lock held: reading the remote description waits for WebRTC's signaling
-            // thread, which takes the lifecycle lock above when it reports a failed peer connection.
+            // Read with no lock held (the lock rule at the top of the class): reading the remote
+            // description waits for WebRTC's signaling thread, which takes the lifecycle lock above
+            // when it reports a failed peer connection.
             // A socket close and a failed peer connection arriving together would otherwise wait
             // for each other for good, and connect() and disconnect() behind them. Reading it here
             // rather than under the lock changes nothing: the lock never kept the description from
