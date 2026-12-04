@@ -857,11 +857,14 @@ class BandwidthRTC(
         diagnosticsBatcher.stop()
 
         // 2. The stream objects, while the media factory that made them is still alive, then the
-        // peer connections and the audio device they use. Nothing here throws (mediaCall)
+        // peer connections and the audio device they use. A release that fails reaches the caller,
+        // after both were tried (releaseMedia)
         remoteStreams.clear()
-        releaseMedia()
-
-        hasActiveCall = false
+        try {
+            releaseMedia()
+        } finally {
+            hasActiveCall = false
+        }
     }
 
     private fun startCallStatsTrace() {
@@ -1081,8 +1084,27 @@ class BandwidthRTC(
             mixingToRelease = mixingDevice
             mixingDevice = null
         }
-        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
-        mediaCall("release the audio device") { mixingToRelease?.release() }
+        // Both are released whatever the first one throws; the first failure then reaches the caller
+        // (disconnect() or connect()), as at every session end the application asked for (R-129),
+        // once nothing else is left to do: the leave has gone out or been asked for already
+        var failure: Exception? = null
+        try {
+            pcMgrToRelease?.cleanup()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = e
+        }
+        try {
+            mixingToRelease?.release()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            failure = failure ?: e
+        }
+        if (failure != null) {
+            throw failure
+        }
     }
 
     /** Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp. */

@@ -2851,7 +2851,8 @@ class BandwidthRTCSessionRecoveryTest {
     /**
      * R-66 R-129: disconnect() on a connected session sends the leave, exactly once, although the
      * held call's stream object and the peer connections throw as they are released; the audio
-     * device is still released by the time disconnect() returns.
+     * device is still released by the time disconnect() returns, and the release's failure reaches
+     * disconnect()'s caller, as at every session end the application asked for.
      */
     @Test
     fun `R-66 R-129 disconnect() sends the leave and releases the audio device although releasing the media throws`() = runTest {
@@ -2864,8 +2865,9 @@ class BandwidthRTCSessionRecoveryTest {
         every { containers.getValue("call-1").dispose() } throws disposedStream()
         every { pcm.cleanup() } throws disposedTrack()
 
-        brtc.disconnect()
+        val left = runCatching { brtc.disconnect() }
 
+        assertEquals("MediaStreamTrack has been disposed.", left.exceptionOrNull()?.message)
         coVerify(exactly = 1) { sig.disconnect() }
         verify(exactly = 1) { mixing.release() }
         assertFalse(brtc.isConnected)
