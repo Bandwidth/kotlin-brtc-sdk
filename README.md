@@ -199,6 +199,14 @@ waited for takes effect when it runs, so callbacks already under way, such as th
 recovery's completion, may be delivered first. Calls made from callbacks after a recovery, or from
 the terminal `onError`, do not wait on it; `disconnect()` never does.
 
+**Two orders not guaranteed.**
+- A connection lost at the very instant the gateway's reply to the setup request arrives, before
+  `connect()` has taken that reply, counts as lost before the reply: `connect()` fails once, with no
+  recovery, and the app can call `connect()` again.
+- If the connection is lost again while a completed recovery is still delivering its callbacks, the
+  new recovery's `onReconnecting` is not ordered against the completed one's `onReconnected`: it can
+  arrive before it.
+
 #### Methods
 
 | Method | Description |
