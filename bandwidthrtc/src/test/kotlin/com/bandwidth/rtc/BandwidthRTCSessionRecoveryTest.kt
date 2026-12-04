@@ -2679,6 +2679,46 @@ class BandwidthRTCSessionRecoveryTest {
         assertEquals(listOf("t2"), container.audioTracks.map { it.id() })
     }
 
+    /**
+     * R-66 with a call held, as on a device: disconnect() during a recovery releases the media at
+     * once (R-129), and closing the peer connections disposes the call's remote track, which the
+     * stream object still holds. Once a recoverSession is answered recovered the leave must still
+     * go out on that socket, exactly once: taking the disposed track out of the stream object
+     * throws, and nothing may stop the leave.
+     */
+    @Test
+    fun `R-66 R-128 the leave after a recovery goes out although the media released at disconnect() disposed the call's track`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val native = liveStream("call-1", "t1")
+        streamAvailable.captured(native, listOf(MediaType.AUDIO), null)
+        val container = containers.getValue("call-1")
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        val disconnect = launch { brtc.disconnect() }
+        runCurrent()
+        assertTrue("disconnect() returns at once", disconnect.isCompleted)
+        // The peer connections closed at disconnect() disposed the call's remote track
+        val disposed = native.audioTracks.single()
+        every { disposed.id() } throws IllegalStateException("MediaStreamTrack has been disposed.")
+        every { container.removeTrack(disposed) } throws IllegalStateException("MediaStreamTrack has been disposed.")
+
+        advanceUntilIdle()
+
+        // The second attempt was answered recovered; the leave then went out on it
+        coVerify(exactly = 1) { sig.recoverSession(any()) }
+        coVerify(exactly = 1) { sig.disconnect() }
+        coVerifyOrder {
+            sig.recoverSession(any())
+            sig.disconnect()
+        }
+        assertFalse(brtc.isConnected)
+    }
+
     // -------------------------------------------------------------------------
     // R-133: where a recovery's callbacks run
     // -------------------------------------------------------------------------
