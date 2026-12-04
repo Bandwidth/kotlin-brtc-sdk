@@ -112,8 +112,16 @@ class RecoveryDeviceProofInstrumentedTest {
         gateway = FakeGateway(PeerConnectionFactory.builder().createPeerConnectionFactory())
     }
 
+    /** Set by a test that left WebRTC's thread and an SDK thread waiting for each other: nothing can be torn down. */
+    @Volatile
+    private var wedged = false
+
     @After
     fun tearDown() {
+        if (wedged) {
+            Log.i(TAG, "teardown skipped: the SDK is wedged and would block it")
+            return
+        }
         runCatching { runBlocking { brtc?.disconnect() } }
         webSocketGateway?.shutdown()
         gateway.dispose()
@@ -753,6 +761,69 @@ class RecoveryDeviceProofInstrumentedTest {
     }
 
     /**
+     * R-102 R-124, a call offered while a recovery rebuilds the media, at the worst instant: the SDK
+     * is emptying the stream object of a call that did not come back, under its stream registry's
+     * lock, and WebRTC's own thread, reporting the new call's track, is waiting for that lock. A call
+     * made under the lock that waits for WebRTC's thread never returns, and neither thread moves
+     * again. The registry's test hook holds the lock at that point until WebRTC's thread is seen
+     * BLOCKED on it, so the instant is reached every time.
+     */
+    @Test
+    fun r124_aCallOfferedWhileTheRebuildEmptiesAStreamObjectIsAnnouncedAndTheRecoveryCompletes() {
+        // Two calls before the loss; the recovery brings back only call-1, so call-0's stream
+        // object is the one emptied under the lock
+        gateway.streamIds = listOf("call-0", "call-1")
+        val call = startCall("LOCK", gateway, streams = 2)
+        gateway.streamIds = listOf("call-1")
+        val registry = call.sdk.remoteStreams
+        val sawBlocked = java.util.concurrent.atomic.AtomicBoolean(false)
+        registry.whileDetachingLocked = {
+            registry.whileDetachingLocked = null
+            val offer = gateway.addStream("call-2")
+            gateway.fire("sdpOffer", buildJsonObject {
+                put("sdpOffer", offer)
+                put("peerType", "subscribe")
+            }.toString())
+            sawBlocked.set(awaitSignalingThreadBlocked(10_000))
+            Log.i(TAG, "LOCK: offered call-2 inside the rebuild's detach; WebRTC's thread blocked on the lock=${sawBlocked.get()}")
+        }
+
+        loseConnection("LOCK loss")
+        val recovered = awaitSize(call.recovered, 1, 30)
+        val announced = recovered && awaitSize(call.available, 3, 10)
+        if (!recovered) {
+            wedged = true
+        }
+        Log.i(
+            TAG,
+            "LOCK recovered=$recovered announced=${call.available.map { it.streamId }} " +
+                "unavailable=${call.unavailable} recoveredIds=${call.recovered.map { it.streamId }} sawBlocked=${sawBlocked.get()}"
+        )
+        assertTrue("WebRTC's thread reached the SDK's lock while it was held", sawBlocked.get())
+        assertTrue("the recovery completes", recovered)
+        assertTrue("the call offered during the rebuild is announced", announced)
+        assertEquals("call-1 recovered", listOf("call-1"), call.recovered.map { it.streamId })
+        assertEquals("call-0 did not come back", listOf("call-0"), call.unavailable)
+        Log.i(TAG, "LOCK PASS")
+    }
+
+    /** Waits until a WebRTC signaling thread is BLOCKED on a Java monitor (the SDK's lock); false after [ms]. */
+    private fun awaitSignalingThreadBlocked(ms: Long): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + ms
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val blocked = Thread.getAllStackTraces().keys.any {
+                // The thread's Java name is cut to 15 characters: "signaling_threa - <id>"
+                it.name.startsWith("signaling_threa") && it.state == Thread.State.BLOCKED
+            }
+            if (blocked) {
+                return true
+            }
+            Thread.sleep(20)
+        }
+        return false
+    }
+
+    /**
      * R-128: an ordinary call end, with no recovery anywhere. The far end hangs up, so the gateway
      * sends a subscribe offer without the call's track. WebRTC disposes the remote track's Java
      * object while it applies that offer, before it reports the stream removed; the SDK must still
@@ -1254,6 +1325,26 @@ class RecoveryDeviceProofInstrumentedTest {
          * and the gateway's next subscribe offer, returned here, no longer carries it (as the
          * server's offer after a call ends). The caller sends it to the SDK as an sdpOffer event.
          */
+        /**
+         * A new call [streamId] comes in: the current subscribe peer sends a new track for it, and
+         * the gateway's next subscribe offer, returned here, carries it. The caller sends it to the
+         * SDK as an sdpOffer event.
+         */
+        fun addStream(streamId: String): String {
+            val pc = synchronized(lock) { gwSubscribe } ?: error("no gateway subscribe peer")
+            val source = factory.createAudioSource(MediaConstraints())
+            val track = synchronized(lock) {
+                sources.add(source)
+                factory.createAudioTrack("gw-track-${++trackCounter}", source).also { tracks.add(it) }
+            }
+            pc.addTrack(track, listOf(streamId))
+            setDescription(pc, create(pc, offer = true), local = true)
+            synchronized(lock) {
+                currentTracks[streamId] = track.id()
+            }
+            return pc.localDescription.description
+        }
+
         fun endStream(streamId: String): String {
             val pc = synchronized(lock) { gwSubscribe } ?: error("no gateway subscribe peer")
             val trackId = synchronized(lock) { currentTracks[streamId] } ?: error("no track for $streamId")

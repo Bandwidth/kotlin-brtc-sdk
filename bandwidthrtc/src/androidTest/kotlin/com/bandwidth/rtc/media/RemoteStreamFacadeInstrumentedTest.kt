@@ -172,9 +172,8 @@ class RemoteStreamFacadeInstrumentedTest {
 
     /**
      * The gateway may give the rebuilt subscribe track the same msid track id as before. The
-     * native stream holds one track per id and refuses a second, so the old track comes out first;
-     * the container must end up with the new peer's track, which stays live once the old pair is
-     * disposed.
+     * container must end up with the new peer's track, and only that one, which stays live once
+     * the old pair is disposed.
      */
     @Test
     fun theContainerTakesANewTrackThatRepeatsTheOldTrackId() {
@@ -186,10 +185,7 @@ class RemoteStreamFacadeInstrumentedTest {
         val container = facade.mediaStream
 
         val second = connectPair("call-1", trackId = "gw-track")
-        // The platform behaviour the swap has to work around
-        val sameIdAdded = container.addTrack(second.remoteTrack)
-        Log.i(TAG, "repeated id: first=${first.remoteTrack.id()} second=${second.remoteTrack.id()} addTrack(same id) -> $sameIdAdded")
-        assertEquals(false, sameIdAdded)
+        Log.i(TAG, "repeated id: first=${first.remoteTrack.id()} second=${second.remoteTrack.id()}")
 
         val rewired = registry.onRemoteStream(second.remoteStream, listOf(MediaType.AUDIO), null, rewireEvenIfSameIds = true, createContainer = createContainer)
             as RemoteStreamRegistry.Result.Rewired
@@ -213,8 +209,8 @@ class RemoteStreamFacadeInstrumentedTest {
     }
 
     /**
-     * A probe of the library, not of the SDK: which calls on a remote track and on a stream object
-     * run on WebRTC's own signaling thread? For each call, WebRTC's thread is held inside a peer
+     * A probe of the library, not of the SDK: which calls on a remote track, a stream object and a
+     * peer connection run on WebRTC's own signaling thread? For each call, WebRTC's thread is held inside a peer
      * connection callback (onAddTrack of a renegotiation, one round per call) while a second thread
      * makes the call, given [HOLD_MS]. A call that completes only once the callback returns runs on
      * that thread: a thread that holds a lock across such a call, while a callback waits for the
@@ -230,6 +226,13 @@ class RemoteStreamFacadeInstrumentedTest {
         val disposable = factory.createLocalMediaStream("probe-disposable")
         val calls = listOf<kotlin.Pair<String, () -> Unit>>(
             "track.id()" to { pair.remoteTrack.id() },
+            "stream.id" to { holding.id },
+            // What the SDK's stream registry does under its lock: the Java list only
+            "stream.audioTracks add+remove (Java list)" to {
+                empty.audioTracks.add(pair.remoteTrack)
+                empty.audioTracks.remove(pair.remoteTrack)
+            },
+            "peerConnection.getStats" to { pair.receiver.getStats { } },
             "stream.removeTrack" to { holding.removeTrack(pair.remoteTrack) },
             "stream.addTrack" to { empty.addTrack(pair.remoteTrack) },
             "stream.dispose()" to { disposable.dispose() }

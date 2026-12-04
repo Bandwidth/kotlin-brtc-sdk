@@ -16,14 +16,21 @@ import org.webrtc.MediaStream
  *
  * The facade's MediaStream is an SDK-owned container made by the media factory, not the stream the
  * peer connection delivers: that one belongs to its peer connection and is disposed with it. The
- * remote audio tracks are attached to the container and moved when their source changes: the new
- * track goes in before the old one comes out, so a stream that had a live track always has one. A
- * container must lose its remote tracks before the peer connection that owns them is disposed
- * ([detachAll], [detachAllExcept]), and is disposed only once it holds no remote track ([remove],
- * [clear]), so no track is ever disposed twice. The media factory has to outlive every container.
+ * remote audio tracks are kept in the container's own track list (`audioTracks`, what the
+ * application reads) and moved when their source changes: the new track goes in before the old one
+ * comes out, so a stream that had a live track always has one. They are never added to the native
+ * stream behind the container: nothing reads that, the audio device plays every remote track
+ * whatever stream holds it, and a native stream call waits for WebRTC's own thread (below). A
+ * container holds no remote track when it is disposed, so dispose() never disposes a receiver's
+ * track. The media factory has to outlive every container.
  *
- * The audio device plays every remote track whatever stream holds it, so the container never
- * affects what the user hears.
+ * Threads: WebRTC reports remote streams on its own thread, and other SDK threads change the
+ * streams at the same time (a recovery, disconnect(), the end of a session), so every method is
+ * safe to call from any thread. No call that waits for WebRTC's thread is ever made while this
+ * object's lock is held: a WebRTC callback waiting for that lock would never let it go. A device
+ * probe shows which calls wait: a stream object's removeTrack does, a track's id() does not
+ * (RemoteStreamFacadeInstrumentedTest). So the lock only guards the bookkeeping and the containers'
+ * track lists; containers are made and disposed outside it.
  *
  * No method throws for what the media layer throws: every native call goes through [mediaCall],
  * which logs and goes on. These methods run inside WebRTC's callbacks, where an exception aborts the
@@ -43,14 +50,22 @@ internal class RemoteStreamRegistry {
     }
 
     private class Entry(val stream: RtcStream, val container: MediaStream) {
-        /** The remote tracks attached to [container] now; empty between a loss and its recovery. */
+        /** The remote tracks in [container]'s list now; empty between a loss and its recovery. */
         val attached = mutableListOf<AudioTrack>()
 
         /** Ids of the tracks last attached, kept through a detach for the old-to-new map. */
         var lastTrackIds: List<String> = emptyList()
     }
 
+    private val lock = Any()
     private val entries = LinkedHashMap<String, Entry>()
+
+    /**
+     * Test hook: runs inside [detachAllExcept] while the lock is held, so a device test can make a
+     * WebRTC callback wait for the lock at exactly that point. Never set outside tests.
+     */
+    @Volatile
+    internal var whileDetachingLocked: (() -> Unit)? = null
 
     /**
      * Every remote stream notification goes through here; see [Result]. [createContainer] makes the
@@ -58,7 +73,6 @@ internal class RemoteStreamRegistry {
      * [rewireEvenIfSameIds], a known stream is rewired onto [native]'s tracks even when their ids
      * are the ones it holds: a new peer connection's tracks are new objects whatever their ids.
      */
-    @Synchronized
     fun onRemoteStream(
         native: MediaStream,
         mediaTypes: List<MediaType>,
@@ -71,43 +85,66 @@ internal class RemoteStreamRegistry {
         val readable = native.audioTracks.toList().mapNotNull { track -> idOf(track)?.let { track to it } }
         val tracks = readable.map { it.first }
         val newIds = readable.map { it.second }
-        val known = entries[streamId]
-        if (known == null) {
-            val container = createContainer(streamId) ?: return null
-            val stream = RtcStream(
-                mediaStream = container,
-                mediaTypes = mediaTypes,
-                from = metadata?.from,
-                fromType = metadata?.fromType,
-                // A gateway may omit the field when it is false, and a call with no entry needs
-                // the user's accept too (R-104)
-                autoAccepted = metadata?.autoAccepted ?: false,
-                tags = metadata?.tags
-            )
-            val entry = Entry(stream, container)
-            attach(entry, tracks)
-            entries[streamId] = entry
-            return Result.New(stream)
+        // A new stream id's container is made outside the lock: the media factory's calls wait for
+        // WebRTC's thread. Made again if the id was forgotten in between, which takes another thread
+        // releasing it at that very moment.
+        // So is its facade, which reads the container's id
+        var fresh: RtcStream? = null
+        while (true) {
+            if (fresh == null && synchronized(lock) { streamId !in entries }) {
+                val container = createContainer(streamId) ?: return null
+                fresh = RtcStream(
+                    mediaStream = container,
+                    mediaTypes = mediaTypes,
+                    from = metadata?.from,
+                    fromType = metadata?.fromType,
+                    // A gateway may omit the field when it is false, and a call with no entry needs
+                    // the user's accept too (R-104)
+                    autoAccepted = metadata?.autoAccepted ?: false,
+                    tags = metadata?.tags
+                )
+            }
+            val made = fresh
+            var used = false
+            val result = synchronized(lock) {
+                val known = entries[streamId]
+                when {
+                    known != null -> rewire(known, tracks, newIds, rewireEvenIfSameIds)
+                    made != null -> {
+                        used = true
+                        val entry = Entry(made, made.mediaStream)
+                        attach(entry, tracks, newIds)
+                        entries[streamId] = entry
+                        Result.New(made)
+                    }
+                    else -> null
+                }
+            } ?: continue
+            if (!used && made != null) {
+                // Another report of the same id got its container in first
+                disposeContainer(made.mediaStream)
+            }
+            return result
         }
+    }
 
-        if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.map { idOf(it) }) {
+    /** A known stream on [tracks]: rewired, or a duplicate report. Called with the lock held. */
+    private fun rewire(known: Entry, tracks: List<AudioTrack>, newIds: List<String>, rewireEvenIfSameIds: Boolean): Result {
+        if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.mapNotNull { idOf(it) }) {
             return Result.Duplicate(known.stream)
         }
         val oldIds = known.lastTrackIds
         val previous = known.attached.toList()
-        // A stream holds one track per id, so an old track whose id a new one repeats has to come
-        // out first; both steps happen here, under this object's lock, with nothing in between
+        // The new tracks go in before the old ones come out, so the container is never empty when
+        // there was a live track to begin with; an old track whose id a new one repeats comes out
+        // first, so no id is held twice. All of it under the lock, with nothing in between
         val clashing = previous.filter { idOf(it) in newIds }
         for (track in clashing) {
-            detach(known.container, track)
-            known.attached.remove(track)
+            detach(known, track)
         }
-        // Otherwise the new source goes in before the old one comes out, so the container is never
-        // empty when there was a live track to begin with
-        attach(known, tracks)
+        attach(known, tracks, newIds)
         for (track in previous - clashing.toSet()) {
-            detach(known.container, track)
-            known.attached.remove(track)
+            detach(known, track)
         }
         return Result.Rewired(known.stream, oldIds.zip(newIds).toMap())
     }
@@ -116,13 +153,11 @@ internal class RemoteStreamRegistry {
      * Takes every remote track out of its container. Called before the peer connections that own
      * those tracks are closed and disposed.
      */
-    @Synchronized
     fun detachAll() {
-        for (entry in entries.values) {
-            for (track in entry.attached) {
-                detach(entry.container, track)
+        synchronized(lock) {
+            for (entry in entries.values) {
+                empty(entry)
             }
-            entry.attached.clear()
         }
     }
 
@@ -132,113 +167,90 @@ internal class RemoteStreamRegistry {
      * rewired onto them, and the rest still hold tracks of the old connection, which is about to be
      * closed.
      */
-    @Synchronized
     fun detachAllExcept(keep: Set<String>) {
-        for ((streamId, entry) in entries) {
-            if (streamId in keep) {
-                continue
+        synchronized(lock) {
+            whileDetachingLocked?.invoke()
+            for ((streamId, entry) in entries) {
+                if (streamId in keep) {
+                    continue
+                }
+                empty(entry)
             }
-            for (track in entry.attached) {
-                detach(entry.container, track)
-            }
-            entry.attached.clear()
         }
     }
 
-    /** The ids of the remote tracks attached to each stream now, by stream id. */
-    @Synchronized
-    fun attachedTrackIds(): Map<String, List<String>> =
+    /**
+     * The ids of the remote tracks attached to each stream now, by stream id. A track's id() does
+     * not wait for WebRTC's thread, so it may be read under the lock.
+     */
+    fun attachedTrackIds(): Map<String, List<String>> = synchronized(lock) {
         entries.mapValues { (_, entry) -> entry.attached.mapNotNull { idOf(it) } }
+    }
 
     /** Forgets a stream whose call ended and disposes its container. Returns it, or null if not held. */
-    @Synchronized
     fun remove(streamId: String): RtcStream? {
-        val entry = entries.remove(streamId) ?: return null
-        release(entry)
+        val entry = synchronized(lock) { entries.remove(streamId)?.also { empty(it) } } ?: return null
+        disposeContainer(entry.container)
         return entry.stream
     }
 
-    @Synchronized
-    fun streamIds(): Set<String> = entries.keys.toSet()
+    fun streamIds(): Set<String> = synchronized(lock) { entries.keys.toSet() }
 
     /**
      * Forgets every stream without disposing it: the remote tracks come out of the containers, and
      * the containers are returned for the caller to dispose once the application has been told the
      * streams ended. Dispose them while the media factory is still alive.
      */
-    @Synchronized
-    fun takeAll(): List<MediaStream> {
+    fun takeAll(): List<MediaStream> = synchronized(lock) {
         val containers = entries.values.map { entry ->
-            for (track in entry.attached) {
-                detach(entry.container, track)
-            }
-            entry.attached.clear()
+            empty(entry)
             entry.container
         }
         entries.clear()
-        return containers
+        containers
     }
 
     /** Disposes every container. Must run while the media factory is still alive. */
-    @Synchronized
     fun clear() {
-        for (entry in entries.values) {
-            release(entry)
+        for (container in takeAll()) {
+            disposeContainer(container)
         }
-        entries.clear()
     }
 
-    private fun attach(entry: Entry, tracks: List<AudioTrack>) {
+    /** Puts [tracks] (whose ids are [ids]) into [entry]'s container. Called with the lock held. */
+    private fun attach(entry: Entry, tracks: List<AudioTrack>, ids: List<String>) {
         for (track in tracks) {
-            // A track the stream object would not take is not counted as attached
-            val added = mediaCall("add a remote track to its stream object", false) {
-                entry.container.addTrack(track)
-                true
-            }
-            if (added) {
-                entry.attached.add(track)
-            }
+            entry.container.audioTracks.add(track)
+            entry.attached.add(track)
         }
-        entry.lastTrackIds = tracks.mapNotNull { idOf(it) }
+        entry.lastTrackIds = ids
     }
 
-    private fun release(entry: Entry) {
-        // Remote tracks belong to their receivers; take them out so dispose() frees only the container
-        for (track in entry.attached) {
-            detach(entry.container, track)
-        }
-        entry.attached.clear()
-        // dispose() also disposes every track still in the container's own list, and a remote track
-        // is its receiver's to dispose: none may be left there, whatever a failed call above left
+    /** Takes [track] out of [entry]'s container. Called with the lock held. */
+    private fun detach(entry: Entry, track: AudioTrack) {
+        entry.container.audioTracks.remove(track)
+        entry.attached.remove(track)
+    }
+
+    /** Takes every remote track out of [entry]'s container. Called with the lock held. */
+    private fun empty(entry: Entry) {
+        // The whole list, not only [Entry.attached]: dispose() would dispose any track left in it,
+        // and a remote track is its receiver's to dispose
         entry.container.audioTracks.clear()
-        disposeContainer(entry.container)
+        entry.attached.clear()
     }
 
     /**
-     * Takes a remote [track] out of [container]. WebRTC disposes a remote track's Java object as soon
-     * as an offer removes the track from its stream, before it reports the stream removed; such a
-     * track can no longer be reached natively (removeTrack throws), so it only leaves the container's
-     * own list, and the native container drops its reference when it is disposed. Never throws (see
-     * [mediaCall]): this runs inside WebRTC's observer callbacks too, where an exception aborts the app.
+     * The id of a remote track, or null once WebRTC has disposed it: an offer that removes a remote
+     * track disposes its Java object before WebRTC reports the stream removed.
      */
-    private fun detach(container: MediaStream, track: AudioTrack) {
-        val removed = mediaCall("take a remote track out of its stream object", false, disposedTrackExpected = true) {
-            container.removeTrack(track)
-            true
-        }
-        if (!removed) {
-            container.audioTracks.remove(track)
-        }
-    }
-
-    /** The id of a remote track, or null once WebRTC has disposed it (see [detach]). */
     private fun idOf(track: AudioTrack): String? =
         mediaCall("read a remote track's id", null, disposedTrackExpected = true) { track.id() }
 
     companion object {
         /**
-         * Disposes a stream object [takeAll] handed out, or one this registry releases. Never throws
-         * (see [mediaCall]).
+         * Disposes a stream object [takeAll] handed out, or one this registry releases. Never under
+         * a lock: dispose() waits for WebRTC's thread. Never throws (see [mediaCall]).
          */
         fun disposeContainer(container: MediaStream) {
             mediaCall("dispose a stream object") { container.dispose() }

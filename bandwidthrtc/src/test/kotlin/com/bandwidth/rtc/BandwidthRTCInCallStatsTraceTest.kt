@@ -127,6 +127,32 @@ class BandwidthRTCInCallStatsTraceTest {
         verify(exactly = 1) { mockPCManager.getCallStats(100, 0, 1.0, any()) }
     }
 
+    /**
+     * The final in-call read at disconnect() is started with no lock held. The read calls into
+     * WebRTC, which waits for WebRTC's own thread, and that thread takes the in-call trace's lock
+     * when a call ends. Here the read, on the thread ending the session, lets a call end reported
+     * from another thread (as WebRTC's thread would) run to completion; before, that call end
+     * waited for the lock the read was started under.
+     */
+    @Test
+    fun `R-66 R-128 the final in-call read at disconnect() does not hold up a call ending at the same moment`() = runTest {
+        brtc.connect(authParams)
+        callStreamStarts("call-1")
+        callStreamStarts("call-2")
+        var callEndWaited: Boolean? = null
+        every { mockPCManager.getCallStats(any(), any(), any(), any()) } answers {
+            val callEnd = Thread { streamUnavailable("call-2") }
+            callEnd.start()
+            callEnd.join(1_000)
+            callEndWaited = callEnd.isAlive
+            arg<(CallStatsSnapshot) -> Unit>(3).invoke(CallStatsSnapshot(bytesReceived = 100, timestamp = 1.0))
+        }
+
+        brtc.disconnect()
+
+        assertEquals("the call end reported meanwhile did not wait for the final read", false, callEndWaited)
+    }
+
     @Test
     fun `reads a final snapshot and stops when the call ends`() = runTest {
         brtc.connect(authParams)

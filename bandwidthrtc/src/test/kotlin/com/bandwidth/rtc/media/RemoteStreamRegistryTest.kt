@@ -6,7 +6,6 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.unmockkAll
 import io.mockk.verify
-import io.mockk.verifyOrder
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
@@ -43,7 +42,7 @@ class RemoteStreamRegistryTest {
     }
 
     @Test
-    fun `a known stream id on new tracks is rewired into the same facade, new track first`() {
+    fun `a known stream id on new tracks is rewired into the same facade`() {
         val first = (registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer) as RemoteStreamRegistry.Result.New).stream
         val container = first.mediaStream
         val oldTrack = container.audioTracks.single()
@@ -56,10 +55,9 @@ class RemoteStreamRegistryTest {
         assertSame(first, rewired.stream)
         assertEquals(mapOf("t1" to "t2"), rewired.trackIds)
         assertEquals(listOf("t2"), container.audioTracks.map { it.id() })
-        verifyOrder {
-            container.addTrack(newTrack)
-            container.removeTrack(oldTrack)
-        }
+        assertSame(newTrack, container.audioTracks.single())
+        assertNotSame(oldTrack, newTrack)
+        assertNoNativeTrackCalls(container)
         assertEquals("one container per stream id", 1, containers.size)
     }
 
@@ -107,10 +105,8 @@ class RemoteStreamRegistryTest {
         assertEquals(mapOf("t1" to "t1"), rewired.trackIds)
         assertEquals(1, container.audioTracks.size)
         assertSame(newTrack, container.audioTracks.single())
-        verifyOrder {
-            container.removeTrack(oldTrack)
-            container.addTrack(newTrack)
-        }
+        assertNotSame(oldTrack, newTrack)
+        assertNoNativeTrackCalls(container)
     }
 
     @Test
@@ -123,17 +119,17 @@ class RemoteStreamRegistryTest {
     }
 
     @Test
-    fun `remove takes the track out before disposing the container`() {
+    fun `remove disposes the container empty, outside the lock, and never disposes the remote track`() {
         registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
         val container = containers.getValue("s1")
         val track = container.audioTracks.single()
+        val atDispose = recordDisposal(container)
 
         assertNotNull(registry.remove("s1"))
 
-        verifyOrder {
-            container.removeTrack(track)
-            container.dispose()
-        }
+        assertEquals("disposed once, empty, with the lock free", listOf("empty=true lockFree=true"), atDispose)
+        verify(exactly = 0) { track.dispose() }
+        assertNoNativeTrackCalls(container)
         assertTrue(registry.onRemoteStream(native("s1", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer) is RemoteStreamRegistry.Result.New)
     }
 
@@ -142,11 +138,90 @@ class RemoteStreamRegistryTest {
         registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
         registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
 
+        val atDispose = listOf("s1", "s2").associateWith { recordDisposal(containers.getValue(it)) }
+
         registry.clear()
 
-        verify(exactly = 1) { containers.getValue("s1").dispose() }
-        verify(exactly = 1) { containers.getValue("s2").dispose() }
+        assertEquals(listOf("empty=true lockFree=true"), atDispose.getValue("s1"))
+        assertEquals(listOf("empty=true lockFree=true"), atDispose.getValue("s2"))
         assertTrue(registry.streamIds().isEmpty())
+    }
+
+    @Test
+    fun `takeAll hands back the containers empty and undisposed`() {
+        val native = native("s1", "t1")
+        registry.onRemoteStream(native, listOf(MediaType.AUDIO), null, createContainer = createContainer)
+
+        val taken = registry.takeAll()
+
+        assertEquals(listOf(containers.getValue("s1")), taken)
+        assertTrue(taken.single().audioTracks.isEmpty())
+        verify(exactly = 0) { taken.single().dispose() }
+        verify(exactly = 0) { native.audioTracks.single().dispose() }
+        assertTrue(registry.streamIds().isEmpty())
+    }
+
+    /**
+     * The lock is never held across a call that waits for WebRTC's thread: the stream objects are
+     * changed only in their own track list (no native addTrack or removeTrack, which a device probe
+     * shows wait for that thread), through a new stream, a rewire, a repeated id, both detaches
+     * and the end of the call.
+     */
+    @Test
+    fun `stream objects change only in their own track list, never through a native track call`() {
+        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+        registry.onRemoteStream(native("s2", "t2"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+        registry.onRemoteStream(native("s1", "t3"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+        registry.onRemoteStream(native("s1", "t3"), listOf(MediaType.AUDIO), null, rewireEvenIfSameIds = true, createContainer = createContainer)
+        registry.detachAllExcept(setOf("s1"))
+        registry.detachAll()
+        registry.remove("s2")
+        val s1 = containers.getValue("s1")
+        val s2 = containers.getValue("s2")
+
+        assertNoNativeTrackCalls(s1)
+        assertNoNativeTrackCalls(s2)
+    }
+
+    /** The device test's hook runs inside detachAllExcept with the lock held: another thread waits. */
+    @Test
+    fun `the detach hook runs with the lock held`() {
+        registry.onRemoteStream(native("s1", "t1"), listOf(MediaType.AUDIO), null, createContainer = createContainer)
+        var otherThreadWaited = false
+        registry.whileDetachingLocked = {
+            val other = Thread { registry.streamIds() }
+            other.start()
+            other.join(300)
+            otherThreadWaited = other.isAlive
+        }
+
+        registry.detachAllExcept(emptySet())
+
+        assertTrue("a thread asking the registry waited while the hook ran", otherThreadWaited)
+    }
+
+    private fun assertNoNativeTrackCalls(container: MediaStream) {
+        verify(exactly = 0) { container.addTrack(any<AudioTrack>()) }
+        verify(exactly = 0) { container.removeTrack(any<AudioTrack>()) }
+    }
+
+    /**
+     * Records, at each dispose() of [container], whether it was empty and whether the registry's lock
+     * was free (another thread can ask the registry for its stream ids without waiting).
+     */
+    private fun recordDisposal(container: MediaStream): MutableList<String> {
+        val seen = mutableListOf<String>()
+        every { container.dispose() } answers {
+            var answered = false
+            val other = Thread {
+                registry.streamIds()
+                answered = true
+            }
+            other.start()
+            other.join(1_000)
+            seen.add("empty=${container.audioTracks.isEmpty()} lockFree=$answered")
+        }
+        return seen
     }
 
     @Test

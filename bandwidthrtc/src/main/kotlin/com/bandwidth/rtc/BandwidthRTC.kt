@@ -374,7 +374,8 @@ class BandwidthRTC(
     private var recoverAttemptCount = 0
 
     /** The stream objects handed to the application, by gateway stream id. See [RemoteStreamRegistry]. */
-    private val remoteStreams = RemoteStreamRegistry()
+    // Internal only so the device test can set the registry's test hook
+    internal val remoteStreams = RemoteStreamRegistry()
 
     // Restarted by every gateway heartbeat; see onGatewayHeartbeat()
     private var heartbeatWatchdog: Job? = null
@@ -903,11 +904,15 @@ class BandwidthRTC(
     }
 
     private fun onCallStreamUnavailable(streamId: String) {
-        synchronized(inCallTraceLock) {
+        val finalRead = synchronized(inCallTraceLock) {
             if (activeCallStreamIds.remove(streamId) && activeCallStreamIds.isEmpty()) {
-                endInCallStatsTrace("call ended", useStashedStats = true)
+                stopInCallStatsTraceLocked("call ended", useStashedStats = true)
+            } else {
+                null
             }
         }
+        // Started with no lock held: see stopInCallStatsTraceLocked
+        finalRead?.invoke()
     }
 
     // Only called on the idle to in-call transition, so no job or baseline is left to reset
@@ -940,20 +945,31 @@ class BandwidthRTC(
      * fresh read, falling back to the read when there is none.
      */
     private fun endInCallStatsTrace(reason: String, useStashedStats: Boolean = false) {
-        synchronized(inCallTraceLock) {
-            activeCallStreamIds.clear()
-            val stashed = if (useStashedStats) preOfferInCallStats else null
-            preOfferInCallStats = null
-            val job = inCallStatsTraceJob ?: return
-            val baseline = lastInCallTracedStats
-            val pcManager = peerConnectionManager
-            job.cancel()
-            inCallStatsTraceJob = null
-            lastInCallTracedStats = null
-            if (stashed != null) {
-                Logger.debug("Final in-call stats ($reason): $stashed")
-                return
-            }
+        val finalRead = synchronized(inCallTraceLock) { stopInCallStatsTraceLocked(reason, useStashedStats) }
+        finalRead?.invoke()
+    }
+
+    /**
+     * Stops the in-call trace; called with [inCallTraceLock] held. Returns the final read for the
+     * caller to start once it has released every lock, or null when there is none to make. The read
+     * calls into WebRTC, which waits for WebRTC's own thread, and that thread takes this lock when
+     * a call starts or ends: a read started under the lock could wait for it for good.
+     */
+    private fun stopInCallStatsTraceLocked(reason: String, useStashedStats: Boolean): (() -> Unit)? {
+        activeCallStreamIds.clear()
+        val stashed = if (useStashedStats) preOfferInCallStats else null
+        preOfferInCallStats = null
+        val job = inCallStatsTraceJob ?: return null
+        val baseline = lastInCallTracedStats
+        val pcManager = peerConnectionManager
+        job.cancel()
+        inCallStatsTraceJob = null
+        lastInCallTracedStats = null
+        if (stashed != null) {
+            Logger.debug("Final in-call stats ($reason): $stashed")
+            return null
+        }
+        return {
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 traceCallStats("Final in-call stats ($reason)", pcManager, baseline)
             }
