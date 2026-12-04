@@ -29,6 +29,7 @@ import com.bandwidth.rtc.types.RtcOptions
 import com.bandwidth.rtc.types.RtcStream
 import com.bandwidth.rtc.types.StreamRecoveredEvent
 import com.bandwidth.rtc.util.LogLevel
+import com.bandwidth.rtc.webrtc.PeerConnectionManager
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
@@ -123,6 +124,8 @@ class RecoveryDeviceProofInstrumentedTest {
             Log.i(TAG, "teardown skipped: the SDK is wedged and would block it")
             return
         }
+        PeerConnectionManager.beforePublishAddTrack = null
+        PeerConnectionManager.onDataChannelStateChange = null
         runCatching { runBlocking { brtc?.disconnect() } }
         webSocketGateway?.shutdown()
         gateway.dispose()
@@ -848,6 +851,85 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "LEAVE PASS")
     }
 
+    /**
+     * A publish() past its check when the connection is lost: it has read the publishing peer
+     * connection, and the loss closes that connection before publish() adds its track. It used to
+     * be disposed too, and the app crashed (SIGBUS in PeerConnection.addTrack). Now it is closed
+     * and kept until the session ends: publish() fails with an SDK error and the recovery completes.
+     */
+    @Test
+    fun r117_aPublishStartedJustBeforeALossFailsCleanlyAndTheRecoveryCompletes() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val sdk = BandwidthRTC(context, LogLevel.DEBUG, signaling = gateway, peerConnectionManager = null)
+        brtc = sdk
+        runBlocking { sdk.connect(RtcAuthParams(endpointToken = "device-proof-token"), RtcOptions()) }
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        PeerConnectionManager.beforePublishAddTrack = {
+            PeerConnectionManager.beforePublishAddTrack = null
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        var outcome: Result<RtcStream>? = null
+        val publisher = Thread {
+            outcome = runCatching { runBlocking { sdk.publish(audio = true) } }
+        }.apply { start() }
+        try {
+            assertTrue("publish() reached its addTrack", entered.await(20, TimeUnit.SECONDS))
+            // Handled on this thread: the SDK closes its peer connections before this returns
+            loseConnection("PUB loss")
+        } finally {
+            release.countDown()
+        }
+        publisher.join(15_000)
+        val error = outcome?.exceptionOrNull()
+        Log.i(TAG, "PUB publish() ended with ${error ?: outcome?.getOrNull()?.streamId}")
+        assertFalse("publish() returned", publisher.isAlive)
+        assertTrue("publish() failed with an SDK error: $error", error is BandwidthRTCError)
+        assertTrue("the session is back", awaitTrue(20) { sdk.isConnected })
+        Log.i(TAG, "PUB PASS")
+    }
+
+    /**
+     * A data channel closed while the session ends: the SDK used to close and dispose the gateway's
+     * heartbeat channel with its observer still registered, and a state change WebRTC reported for
+     * it afterwards read the disposed channel (SIGSEGV in DataChannel.label). Now the observer is
+     * unregistered first: no state change reaches it once the channel is being torn down.
+     */
+    @Test
+    fun aDataChannelClosedAsTheSessionEndsReachesNoObserverAndTheAppKeepsRunning() {
+        val seen = AtomicInteger(0)
+        val afterDisconnect = AtomicInteger(0)
+        val afterDispose = AtomicInteger(0)
+        val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+        PeerConnectionManager.onDataChannelStateChange = { channel ->
+            seen.incrementAndGet()
+            if (armed.get()) {
+                afterDisconnect.incrementAndGet()
+                if (isDisposed(channel)) {
+                    afterDispose.incrementAndGet()
+                }
+            }
+        }
+        gateway.withDataChannel = true
+        val call = startCall("DC", gateway)
+        assertTrue("the SDK's observer saw the heartbeat channel open", awaitTrue(15) { seen.get() >= 1 })
+        armed.set(true)
+        runBlocking { call.sdk.disconnect() }
+        // A state change still on its way runs now; reading a disposed channel would end the process here
+        Thread.sleep(2_000)
+        Log.i(TAG, "DC state changes seen=${seen.get()} afterDisconnect=${afterDisconnect.get()} afterDispose=${afterDispose.get()}")
+        assertEquals("no state change reaches the observer of a channel being torn down", 0, afterDisconnect.get())
+        Log.i(TAG, "DC PASS")
+    }
+
+    /** Whether WebRTC's Java object for [channel] has been disposed (its native pointer is zero). */
+    private fun isDisposed(channel: DataChannel): Boolean = runCatching {
+        val field = DataChannel::class.java.getDeclaredField("nativeDataChannel")
+        field.isAccessible = true
+        field.getLong(channel) == 0L
+    }.getOrDefault(false)
+
     private fun awaitTrue(seconds: Long, condition: () -> Boolean): Boolean {
         val deadline = System.currentTimeMillis() + seconds * 1000
         while (!condition()) {
@@ -1394,6 +1476,10 @@ class RecoveryDeviceProofInstrumentedTest {
         @Volatile
         var holdRecover: CountDownLatch? = null
 
+        /** When set, every publish peer also offers a `__heartbeat__` data channel, as the gateway does. */
+        @Volatile
+        var withDataChannel = false
+
         // Stream id -> the track id the first (setMediaPreferences) peer sent it on
         private val firstTrackIds = LinkedHashMap<String, String>()
 
@@ -1636,6 +1722,10 @@ class RecoveryDeviceProofInstrumentedTest {
                 sent[streamId] = track.id()
             }
 
+            if (withDataChannel) {
+                // Disposed with its peer connection
+                publish.createDataChannel("__heartbeat__", DataChannel.Init())
+            }
             setDescription(publish, create(publish, offer = true), local = true)
             setDescription(subscribe, create(subscribe, offer = true), local = true)
             assertTrue("gateway publish ICE gathering", publishGathered.await(10, TimeUnit.SECONDS))

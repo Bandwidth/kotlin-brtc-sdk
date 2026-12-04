@@ -21,6 +21,21 @@ private const val PUBLISH_ICE_CONNECT_TIMEOUT_MS = 10_000L
 /** How long [PeerConnectionManager.cleanup] waits for in-flight native calls before disposing anyway. */
 private const val NATIVE_DRAIN_TIMEOUT_MS = 2_000L
 
+/**
+ * Lifetimes of the media layer's objects (streams, tracks, peer connections, data channels, the
+ * factory): calling into one after it is disposed, or touching one from an observer callback after
+ * it is gone, is a native crash (SIGSEGV, SIGBUS) that no try/catch stops. Five rules, here and in
+ * [com.bandwidth.rtc.media.RemoteStreamRegistry]:
+ *  1. Ownership: one owner disposes each object, after taking it out of its field under [nativeLock].
+ *  2. Every user registers under that same lock ([useNative]) before it reads a field, and finds it
+ *     null once the object has been taken: it then fails cleanly and calls nothing.
+ *  3. Dispose comes only once no registered user can still hold the object, and never by blocking
+ *     a thread that may be WebRTC's own: a peer connection or data channel closed at a lost
+ *     connection is closed at once and kept, then disposed in [cleanup], which waits for every
+ *     user and refuses later ones. A user already inside meets a closed object, which throws.
+ *  4. Observers are unregistered before their object is closed and disposed.
+ *  5. Objects the factory made are disposed before the factory.
+ */
 class PeerConnectionManager(
     private val context: Context,
     private val options: RtcOptions?,
@@ -32,16 +47,44 @@ class PeerConnectionManager(
     companion object {
         private var factoryInitialized = false
         private val VALID_DTMF_TONES = "0123456789ABCDabcd#*".toSet()
+
+        /**
+         * Test hook: runs in a local stream's creation after the publishing connection was read and
+         * before the track is added to it, so a device test can lose the connection at exactly that
+         * point. Never set outside tests.
+         */
+        @Volatile
+        internal var beforePublishAddTrack: (() -> Unit)? = null
+
+        /**
+         * Test hook: runs at the start of every data channel state change the SDK's observer
+         * receives, on WebRTC's thread, so a device test can hold one while a channel is torn down.
+         * Never set outside tests.
+         */
+        @Volatile
+        internal var onDataChannelStateChange: ((DataChannel) -> Unit)? = null
     }
 
     private val factory: PeerConnectionFactory
 
+    // Written under [nativeLock] when taken for closing; read by registered users (see the rules above)
+    @Volatile
     private var publishingPC: PeerConnection? = null
+    @Volatile
     private var subscribingPC: PeerConnection? = null
 
     // The subscribing connection of a session that was lost, kept alive while a recovery builds its
     // replacement so the application's streams never go silent early. See closePeerConnections().
+    @Volatile
     private var retiredSubscribingPC: PeerConnection? = null
+
+    /**
+     * Peer connections and data channels closed at a lost connection, or when a recovery's new
+     * subscribing connection took over: closed but not disposed, because a call that took one
+     * before it was closed may still be inside it, or suspended in a negotiation that resumes on it.
+     * Disposed in [cleanup], once every registered user has left. Guarded by [nativeLock].
+     */
+    private val closedAwaitingDispose = mutableListOf<() -> Unit>()
 
     private var publishHeartbeatDC: DataChannel? = null
     private var publishDiagnosticsDC: DataChannel? = null
@@ -166,7 +209,9 @@ class PeerConnectionManager(
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create publishing peer connection")
         observer.pc = pc
 
-        this.publishingPC = pc
+        synchronized(nativeLock) {
+            this.publishingPC = pc
+        }
         log.debug("Publishing peer connection created")
         pc
     } ?: throw BandwidthRTCError.ConnectionFailed("Peer connection manager has been cleaned up")
@@ -181,7 +226,9 @@ class PeerConnectionManager(
         ) ?: throw BandwidthRTCError.ConnectionFailed("Failed to create subscribing peer connection")
         observer.pc = pc
 
-        this.subscribingPC = pc
+        synchronized(nativeLock) {
+            this.subscribingPC = pc
+        }
         log.debug("Subscribing peer connection created")
         pc
     } ?: throw BandwidthRTCError.ConnectionFailed("Peer connection manager has been cleaned up")
@@ -235,13 +282,15 @@ class PeerConnectionManager(
                     try { pc.removeTrack(sender) } catch (_: Exception) {}
                 }
             }
-            if (retainSubscribing && retiredSubscribingPC == null) {
-                // Taken out of subscribingPC first, so its observer stops counting as current and
-                // closeDataChannelsAndPeerConnections() below leaves the connection itself alone
-                retiredSubscribingPC = subscribingPC
-                subscribingPC = null
+            synchronized(nativeLock) {
+                if (retainSubscribing && retiredSubscribingPC == null) {
+                    // Taken out of subscribingPC first, so its observer stops counting as current and
+                    // closeDataChannelsAndPeerConnections() below leaves the connection itself alone
+                    retiredSubscribingPC = subscribingPC
+                    subscribingPC = null
+                }
             }
-            closeDataChannelsAndPeerConnections()
+            closeDataChannelsAndPeerConnections(dispose = false)
             // Metadata belongs to the offers of the connection being closed
             subscribedTrackMetadata.clear()
             subscribedStreamMetadata.clear()
@@ -255,10 +304,14 @@ class PeerConnectionManager(
 
     override fun closeRetiredSubscribing() {
         useNative {
-            val pc = retiredSubscribingPC ?: return@useNative
-            retiredSubscribingPC = null
+            val pc = synchronized(nativeLock) {
+                retiredSubscribingPC.also { retiredSubscribingPC = null }
+            } ?: return@useNative
+            // Closed now, disposed in cleanup(): see the rules at the top of this class
             pc.close()
-            pc.dispose()
+            synchronized(nativeLock) {
+                closedAwaitingDispose.add { pc.dispose() }
+            }
             log.info("Retired subscribing peer connection closed")
         }
     }
@@ -266,24 +319,44 @@ class PeerConnectionManager(
     override fun createStreamContainer(streamId: String): MediaStream? =
         useNative { factory.createLocalMediaStream(streamId) }
 
-    private fun closeDataChannelsAndPeerConnections() {
-        listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
-            .forEach { dc ->
-                log.debug("Closing data channel: ${dc.label()}")
-                dc.close()
-                dc.dispose()
+    /**
+     * Takes the data channels and the current peer connections out of their fields, under
+     * [nativeLock], so a user that registers later finds none; then unregisters the channels'
+     * observers and closes everything. With [dispose] (only from [cleanup], once every user has left)
+     * they are disposed too; otherwise they are kept for [cleanup] (rule 3 at the top of the class).
+     */
+    private fun closeDataChannelsAndPeerConnections(dispose: Boolean) {
+        val channels: List<DataChannel>
+        val connections: List<PeerConnection>
+        synchronized(nativeLock) {
+            channels = listOfNotNull(publishHeartbeatDC, publishDiagnosticsDC, subscribeHeartbeatDC, subscribeDiagnosticsDC)
+            publishHeartbeatDC = null
+            publishDiagnosticsDC = null
+            subscribeHeartbeatDC = null
+            subscribeDiagnosticsDC = null
+            connections = listOfNotNull(publishingPC, subscribingPC)
+            publishingPC = null
+            subscribingPC = null
+        }
+        for (dc in channels) {
+            // Observer first: closing makes WebRTC report a state change on its own thread, and a
+            // callback that reads a channel being disposed on another thread crashes the app
+            dc.unregisterObserver()
+            dc.close()
+        }
+        for (pc in connections) {
+            pc.close()
+        }
+        val disposals = channels.map { dc -> { dc.dispose() } } + connections.map { pc -> { pc.dispose() } }
+        if (dispose) {
+            for (d in disposals) {
+                d()
             }
-        publishHeartbeatDC = null
-        publishDiagnosticsDC = null
-        subscribeHeartbeatDC = null
-        subscribeDiagnosticsDC = null
-
-        publishingPC?.close()
-        publishingPC?.dispose()
-        subscribingPC?.close()
-        subscribingPC?.dispose()
-        publishingPC = null
-        subscribingPC = null
+        } else {
+            synchronized(nativeLock) {
+                closedAwaitingDispose.addAll(disposals)
+            }
+        }
 
         subscribeSdpRevision = 0
         publishSdpRevision = 0
@@ -395,7 +468,18 @@ class PeerConnectionManager(
             val audioTrack = factory.createAudioTrack("audio-$streamId", audioSource)
             publishedAudioTracks[streamId] = audioTrack
             stream.addTrack(audioTrack)
-            pc.addTrack(audioTrack, listOf(streamId))
+            beforePublishAddTrack?.invoke()
+            try {
+                pc.addTrack(audioTrack, listOf(streamId))
+            } catch (e: IllegalStateException) {
+                // The connection was closed at a lost connection after it was read above: it is
+                // kept, not disposed, until cleanup(), so this throws rather than crashes. Nothing
+                // of this stream is kept.
+                publishedAudioTracks.remove(streamId)
+                publishedAudioSources.remove(streamId)?.dispose()
+                stream.dispose()
+                throw BandwidthRTCError.PublishFailed("The publishing peer connection was closed: ${e.message}")
+            }
             log.debug("Added audio track to publishing PC")
         } else {
             log.debug("addLocalTracks called with audio=false")
@@ -911,11 +995,18 @@ class PeerConnectionManager(
         publishedAudioSources.clear()
         publishedAudioTracks.clear()
 
-        // 3. Close data channels, then close and dispose peer connections, the retired one included
-        closeDataChannelsAndPeerConnections()
+        // 3. Close data channels, then close and dispose peer connections, the retired one included,
+        //    and dispose those closed earlier in the session (every user has left by now)
+        closeDataChannelsAndPeerConnections(dispose = true)
         retiredSubscribingPC?.close()
         retiredSubscribingPC?.dispose()
         retiredSubscribingPC = null
+        val earlier = synchronized(nativeLock) {
+            closedAwaitingDispose.toList().also { closedAwaitingDispose.clear() }
+        }
+        for (d in earlier) {
+            d()
+        }
 
         // 4. Dispose factory and reset initialization flag so the next
         //    PeerConnectionManager can re-initialize the native WebRTC library
@@ -1036,19 +1127,42 @@ class PeerConnectionManager(
                 dataChannel.dispose()
                 return
             }
-            log.debug("Data channel opened on $pcType PC: ${dataChannel.label()} (id=${dataChannel.id()})")
+            val label = dataChannel.label()
+            log.debug("Data channel opened on $pcType PC: $label (id=${dataChannel.id()})")
 
+            // Registered before it is kept, so whoever takes it from its field to close it finds an
+            // observer to unregister (rule 4 at the top of the class)
             dataChannel.registerObserver(DataChannelObserver(dataChannel))
 
-            when (dataChannel.label()) {
-                "__heartbeat__" -> {
-                    if (pcType == PeerConnectionType.PUBLISH) publishHeartbeatDC = dataChannel
-                    else subscribeHeartbeatDC = dataChannel
+            // Kept under the lock that closing takes it under, and only while this connection is
+            // still current: one closed meanwhile takes no new channel
+            val kept = synchronized(nativeLock) {
+                if (!isCurrent()) {
+                    false
+                } else {
+                    when (label) {
+                        "__heartbeat__" -> {
+                            if (pcType == PeerConnectionType.PUBLISH) {
+                                publishHeartbeatDC = dataChannel
+                            } else {
+                                subscribeHeartbeatDC = dataChannel
+                            }
+                        }
+                        "__diagnostics__" -> {
+                            if (pcType == PeerConnectionType.PUBLISH) {
+                                publishDiagnosticsDC = dataChannel
+                            } else {
+                                subscribeDiagnosticsDC = dataChannel
+                            }
+                        }
+                    }
+                    true
                 }
-                "__diagnostics__" -> {
-                    if (pcType == PeerConnectionType.PUBLISH) publishDiagnosticsDC = dataChannel
-                    else subscribeDiagnosticsDC = dataChannel
-                }
+            }
+            if (!kept) {
+                dataChannel.unregisterObserver()
+                dataChannel.close()
+                dataChannel.dispose()
             }
         }
 
@@ -1098,14 +1212,22 @@ class PeerConnectionManager(
         }
     }
 
+    /**
+     * Callbacks run on WebRTC's own thread. The channel's label is read once, here, while the channel
+     * is live: a state change WebRTC reports as the channel closes must not call into it (rules 3
+     * and 4 at the top of the class).
+     */
     private inner class DataChannelObserver(
         private val dataChannel: DataChannel
     ) : DataChannel.Observer {
 
+        private val label: String = dataChannel.label()
+
         override fun onBufferedAmountChange(previousAmount: Long) {}
 
         override fun onStateChange() {
-            log.debug("Data channel '${dataChannel.label()}' state: ${dataChannel.state()}")
+            onDataChannelStateChange?.invoke(dataChannel)
+            log.debug("Data channel '$label' state changed")
         }
 
         override fun onMessage(buffer: DataChannel.Buffer?) {
@@ -1114,7 +1236,7 @@ class PeerConnectionManager(
             buffer.data.get(data)
             val message = String(data, Charsets.UTF_8)
 
-            if (dataChannel.label() == "__heartbeat__" && message == "PING") {
+            if (label == "__heartbeat__" && message == "PING") {
                 val pong = DataChannel.Buffer(ByteBuffer.wrap("PONG".toByteArray(Charsets.UTF_8)), false)
                 dataChannel.send(pong)
                 log.debug("Heartbeat PONG sent")

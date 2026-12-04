@@ -224,6 +224,13 @@ class RemoteStreamFacadeInstrumentedTest {
         assertTrue("the container takes the remote track", holding.addTrack(pair.remoteTrack))
         val empty = factory.createLocalMediaStream("probe-empty")
         val disposable = factory.createLocalMediaStream("probe-disposable")
+        // A data channel with an observer: what the SDK unregisters before it closes a channel
+        val channel = pair.sender.createDataChannel("probe-channel", DataChannel.Init())
+        channel.registerObserver(object : DataChannel.Observer {
+            override fun onBufferedAmountChange(previousAmount: Long) {}
+            override fun onStateChange() {}
+            override fun onMessage(buffer: DataChannel.Buffer?) {}
+        })
         val calls = listOf<kotlin.Pair<String, () -> Unit>>(
             "track.id()" to { pair.remoteTrack.id() },
             "stream.id" to { holding.id },
@@ -237,7 +244,8 @@ class RemoteStreamFacadeInstrumentedTest {
             "peerConnection.getStats" to { pair.receiver.getStats { } },
             "stream.removeTrack" to { holding.removeTrack(pair.remoteTrack) },
             "stream.addTrack" to { empty.addTrack(pair.remoteTrack) },
-            "stream.dispose()" to { disposable.dispose() }
+            "stream.dispose()" to { disposable.dispose() },
+            "dataChannel.unregisterObserver()" to { channel.unregisterObserver() }
         )
         val results = Collections.synchronizedList(mutableListOf<String>())
         var callbackThread = ""
@@ -273,6 +281,8 @@ class RemoteStreamFacadeInstrumentedTest {
         }
         Log.i(TAG, "PROBE callback thread=$callbackThread; ${results.joinToString("; ")}")
 
+        channel.close()
+        channel.dispose()
         holding.audioTracks.clear()
         holding.dispose()
         empty.audioTracks.clear()

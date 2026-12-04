@@ -1477,6 +1477,92 @@ class PeerConnectionManagerTest {
     private fun buildRealSdp(description: String): SessionDescription =
         SessionDescription(SessionDescription.Type.ANSWER, description)
 
+    // -------------------------------------------------------------------------
+    // Media objects closed at a lost connection, and data channel observers
+    // -------------------------------------------------------------------------
+
+    /**
+     * A data channel's observer is unregistered before the channel is closed and disposed. Closing
+     * makes WebRTC report a state change on its own thread; an observer still registered then reads
+     * a channel that another thread is disposing, which crashes the app on a device.
+     */
+    @Test
+    fun `a data channel's observer is unregistered before the channel is closed or disposed, at a lost connection and at cleanup`() {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val heartbeat = dataChannel("__heartbeat__")
+        val diagnostics = dataChannel("__diagnostics__")
+        observers[0].onDataChannel(heartbeat)
+        observers[1].onDataChannel(diagnostics)
+
+        manager.closePeerConnections(retainSubscribing = true)
+
+        for (dc in listOf(heartbeat, diagnostics)) {
+            verifyOrder {
+                dc.unregisterObserver()
+                dc.close()
+            }
+            verify(exactly = 0) { dc.dispose() }
+        }
+        manager.cleanup()
+        for (dc in listOf(heartbeat, diagnostics)) {
+            verify(exactly = 1) { dc.dispose() }
+        }
+    }
+
+    /**
+     * B2: the peer connections closed at a lost connection, and the retired subscribing one once the
+     * recovery replaces it, are closed at once and disposed only in cleanup(), once every call that
+     * took one has left: a publish() that read the publishing connection just before the loss then
+     * meets a closed connection, which throws, instead of a disposed one, which crashes the app.
+     */
+    @Test
+    fun `peer connections closed at a lost connection are disposed only at cleanup`() {
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+
+        manager.closePeerConnections(retainSubscribing = true)
+        verify(exactly = 1) { mockPublishPc.close() }
+        verify(exactly = 0) { mockPublishPc.dispose() }
+        manager.closeRetiredSubscribing()
+        verify(exactly = 1) { mockSubscribePc.close() }
+        verify(exactly = 0) { mockSubscribePc.dispose() }
+
+        manager.cleanup()
+        verify(exactly = 1) { mockPublishPc.dispose() }
+        verify(exactly = 1) { mockSubscribePc.dispose() }
+    }
+
+    /**
+     * B2: a publish() whose publishing connection was closed after it read it (a loss at that
+     * moment) fails with PublishFailed, and nothing of the stream is kept.
+     */
+    @Test
+    fun `a publish onto a connection closed after it was read fails with PublishFailed and keeps nothing`() {
+        manager.setupPublishingPeerConnection()
+        val source = mockk<AudioSource>(relaxed = true)
+        val stream = mockk<MediaStream>(relaxed = true)
+        every { mockFactory.createAudioSource(any()) } returns source
+        every { mockFactory.createLocalMediaStream(any()) } returns stream
+        every { mockPublishPc.addTrack(any(), any()) } throws IllegalStateException("C++ addTrack failed.")
+
+        val result = runCatching { manager.addLocalTracks(audio = true) }
+
+        assertTrue("${result.exceptionOrNull()}", result.exceptionOrNull() is BandwidthRTCError.PublishFailed)
+        verify(exactly = 1) { source.dispose() }
+        verify(exactly = 1) { stream.dispose() }
+        manager.cleanup()
+        verify(exactly = 1) { source.dispose() }
+    }
+
+    private fun dataChannel(label: String): DataChannel = mockk(relaxed = true) {
+        every { label() } returns label
+    }
+
     /** Stubs setRemoteDescription → onSetSuccess, createAnswer → onCreateSuccess(sdp), setLocalDescription → onSetSuccess. */
     private fun stubSdpAnswerFlow(pc: PeerConnection, answerSdp: SessionDescription) {
         every { pc.setRemoteDescription(any(), any()) } answers {

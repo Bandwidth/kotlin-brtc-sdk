@@ -35,6 +35,13 @@ import org.webrtc.MediaStream
  * No method throws for what the media layer throws: every native call goes through [mediaCall],
  * which logs and goes on. These methods run inside WebRTC's callbacks, where an exception aborts the
  * app, and on the way to a leave or an application callback, which a media failure must not stop.
+ * [mediaCall] cannot stop a native crash, though: calling into an object after it is disposed is
+ * one, and no try/catch catches it. Lifetimes follow the five rules at the top of
+ * [com.bandwidth.rtc.webrtc.PeerConnectionManager]; here that means: a stream object is disposed by
+ * its one owner after it is taken out of this registry (rule 1); a call that finds it gone does
+ * nothing (rule 2); it is disposed while the media factory that made it is alive, so before the
+ * peer connection manager is released, and never after it (rule 5); and a remote track is never
+ * disposed here, its receiver owns it.
  */
 internal class RemoteStreamRegistry {
 
