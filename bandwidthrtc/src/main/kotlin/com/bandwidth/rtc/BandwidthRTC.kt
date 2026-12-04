@@ -1135,7 +1135,8 @@ class BandwidthRTC(
      * flight when the connection is lost (still waiting for the publishing connection, say) fails
      * too and is never sent later, also when its wait outlasts the reconnection: it throws
      * [BandwidthRTCError.NotConnected], or [BandwidthRTCError.PublishFailed] when the connection it
-     * was adding its track to was closed under it, and leaves nothing published.
+     * was adding its track to was closed under it, and leaves nothing published. It never adds a
+     * track to, or makes an offer on, the reconnection's new publishing connection.
      */
     suspend fun publish(audio: Boolean = true, alias: String? = null): RtcStream {
         Logger.info("BandwidthRTC publish() called audio=$audio alias=$alias")
@@ -1154,6 +1155,15 @@ class BandwidthRTC(
         // ICE restart racing in between would otherwise mutate transceivers mid-offer or
         // renegotiate before this stream's track is even attached.
         val stream = publishMutex.withLock {
+            // Still on the connection this publish() started on? The wait above polls a flag that a
+            // reconnection's new publishing connection sets too, so a publish() that was waiting when
+            // the connection was lost can get here after the session is back, or during the
+            // recovery while waiting for this lock. It fails then, before any step on a peer
+            // connection: nothing is added to the new connection and no offer is made on it.
+            if (signaling !== signalingClient || !isConnected) {
+                Logger.info("publish() across a lost connection: not sent")
+                throw BandwidthRTCError.NotConnected()
+            }
             val mediaStream = pcManager.addLocalTracks(audio = audio)
 
             var offerAttempted = false
@@ -1242,6 +1252,12 @@ class BandwidthRTC(
             // that long.
             pcManager.waitForPublishIceConnected()
             publishMutex.withLock {
+                // As in publish(): the wait may end on a reconnection's new publishing connection.
+                // The stream is already released; no offer is made on the new connection
+                if (signaling !== signalingClient || !isConnected) {
+                    Logger.info("unpublish() across a lost connection: released ${stream.streamId} locally, nothing sent")
+                    return
+                }
                 val localOffer = pcManager.createPublishOffer()
                 val result = signalingClient.offerSdp(sdpOffer = localOffer, peerType = "publish")
                 pcManager.applyPublishAnswer(remoteAnswer = result.sdpAnswer)

@@ -3265,7 +3265,9 @@ class BandwidthRTCSessionRecoveryTest {
 
             val error = publishing.await().exceptionOrNull()
             assertTrue("$wait: $error", error is BandwidthRTCError.NotConnected)
-            verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+            // Failed before any step on a peer connection: nothing added, so nothing to take back
+            verify(exactly = 0) { pcm.addLocalTracks(any()) }
+            verify(exactly = 0) { pcm.removeLocalTracks(any()) }
             coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
             clients.recoverAnswer.complete(Unit)
             advanceUntilIdle()
@@ -3316,6 +3318,80 @@ class BandwidthRTCSessionRecoveryTest {
             clients.brtc.disconnect()
             clearMocks(pcm, answers = false, recordedCalls = true)
         }
+    }
+
+    /**
+     * R-117 (f): the wait for the publishing connection polls a flag that the reconnection's new
+     * publishing connection sets too, so a publish() held in it across a loss can only resume once
+     * the session is back. It must then fail with NotConnected before any step on a peer
+     * connection: no track added to the new connection, no offer made on it or sent on the new
+     * client. A publish() made after onReconnected is sent as usual.
+     */
+    @Test
+    fun `R-117 (f) publish() waiting for the publishing connection across a completed recovery touches no peer connection, and a publish() after onReconnected is sent`() = runTest {
+        val clients = OwnClients(this)
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        var reconnected = false
+        clients.brtc.onReconnected = { reconnected = true }
+        clients.brtc.connect(authParams)
+        val iceWait = holdNextPublishIceWait()
+        val publishing = async { runCatching { clients.brtc.publish(audio = true) } }
+        runCurrent()
+
+        clients.handlers[0]["close"]?.invoke("1006")
+        runCurrent()
+        assertEquals(2, clients.made.size)
+        clients.recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(clients.brtc.isConnected)
+        assertTrue(reconnected)
+        // The wait ends now, as the new publishing connection's ICE connects
+        iceWait.complete(Unit)
+        runCurrent()
+
+        val error = publishing.await().exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.NotConnected)
+        verify(exactly = 0) { pcm.addLocalTracks(any()) }
+        coVerify(exactly = 0) { pcm.createPublishOffer() }
+        verify(exactly = 0) { pcm.removeLocalTracks(any()) }
+        coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+
+        val stream = clients.brtc.publish(audio = true)
+        assertEquals("local-1", stream.streamId)
+        verify(exactly = 1) { pcm.addLocalTracks(true) }
+        coVerify(exactly = 1) { clients.made[1].offerSdp(any(), "publish") }
+        coVerify(exactly = 0) { clients.made[0].offerSdp(any(), any()) }
+        clients.brtc.disconnect()
+    }
+
+    /**
+     * The same for unpublish(): one held in the wait across a completed recovery makes no offer on
+     * the new publishing connection and sends nothing; it returns normally, the stream released.
+     */
+    @Test
+    fun `R-117 (f) unpublish() waiting for the publishing connection across a completed recovery makes no offer on the new connection`() = runTest {
+        val clients = OwnClients(this)
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        clients.brtc.connect(authParams)
+        val stream = clients.brtc.publish(audio = true)
+        clearMocks(pcm, answers = false, recordedCalls = true)
+        val iceWait = holdNextPublishIceWait()
+        val unpublishing = async { runCatching { clients.brtc.unpublish(stream) } }
+        runCurrent()
+
+        clients.handlers[0]["close"]?.invoke("1006")
+        runCurrent()
+        clients.recoverAnswer.complete(Unit)
+        advanceUntilIdle()
+        assertTrue(clients.brtc.isConnected)
+        iceWait.complete(Unit)
+        runCurrent()
+
+        assertNull(unpublishing.await().exceptionOrNull())
+        verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+        coVerify(exactly = 0) { pcm.createPublishOffer() }
+        coVerify(exactly = 0) { clients.made[1].offerSdp(any(), any()) }
+        clients.brtc.disconnect()
     }
 
     /**
