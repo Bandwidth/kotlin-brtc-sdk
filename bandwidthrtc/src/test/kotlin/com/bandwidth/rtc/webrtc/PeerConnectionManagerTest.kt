@@ -633,6 +633,98 @@ class PeerConnectionManagerTest {
         assertNull("used once: nothing left under b's track id", delivered["b-stream-again"])
     }
 
+    /**
+     * R-110 R-118, a call the gateway moves onto a media section that is already receiving (one
+     * call's stream replaced by another's in one offer): WebRTC reports it only through onAddStream,
+     * never onAddTrack. It still reaches the SDK, with the caller details the offer carries.
+     */
+    @Test
+    fun `R-110 R-118 a stream reported only by onAddStream on the subscribe connection is delivered with its caller details`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+
+        manager.handleSubscribeSdpOffer(
+            "sub-offer",
+            sdpRevision = 2,
+            metadata = mapOf("t1" to TrackMetadata(from = "+15550002222"))
+        )
+        // The moved call: the old one is removed, the new one only added as a stream
+        observers[1].onRemoveStream(com.bandwidth.rtc.mockMediaStream("call-1", listOf("t1")))
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-2", listOf("t1")))
+
+        assertEquals(listOf("call-2" to TrackMetadata(from = "+15550002222")), delivered)
+    }
+
+    /**
+     * An ordinary new call is reported by both onAddStream and onAddTrack, in either order. Both are
+     * delivered (the SDK's stream registry makes the second a duplicate), and the first carries the
+     * caller details: they are stored before the offer is applied, and both callbacks run while it
+     * is applied.
+     */
+    @Test
+    fun `R-110 a new stream reported by both callbacks carries its caller details on the first, in either order`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        stubSdpAnswerFlow(mockSubscribePc, buildRealSdp("sub-answer"))
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+        fun receiverWith(trackId: String) = mockk<RtpReceiver>(relaxed = true).also { r ->
+            val track = mockk<AudioTrack>(relaxed = true)
+            every { track.id() } returns trackId
+            every { track.kind() } returns MediaStreamTrack.AUDIO_TRACK_KIND
+            every { r.track() } returns track
+        }
+
+        manager.handleSubscribeSdpOffer(
+            "sub-offer",
+            sdpRevision = 2,
+            metadata = mapOf("ta" to TrackMetadata(from = "+1555000AAAA"), "tb" to TrackMetadata(from = "+1555000BBBB"))
+        )
+        // Call a: onAddStream first; call b: onAddTrack first
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-a", listOf("ta")))
+        observers[1].onAddTrack(receiverWith("ta"), arrayOf(com.bandwidth.rtc.mockMediaStream("call-a", listOf("ta"))))
+        observers[1].onAddTrack(receiverWith("tb"), arrayOf(com.bandwidth.rtc.mockMediaStream("call-b", listOf("tb"))))
+        observers[1].onAddStream(com.bandwidth.rtc.mockMediaStream("call-b", listOf("tb")))
+
+        assertEquals(
+            listOf(
+                "call-a" to TrackMetadata(from = "+1555000AAAA"),
+                "call-a" to null,
+                "call-b" to TrackMetadata(from = "+1555000BBBB"),
+                "call-b" to null
+            ),
+            delivered
+        )
+    }
+
+    /** The publish connection is unchanged: its streams still come through onAddStream only. */
+    @Test
+    fun `a stream added on the publish connection is still delivered once, through onAddStream`() = runTest {
+        val observers = mutableListOf<PeerConnection.Observer>()
+        every {
+            mockFactory.createPeerConnection(any<PeerConnection.RTCConfiguration>(), capture(observers))
+        } returnsMany listOf(mockPublishPc, mockSubscribePc)
+        manager.setupPublishingPeerConnection()
+        manager.setupSubscribingPeerConnection()
+        val delivered = mutableListOf<String>()
+        manager.onStreamAvailable = { stream, _, _ -> delivered.add(stream.id) }
+
+        observers[0].onAddStream(com.bandwidth.rtc.mockMediaStream("pub-1", listOf("p1")))
+
+        assertEquals(listOf("pub-1"), delivered)
+    }
+
     @Test(expected = BandwidthRTCError.SdpNegotiationFailed::class)
     fun `handlePublishSdpOffer throws when publish PC not set up`() = runTest {
         manager.handlePublishSdpOffer("offer", sdpRevision = 1)

@@ -21,6 +21,8 @@ internal fun mockMediaStream(id: String, trackIds: List<String> = emptyList()): 
         }
     }.toMutableList()
     MediaStream::class.java.getDeclaredField("audioTracks").also { it.isAccessible = true }.set(stream, tracks)
+    // As the library's streams: never null, empty for an audio call
+    MediaStream::class.java.getDeclaredField("videoTracks").also { it.isAccessible = true }.set(stream, mutableListOf<org.webrtc.VideoTrack>())
     every { stream.addTrack(any<AudioTrack>()) } answers { tracks.add(firstArg<AudioTrack>()) }
     every { stream.removeTrack(any<AudioTrack>()) } answers { tracks.remove(firstArg<AudioTrack>()) }
     return stream

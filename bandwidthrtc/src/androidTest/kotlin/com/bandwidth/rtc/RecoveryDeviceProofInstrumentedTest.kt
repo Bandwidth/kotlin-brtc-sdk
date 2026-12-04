@@ -807,6 +807,71 @@ class RecoveryDeviceProofInstrumentedTest {
         Log.i(TAG, "LOCK PASS")
     }
 
+    /** A subscribe sdpOffer event carrying caller details by track id. */
+    private fun subscribeOffer(sdp: String, fromByTrackId: Map<String, String>): String = buildJsonObject {
+        put("sdpOffer", sdp)
+        put("peerType", "subscribe")
+        put("trackMetadata", buildJsonObject {
+            for ((trackId, from) in fromByTrackId) {
+                put(trackId, buildJsonObject {
+                    put("from", from)
+                    put("autoAccepted", true)
+                })
+            }
+        })
+    }.toString()
+
+    /**
+     * R-110 R-118: the gateway replaces call-1 with call-2 on the same media section in one offer
+     * (the same track, a new stream id), as it does for a call offered while another ends. WebRTC
+     * reports that only as call-1's stream removed and call-2's added, never as a track added. The
+     * application must hear of call-2 once, with its caller details, and of call-1's end once.
+     */
+    @Test
+    fun r110_aCallMovedOntoAnotherCallsMediaSectionIsAnnouncedOnceWithItsCallerDetails() {
+        val call = startCall("MOVE", gateway)
+        val trackId = gateway.currentSubscribeTrackIds().getValue(CALL_STREAM_ID)
+
+        val offer = gateway.moveStream(CALL_STREAM_ID, "call-2")
+        gateway.fire("sdpOffer", subscribeOffer(offer, mapOf(trackId to "+15550002222")))
+        val announced = awaitSize(call.available, 2, 10)
+        // Lets a second (wrong) announcement or removal land before they are counted
+        Thread.sleep(1_500)
+        Log.i(
+            TAG,
+            "MOVE available=${call.available.map { "${it.streamId} from=${it.from}" }} unavailable=${call.unavailable} " +
+                "recovered=${call.recovered.size} connected=${call.sdk.isConnected}"
+        )
+
+        assertTrue("call-2 is announced", announced)
+        assertEquals(listOf(CALL_STREAM_ID, "call-2"), call.available.map { it.streamId })
+        assertEquals("with its caller details", "+15550002222", call.available[1].from)
+        assertEquals("call-1's end is reported once", listOf(CALL_STREAM_ID), call.unavailable)
+        Log.i(TAG, "MOVE PASS")
+    }
+
+    /**
+     * R-110, the ordinary case: a new call on a new media section is reported by WebRTC through both
+     * onAddStream and onAddTrack. The application hears of it exactly once, with its caller details.
+     */
+    @Test
+    fun r110_anOrdinaryNewCallIsAnnouncedOnceWithItsCallerDetails() {
+        val call = startCall("NEWCALL", gateway)
+
+        val offer = gateway.addStream("call-2")
+        val trackId = gateway.currentSubscribeTrackIds().getValue("call-2")
+        gateway.fire("sdpOffer", subscribeOffer(offer, mapOf(trackId to "+15550003333")))
+        val announced = awaitSize(call.available, 2, 10)
+        Thread.sleep(1_500)
+        Log.i(TAG, "NEWCALL available=${call.available.map { "${it.streamId} from=${it.from}" }} unavailable=${call.unavailable}")
+
+        assertTrue("call-2 is announced", announced)
+        assertEquals("exactly once", listOf(CALL_STREAM_ID, "call-2"), call.available.map { it.streamId })
+        assertEquals("with its caller details", "+15550003333", call.available[1].from)
+        assertEquals(emptyList<String>(), call.unavailable)
+        Log.i(TAG, "NEWCALL PASS")
+    }
+
     /** Waits until a WebRTC signaling thread is BLOCKED on a Java monitor (the SDK's lock); false after [ms]. */
     private fun awaitSignalingThreadBlocked(ms: Long): Boolean {
         val deadline = SystemClock.elapsedRealtime() + ms
@@ -1341,6 +1406,23 @@ class RecoveryDeviceProofInstrumentedTest {
             setDescription(pc, create(pc, offer = true), local = true)
             synchronized(lock) {
                 currentTracks[streamId] = track.id()
+            }
+            return pc.localDescription.description
+        }
+
+        /**
+         * The gateway puts call [toId] on the media section that carried [fromId]: the same sender
+         * and track, a new stream id (msid). Returns the subscribe offer that carries the change.
+         */
+        fun moveStream(fromId: String, toId: String): String {
+            val pc = synchronized(lock) { gwSubscribe } ?: error("no gateway subscribe peer")
+            val trackId = synchronized(lock) { currentTracks[fromId] } ?: error("no track for $fromId")
+            val sender = pc.senders.firstOrNull { it.track()?.id() == trackId } ?: error("no sender for $trackId")
+            sender.setStreams(listOf(toId))
+            setDescription(pc, create(pc, offer = true), local = true)
+            synchronized(lock) {
+                currentTracks.remove(fromId)
+                currentTracks[toId] = trackId
             }
             return pc.localDescription.description
         }

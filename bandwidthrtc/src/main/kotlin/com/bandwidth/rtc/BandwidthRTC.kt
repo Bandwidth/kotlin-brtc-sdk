@@ -1853,13 +1853,15 @@ class BandwidthRTC(
      * whether it is new to the application or new tracks behind a stream the application holds.
      */
     private fun onRemoteStream(native: MediaStream, mediaTypes: List<MediaType>, metadata: TrackMetadata?) {
-        // During a recovery attempt, a stream the application holds that this attempt has not yet
-        // brought back is always rewired: its tracks come from the new peer connection even when
-        // the gateway repeats the old track id, so matching ids are not a duplicate here.
+        // During a recovery attempt, a stream the application held at the loss that this attempt
+        // has not yet brought back is always rewired: its tracks come from the new peer connection
+        // even when the gateway repeats the old track id, so matching ids are not a duplicate here.
+        // Not a stream new during the recovery: WebRTC may report a new call twice (onAddStream and
+        // onAddTrack), and its second report is a duplicate, never a recovered stream.
         // Only while the session is down: once it is marked up again, even before the recovery has
         // finished, what arrives belongs to the live session
         val r = recoveryInProgress()
-        val fromNewPeer = r != null && native.id !in r.returnedStreams
+        val fromNewPeer = r != null && native.id in r.streamsAtLoss && native.id !in r.returnedStreams
         val result = remoteStreams.onRemoteStream(native, mediaTypes, metadata, rewireEvenIfSameIds = fromNewPeer) { streamId ->
             peerConnectionManager?.createStreamContainer(streamId)
         }

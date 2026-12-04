@@ -2736,6 +2736,48 @@ class BandwidthRTCSessionRecoveryTest {
         assertFalse(brtc.isConnected)
     }
 
+    /**
+     * R-110: WebRTC reports an ordinary new call twice (onAddStream and onAddTrack). The
+     * application hears of it once, with the caller details the first report carried.
+     */
+    @Test
+    fun `R-110 a new call reported twice on the live session is announced once, with its caller details`() = runTest {
+        val brtc = buildBrtc(this)
+        val announced = mutableListOf<String>()
+        brtc.onStreamAvailable = { announced.add("${it.streamId} from=${it.from}") }
+        brtc.connect(authParams)
+
+        streamAvailable.captured(liveStream("call-2", "t2"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550002222"))
+        streamAvailable.captured(liveStream("call-2", "t2"), listOf(MediaType.AUDIO), null)
+        advanceUntilIdle()
+
+        assertEquals(listOf("call-2 from=+15550002222"), announced)
+    }
+
+    /**
+     * R-110 R-124: the same during a recovery. A call offered during it, reported twice, is
+     * announced once, after onReconnected, with its caller details, and never reported recovered:
+     * the second report of a call new during the recovery is not a rewire.
+     */
+    @Test
+    fun `R-110 R-124 a new call reported twice during a recovery is announced once after onReconnected`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available ${it.streamId} from=${it.from}") }
+        brtc.onStreamRecovered = { events.add("recovered ${it.streamId}") }
+        brtc.onReconnected = { events.add("reconnected") }
+        brtc.connect(authParams)
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            streamAvailable.captured(liveStream("call-9", "t9"), listOf(MediaType.AUDIO), TrackMetadata(from = "+15550009999"))
+            streamAvailable.captured(liveStream("call-9", "t9"), listOf(MediaType.AUDIO), null)
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(listOf("reconnected", "available call-9 from=+15550009999"), events)
+    }
+
     // -------------------------------------------------------------------------
     // The media layer throwing where a mock never does. On a device, WebRTC and the audio device
     // throw once an object was released on their side (e.g. "MediaStreamTrack has been disposed.").

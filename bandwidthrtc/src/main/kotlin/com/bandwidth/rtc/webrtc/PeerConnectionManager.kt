@@ -995,9 +995,22 @@ class PeerConnectionManager(
                 log.debug("  Audio track: ${track.id()}, enabled=${track.enabled()}, state=${track.state()}")
             }
 
-            // onAddTrack handles subscribe stream notifications — skip here to avoid
-            // firing onStreamAvailable twice for the same stream.
-            if (pcType == PeerConnectionType.SUBSCRIBE) return
+            if (pcType == PeerConnectionType.SUBSCRIBE) {
+                // WebRTC reports a stream through onAddTrack only when a media section starts
+                // receiving. A call the gateway moves onto a media section that is already receiving
+                // (one call's stream replaced by another's in one offer) is reported only here, as
+                // this onAddStream after an onRemoveStream of the call it replaces. An ordinary new
+                // call is reported by both: the SDK's stream registry turns the second report into a
+                // duplicate, so the application hears of the stream once, with the caller details
+                // whichever report comes first (both run while the offer is applied, after its
+                // details were stored).
+                if (stream.audioTracks.isEmpty()) {
+                    return
+                }
+                val metadata = takeSubscribeMetadata(stream.id, stream.audioTracks.first().id())
+                deliver("onAddStream") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
+                return
+            }
 
             val mediaTypes = mutableListOf<MediaType>()
             if (stream.audioTracks.isNotEmpty()) mediaTypes.add(MediaType.AUDIO)
@@ -1053,16 +1066,23 @@ class PeerConnectionManager(
             val stream = streams?.firstOrNull() ?: return
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
-            val trackId = track.id()
-            // By stream id first, then by track id; both keys go, so nothing is left behind
-            val byStream = subscribedStreamMetadata.remove(stream.id)
+            val metadata = takeSubscribeMetadata(stream.id, track.id())
+            deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
+        }
+
+        /**
+         * The caller details the offer being applied carries for a subscribe stream: by stream id
+         * first, then by track id. Both keys go, so nothing is left behind, and a second report of
+         * the same stream (onAddStream and onAddTrack both fire for a new call) finds none.
+         */
+        private fun takeSubscribeMetadata(streamId: String, trackId: String): TrackMetadata? {
+            val byStream = subscribedStreamMetadata.remove(streamId)
             val byTrack = subscribedTrackMetadata.remove(trackId)
             val metadata = byStream ?: byTrack
             if (metadata != null) {
-                log.debug("Passing metadata for stream ${stream.id} from track $trackId")
+                log.debug("Passing metadata for stream $streamId from track $trackId")
             }
-
-            deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
+            return metadata
         }
 
         /**
