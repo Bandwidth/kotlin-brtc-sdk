@@ -2720,6 +2720,225 @@ class BandwidthRTCSessionRecoveryTest {
     }
 
     // -------------------------------------------------------------------------
+    // The media layer throwing where a mock never does. On a device, WebRTC and the audio device
+    // throw once an object was released on their side (e.g. "MediaStreamTrack has been disposed.").
+    // Nothing they throw may stop a leave, skip an application callback, or leave a recovery
+    // without an outcome.
+    // -------------------------------------------------------------------------
+
+    private fun disposedTrack() = IllegalStateException("MediaStreamTrack has been disposed.")
+
+    private fun disposedStream() = IllegalStateException("MediaStream has been disposed.")
+
+    /**
+     * R-42: a failed attempt is followed by the next one, also when closing the failed attempt's
+     * peer connections throws. Before, the exception left the attempt loop: no further attempt,
+     * no terminal error, and the session read recovering for good.
+     */
+    @Test
+    fun `R-42 a failed attempt whose peer connections throw as they close is followed by the next attempt, which recovers`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onReconnected = { events.add("reconnected") }
+        brtc.onError = { events.add("error") }
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+        // The first close is the loss's own (the subscribing connection retired); the second is
+        // the failed attempt's
+        var closes = 0
+        every { pcm.closePeerConnections(any()) } answers {
+            if (++closes == 2) {
+                throw disposedTrack()
+            }
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
+        assertTrue("the session is back", brtc.isConnected)
+        assertEquals(listOf("reconnected"), events)
+    }
+
+    /**
+     * R-42 with R-124: a stream that a failed attempt brought, never announced, goes with that
+     * attempt; disposing its stream object throws. The next attempt still runs and recovers, and the
+     * stream is never announced.
+     */
+    @Test
+    fun `R-42 R-124 a failed attempt whose unannounced stream throws as it is disposed is followed by the next attempt, which recovers`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available ${it.streamId}") }
+        brtc.onReconnected = { events.add("reconnected") }
+        brtc.onError = { events.add("error") }
+        brtc.connect(authParams)
+        var waits = 0
+        coEvery { pcm.waitForIceConnected() } coAnswers {
+            if (++waits == 1) {
+                // The first attempt's new subscribing connection brings a call, then fails
+                streamAvailable.captured(liveStream("call-9", "t9"), listOf(MediaType.AUDIO), null)
+                every { containers.getValue("call-9").dispose() } throws disposedStream()
+                throw BandwidthRTCError.ConnectionFailed("the new peer connections did not connect")
+            }
+        }
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
+        assertTrue("the session is back", brtc.isConnected)
+        assertEquals(listOf("reconnected"), events)
+    }
+
+    /**
+     * R-05 R-06: a reserved close while connected tears the session down before its callbacks, and
+     * every media call of that teardown throws (closing the peer connections, restoring the audio
+     * routing, and after the callbacks disposing the stream object and releasing the media). Each
+     * call stream is still reported ended, then the one terminal error, and nothing escapes to the
+     * thread that delivered the close.
+     */
+    @Test
+    fun `R-05 R-06 a reserved close still reports every stream ended and the terminal error when the media teardown throws`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val mixing = mockk<MixingAudioDevice>(relaxed = true)
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        var error: Throwable? = null
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onError = {
+            events.add("error")
+            error = it
+        }
+        brtc.connect(authParams)
+        brtc.mixingDevice = mixing
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        every { pcm.closePeerConnections(any()) } throws disposedTrack()
+        every { pcm.closeRetiredSubscribing() } throws disposedTrack()
+        every { pcm.cleanup() } throws disposedTrack()
+        every { mixing.restoreAudioRouting() } throws IllegalStateException("audio device released")
+        every { mixing.release() } throws IllegalStateException("audio device released")
+        every { containers.getValue("call-1").dispose() } throws disposedStream()
+
+        handlers["close"]?.invoke("4401")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1", "error"), events)
+        assertTrue((error as BandwidthRTCError).terminal)
+        assertFalse(brtc.isConnected)
+    }
+
+    /**
+     * R-66 R-129: disconnect() on a connected session sends the leave, exactly once, although the
+     * held call's stream object and the peer connections throw as they are released; the audio
+     * device is still released by the time disconnect() returns.
+     */
+    @Test
+    fun `R-66 R-129 disconnect() sends the leave and releases the audio device although releasing the media throws`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val mixing = mockk<MixingAudioDevice>(relaxed = true)
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        brtc.mixingDevice = mixing
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        every { containers.getValue("call-1").dispose() } throws disposedStream()
+        every { pcm.cleanup() } throws disposedTrack()
+
+        brtc.disconnect()
+
+        coVerify(exactly = 1) { sig.disconnect() }
+        verify(exactly = 1) { mixing.release() }
+        assertFalse(brtc.isConnected)
+    }
+
+    /**
+     * R-66 after a recovery: the leave goes out exactly once although taking the held call's track
+     * out of its stream object throws something other than the disposed-track error, and disposing
+     * the stream object throws; the recovery still ends, so a later connect() starts a new session.
+     */
+    @Test
+    fun `R-66 the leave after a recovery goes out and the recovery ends although the stream object throws as it is emptied and disposed`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val native = liveStream("call-1", "t1")
+        streamAvailable.captured(native, listOf(MediaType.AUDIO), null)
+        val container = containers.getValue("call-1")
+        coEvery { sig.connect(any(), any(), 1) } throws BandwidthRTCError.ConnectionFailed("no network yet")
+        clearMocks(sig, answers = false, recordedCalls = true)
+
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+        brtc.disconnect()
+        every { container.removeTrack(any<AudioTrack>()) } throws RuntimeException("native failure")
+        every { container.dispose() } throws disposedStream()
+        advanceUntilIdle()
+
+        coVerify(exactly = 1) { sig.disconnect() }
+        coVerifyOrder {
+            sig.recoverSession(any())
+            sig.disconnect()
+        }
+        // The recovery has ended: a new session starts without waiting on it
+        coEvery { sig.connect(any(), any(), any()) } returns Unit
+        brtc.connect(authParams)
+        assertTrue(brtc.isConnected)
+    }
+
+    /**
+     * R-24 R-121: the streams that did not come back are reported ended in the completion's batch,
+     * then onReconnected, although disposing the first stream object throws. Before, the exception
+     * skipped the rest of the batch and onReconnected.
+     */
+    @Test
+    fun `R-24 R-121 the completion batch reports every stream ended and onReconnected although a stream object throws as it is disposed`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onReconnected = { events.add("reconnected") }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "t2"), listOf(MediaType.AUDIO), null)
+        every { containers.getValue("call-1").dispose() } throws disposedStream()
+
+        // The new subscribe offer brings nothing back
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1", "unavailable call-2", "reconnected"), events)
+        assertTrue(brtc.isConnected)
+    }
+
+    /**
+     * R-27: a stream offered onto a track that the media layer cannot attach (addTrack throws), and
+     * a new stream whose track cannot be read (id() throws): nothing escapes (on a device this runs
+     * inside WebRTC's track callback), the first stream stays announced once, and the second is
+     * announced with what could be attached.
+     */
+    @Test
+    fun `R-27 a stream offered onto a track the media layer cannot attach or read is handled and nothing escapes`() = runTest {
+        val containers = pcm.stubStreamContainers()
+        val brtc = buildBrtc(this)
+        val available = mutableListOf<String>()
+        brtc.onStreamAvailable = { available.add(it.streamId) }
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        every { containers.getValue("call-1").addTrack(any<AudioTrack>()) } throws disposedTrack()
+
+        streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+        val unreadable = liveStream("call-2", "t3")
+        every { unreadable.audioTracks.single().id() } throws disposedTrack()
+        streamAvailable.captured(unreadable, listOf(MediaType.AUDIO), null)
+        advanceUntilIdle()
+
+        assertEquals(listOf("call-1", "call-2"), available)
+    }
+
+    // -------------------------------------------------------------------------
     // R-133: where a recovery's callbacks run
     // -------------------------------------------------------------------------
 

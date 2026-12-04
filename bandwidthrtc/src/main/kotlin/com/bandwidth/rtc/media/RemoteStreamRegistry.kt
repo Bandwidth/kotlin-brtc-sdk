@@ -24,6 +24,10 @@ import org.webrtc.MediaStream
  *
  * The audio device plays every remote track whatever stream holds it, so the container never
  * affects what the user hears.
+ *
+ * No method throws for what the media layer throws: every native call goes through [mediaCall],
+ * which logs and goes on. These methods run inside WebRTC's callbacks, where an exception aborts the
+ * app, and on the way to a leave or an application callback, which a media failure must not stop.
  */
 internal class RemoteStreamRegistry {
 
@@ -62,8 +66,11 @@ internal class RemoteStreamRegistry {
         rewireEvenIfSameIds: Boolean = false,
         createContainer: (String) -> MediaStream?
     ): Result? {
-        val streamId = native.id
-        val tracks = native.audioTracks.toList()
+        val streamId = mediaCall("read a remote stream's id", null) { native.id } ?: return null
+        // A track whose id cannot be read (WebRTC has disposed it) cannot be attached either
+        val readable = native.audioTracks.toList().mapNotNull { track -> idOf(track)?.let { track to it } }
+        val tracks = readable.map { it.first }
+        val newIds = readable.map { it.second }
         val known = entries[streamId]
         if (known == null) {
             val container = createContainer(streamId) ?: return null
@@ -83,7 +90,6 @@ internal class RemoteStreamRegistry {
             return Result.New(stream)
         }
 
-        val newIds = tracks.map { it.id() }
         if (!rewireEvenIfSameIds && known.attached.isNotEmpty() && newIds == known.attached.map { idOf(it) }) {
             return Result.Duplicate(known.stream)
         }
@@ -184,10 +190,16 @@ internal class RemoteStreamRegistry {
 
     private fun attach(entry: Entry, tracks: List<AudioTrack>) {
         for (track in tracks) {
-            entry.container.addTrack(track)
-            entry.attached.add(track)
+            // A track the stream object would not take is not counted as attached
+            val added = mediaCall("add a remote track to its stream object", false) {
+                entry.container.addTrack(track)
+                true
+            }
+            if (added) {
+                entry.attached.add(track)
+            }
         }
-        entry.lastTrackIds = tracks.map { it.id() }
+        entry.lastTrackIds = tracks.mapNotNull { idOf(it) }
     }
 
     private fun release(entry: Entry) {
@@ -196,29 +208,39 @@ internal class RemoteStreamRegistry {
             detach(entry.container, track)
         }
         entry.attached.clear()
-        entry.container.dispose()
+        // dispose() also disposes every track still in the container's own list, and a remote track
+        // is its receiver's to dispose: none may be left there, whatever a failed call above left
+        entry.container.audioTracks.clear()
+        disposeContainer(entry.container)
     }
 
     /**
      * Takes a remote [track] out of [container]. WebRTC disposes a remote track's Java object as soon
      * as an offer removes the track from its stream, before it reports the stream removed; such a
      * track can no longer be reached natively (removeTrack throws), so it only leaves the container's
-     * own list, and the native container drops its reference when it is disposed. Never throws for
-     * that case: this runs inside WebRTC's observer callbacks too, where an exception aborts the app.
+     * own list, and the native container drops its reference when it is disposed. Never throws (see
+     * [mediaCall]): this runs inside WebRTC's observer callbacks too, where an exception aborts the app.
      */
     private fun detach(container: MediaStream, track: AudioTrack) {
-        try {
+        val removed = mediaCall("take a remote track out of its stream object", false) {
             container.removeTrack(track)
-        } catch (e: IllegalStateException) {
+            true
+        }
+        if (!removed) {
             container.audioTracks.remove(track)
         }
     }
 
     /** The id of a remote track, or null once WebRTC has disposed it (see [detach]). */
-    private fun idOf(track: AudioTrack): String? =
-        try {
-            track.id()
-        } catch (e: IllegalStateException) {
-            null
+    private fun idOf(track: AudioTrack): String? = mediaCall("read a remote track's id", null) { track.id() }
+
+    companion object {
+        /**
+         * Disposes a stream object [takeAll] handed out, or one this registry releases. Never throws
+         * (see [mediaCall]).
+         */
+        fun disposeContainer(container: MediaStream) {
+            mediaCall("dispose a stream object") { container.dispose() }
         }
+    }
 }

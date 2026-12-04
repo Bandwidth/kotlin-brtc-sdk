@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import com.bandwidth.rtc.media.MixingAudioDevice
 import com.bandwidth.rtc.media.RemoteStreamRegistry
+import com.bandwidth.rtc.media.mediaCall
 import com.bandwidth.rtc.net.AndroidNetworkChangeMonitor
 import com.bandwidth.rtc.net.NetworkChangeMonitor
 import com.bandwidth.rtc.signaling.DiagnosticsBatcher
@@ -817,7 +818,7 @@ class BandwidthRTC(
             val records = publishRecords.toList()
             publishRecords.clear()
             for (record in records) {
-                peerConnectionManager?.removeLocalTracks(record.id)
+                mediaCall("remove a published stream's local tracks") { peerConnectionManager?.removeLocalTracks(record.id) }
             }
             // The leave needs the socket, not the media: the peer connections (the old subscribing
             // one still playing included) and the audio device are released now, with the return,
@@ -845,16 +846,18 @@ class BandwidthRTC(
         }
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
-        remoteStreams.clear()
         endCallStatsTraces("session cleanup")
 
-        // 1. Disconnect signaling first to stop incoming SDP offers during teardown. It sends the
-        // final diagnostics batch before closing the socket.
+        // 1. Disconnect signaling first: the leave goes out before any media is touched, so nothing
+        // the media layer throws can stop it, and no SDP offer arrives during the teardown. It sends
+        // the final diagnostics batch before closing the socket.
         signaling?.disconnect()
         signaling = null
         diagnosticsBatcher.stop()
 
-        // 2. Clean up peer connections and the audio device they use
+        // 2. The stream objects, while the media factory that made them is still alive, then the
+        // peer connections and the audio device they use. Nothing here throws (mediaCall)
+        remoteStreams.clear()
         releaseMedia()
 
         hasActiveCall = false
@@ -1062,8 +1065,8 @@ class BandwidthRTC(
             mixingToRelease = mixingDevice
             mixingDevice = null
         }
-        pcMgrToRelease?.cleanup()
-        mixingToRelease?.release()
+        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
+        mediaCall("release the audio device") { mixingToRelease?.release() }
     }
 
     /** Publish local audio. Adds local tracks, then creates a client-initiated offer sent via offerSdp. */
@@ -1435,7 +1438,8 @@ class BandwidthRTC(
         // application's stream objects until a new one has delivered their replacements (facade
         // contract point 7). The factory, the audio device and the captured local tracks stay for
         // the new peer connections, so those stream objects are never freed during a recovery.
-        pcMgr?.closePeerConnections(retainSubscribing = true)
+        // Guarded: the recovery has to start whatever the media layer throws here
+        mediaCall("close the lost connection's peer connections") { pcMgr?.closePeerConnections(retainSubscribing = true) }
         r.job.start()
     }
 
@@ -1744,7 +1748,7 @@ class BandwidthRTC(
                         // stream object before the old one came out. Whatever still holds a track of the old
                         // connection was not brought back; it is emptied, then the old connection is closed.
                         remoteStreams.detachAllExcept(r.returnedStreams)
-                        pcMgr.closeRetiredSubscribing()
+                        mediaCall("close the retired subscribing connection") { pcMgr.closeRetiredSubscribing() }
                         r.subscribingTakenOver = true
                     }
                     // The recovery is complete when both new peer connections are connected. The local
@@ -1799,8 +1803,10 @@ class BandwidthRTC(
             remoteStreams.detachAll()
         }
         r?.subscribingTakenOver = false
-        // A subscribing connection still retired from the loss is kept for the next attempt
-        peerConnectionManager?.closePeerConnections()
+        // A subscribing connection still retired from the loss is kept for the next attempt.
+        // Guarded like everything here: this runs in the attempt loop's error handling, and an
+        // exception would leave the loop with no further attempt and no outcome
+        mediaCall("close a failed attempt's peer connections") { peerConnectionManager?.closePeerConnections() }
     }
 
     /**
@@ -2087,27 +2093,28 @@ class BandwidthRTC(
             stopNetworkMonitor()
             stopHeartbeatWatchdog()
             endCallStatsTraces("session cleanup")
-            containers = remoteStreams.takeAll()
+            // The leave before any media is touched, so nothing the media layer throws can stop it
             signaling?.disconnect()
             signaling = null
             diagnosticsBatcher.stop()
+            containers = remoteStreams.takeAll()
             synchronized(mediaLock) {
                 pcMgrToRelease = peerConnectionManager
                 peerConnectionManager = null
                 mixingToRelease = mixingDevice
                 mixingDevice = null
             }
-            pcMgrToRelease?.closePeerConnections()
-            pcMgrToRelease?.closeRetiredSubscribing()
-            mixingToRelease?.restoreAudioRouting()
+            mediaCall("close the peer connections") { pcMgrToRelease?.closePeerConnections() }
+            mediaCall("close the retired subscribing connection") { pcMgrToRelease?.closeRetiredSubscribing() }
+            mediaCall("restore the audio routing") { mixingToRelease?.restoreAudioRouting() }
             hasActiveCall = false
         }
         finishRecovery(r, RecoveryOutcome.FAILED)
         for (container in containers) {
-            container.dispose()
+            RemoteStreamRegistry.disposeContainer(container)
         }
-        pcMgrToRelease?.cleanup()
-        mixingToRelease?.release()
+        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
+        mediaCall("release the audio device") { mixingToRelease?.release() }
     }
 
     private fun finishRecovery(r: Recovery, outcome: RecoveryOutcome) {
@@ -2197,11 +2204,12 @@ class BandwidthRTC(
             mixingToRelease = mixingDevice
             mixingDevice = null
         }
-        pcMgrToRelease?.closePeerConnections()
-        pcMgrToRelease?.closeRetiredSubscribing()
+        // Guarded (mediaCall): a media failure must not cost the application its callbacks below
+        mediaCall("close the peer connections") { pcMgrToRelease?.closePeerConnections() }
+        mediaCall("close the retired subscribing connection") { pcMgrToRelease?.closeRetiredSubscribing() }
         // The process-wide audio state goes back now: a new session started from a callback below
         // reads and sets it on its own, and must not have it reset under it afterwards
-        mixingToRelease?.restoreAudioRouting()
+        mediaCall("restore the audio routing") { mixingToRelease?.restoreAudioRouting() }
         hasActiveCall = false
 
         // Inline and in order, after the teardown: every stream ended, then the one terminal error
@@ -2219,10 +2227,10 @@ class BandwidthRTC(
         }
 
         for (container in containers) {
-            container.dispose()
+            RemoteStreamRegistry.disposeContainer(container)
         }
-        pcMgrToRelease?.cleanup()
-        mixingToRelease?.release()
+        mediaCall("release the peer connections and the media factory") { pcMgrToRelease?.cleanup() }
+        mediaCall("release the audio device") { mixingToRelease?.release() }
     }
 
     /**
