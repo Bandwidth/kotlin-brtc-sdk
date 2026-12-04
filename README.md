@@ -176,7 +176,9 @@ a new default network becoming available) starts a recovery instead of ending th
   also when its wait outlasts the reconnection: it never goes out on the reconnection's connection.
   A `publish` refused this way throws an SDK error (`NotConnected`, or `PublishFailed` when the
   connection it was adding its track to closed under it) and leaves nothing published: the
-  recovery neither presents nor republishes its stream. `unpublish` always succeeds locally: the
+  recovery neither presents nor republishes its stream; to try again, call `publish` at
+  `onReconnected`, not at `onReady`: the session's first `ready` can arrive on the reconnection
+  shortly before `onReconnected`, while actions are still refused. `unpublish` always succeeds locally: the
   stream's media is released at once, and one in flight across a loss returns normally with
   nothing sent.
 - If the window ends with the session not recovered, each call stream gets `onStreamUnavailable`,
