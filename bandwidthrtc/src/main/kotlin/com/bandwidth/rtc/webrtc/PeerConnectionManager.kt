@@ -1300,20 +1300,13 @@ class PeerConnectionManager(
  */
 internal fun parseRemoteStreamRefs(sdp: String): List<SubscribeStreamRef> {
     val refs = mutableListOf<SubscribeStreamRef>()
-    val sections = sdp.split(Regex("\r?\n(?=m=)")).drop(1)
-    for (section in sections) {
-        val lines = section.lines().map { it.trim() }
-        val mLine = lines.first()
-        if (mLine.split(" ").getOrNull(1) == "0") {
+    for (section in SdpMediaSection.parse(sdp)) {
+        if (section.rejected || !section.writerSends) {
             continue
         }
-        if (lines.any { it == "a=inactive" || it == "a=recvonly" }) {
-            continue
-        }
-        val mid = lines.firstOrNull { it.startsWith("a=mid:") }?.removePrefix("a=mid:") ?: continue
-        val streamId = lines.firstOrNull { it.startsWith("a=msid:") }
-            ?.removePrefix("a=msid:")?.split(" ")?.firstOrNull()
-            ?: continue
+        val mid = section.mid ?: continue
+        // The stream of the section's first a=msid line (the ssrc form is not read here)
+        val streamId = section.msids.firstOrNull { !it.fromSsrcLine }?.streamId ?: continue
         if (streamId == "-") {
             continue
         }
