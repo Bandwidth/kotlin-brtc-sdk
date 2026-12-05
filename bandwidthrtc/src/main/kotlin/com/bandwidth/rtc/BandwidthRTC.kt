@@ -546,10 +546,10 @@ class BandwidthRTC(
 
     /**
      * Set by connect() and requestOutboundConnection(); cleared by a successful hangupConnection()
-     * and when the session ends, as on main. Unlike main, a subscribe ICE disconnect or failure does
-     * not clear it (that starts a recovery instead), and a recovery leaves it as it was before the
-     * loss (R-130). It no longer gates anything and does not say whether a call is up: every gateway offer is applied and
-     * answered, and every new stream is shown (VAPI-4678).
+     * and when the session ends. A subscribe ICE disconnect or failure does not clear it (that starts
+     * a recovery instead), and a recovery leaves it as it was before the loss (R-130). It gates
+     * nothing and does not say whether a call is up: every gateway offer is applied and answered,
+     * and every new stream is shown (VAPI-4678).
      * onStreamAvailable can fire at any time, including just after hangupConnection(): present or
      * hang up every stream. Kept so apps that read it still compile; not deprecated, so an app that
      * treats warnings as errors still builds.
@@ -681,9 +681,8 @@ class BandwidthRTC(
                 // reuses that dead client, which immediately throws AlreadyConnected.
                 Logger.error("connect() failed, tearing down partial session: ${e.message}")
                 cleanupSession()
-                // Thrown to the caller only. Whether a thrown error carries `terminal`/`errorCode`, and
-                // whether a failed connect() also reaches onError as in the JavaScript SDK, are open
-                // questions, so CONNECT_FAILED is not used yet.
+                // Thrown to the caller only, with no `terminal`/`errorCode`, and not to onError:
+                // CONNECT_FAILED is not delivered (see its KDoc).
                 throw e
             }
             Logger.info("connect() stopped by a connection lost after the setup reply: ${e.message}")
@@ -2739,10 +2738,9 @@ class BandwidthRTC(
      */
     private suspend fun handleSdpOffer(data: String, via: SignalingClientInterface) {
         Logger.debug("SDP offer received (${data.length} chars)")
-        // Every offer is applied and answered, whatever the app did before (VAPI-4678).
-        // The session-wide hasActiveCall gate that stood here dropped the next inbound call after a
-        // hang-up, and the gateway sends no further offer while one is left unanswered. The same
-        // removal is on VAPI-4678.
+        // Every offer is applied and answered, whatever the app did before (VAPI-4678), and nothing
+        // about a hang-up gates it: the gateway sends no further offer while one is left unanswered,
+        // so a dropped offer would stall every later inbound call.
 
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)
