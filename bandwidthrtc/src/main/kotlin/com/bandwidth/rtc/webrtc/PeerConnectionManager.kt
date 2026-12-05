@@ -403,6 +403,7 @@ class PeerConnectionManager(
             // looked up as its tracks arrive, during setRemoteDescription below
             metadata?.let { subscribedTrackMetadata.putAll(it) }
             streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
+            recordOfferedTracks(sdpOffer)
         }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
@@ -614,12 +615,7 @@ class PeerConnectionManager(
 
         metadata?.let { subscribedTrackMetadata.putAll(it) }
         streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
-        // Before setRemoteDescription: onAddTrack runs while the offer is applied. Each subscribe
-        // offer lists every stream the gateway is sending, so it replaces the previous offer's
-        // entries: a stream it no longer lists has ended, and the map stays as small as the call.
-        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
-        offeredTrackIdByStream.keys.retainAll(offered.keys)
-        offeredTrackIdByStream.putAll(offered)
+        recordOfferedTracks(sdpOffer)
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
@@ -1240,6 +1236,19 @@ class PeerConnectionManager(
                 log.error("$callback handler threw: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Records the track id each stream of subscribe offer [sdpOffer] is sent on, for
+     * [callerDetailsFor]. Called for every subscribe offer, the first one included, before
+     * setRemoteDescription, because onAddTrack runs while the offer is applied. Each subscribe offer
+     * lists every stream the gateway is sending, so it replaces the previous offer's entries: a
+     * stream it no longer lists has ended, and the map stays as small as the call.
+     */
+    private fun recordOfferedTracks(sdpOffer: String) {
+        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
+        offeredTrackIdByStream.keys.retainAll(offered.keys)
+        offeredTrackIdByStream.putAll(offered)
     }
 
     /**

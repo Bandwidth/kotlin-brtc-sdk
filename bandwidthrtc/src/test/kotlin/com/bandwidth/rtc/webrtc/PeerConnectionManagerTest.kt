@@ -1629,6 +1629,32 @@ class PeerConnectionManagerTest {
         assertEquals(TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d"), delivered["call-d-stream"])
     }
 
+    /**
+     * The first subscribe offer (a setup's or a recovery's, applied by answerInitialOffer) finds a
+     * call's caller details through its own `a=msid` lines, as every later offer does: the details
+     * are keyed by the track id the offer names, and the receiver reports another one.
+     */
+    @Test
+    fun `the first subscribe offer finds caller details through its own msid like later offers`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+        every { mockSubscribePc.setRemoteDescription(any(), any()) } answers {
+            observer.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+            firstArg<SdpObserver>().onSetSuccess()
+        }
+
+        manager.answerInitialOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            PeerConnectionType.SUBSCRIBE,
+            mapOf("ep-1-call-b-t2-audio" to TrackMetadata(from = "+15550002222", autoAccepted = true)),
+            null
+        )
+
+        assertEquals("call-b-stream", delivered.single().first)
+        assertEquals("+15550002222", delivered.single().second?.from)
+    }
+
     /** Sets up both peers with the subscribing peer's one receiver holding [receiverTrackId]. */
     private fun subscribeWithReusedReceiver(receiverTrackId: String): kotlin.Pair<PeerConnection.Observer, RtpReceiver> {
         val observers = mutableListOf<PeerConnection.Observer>()
