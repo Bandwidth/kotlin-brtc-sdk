@@ -19,6 +19,7 @@ import io.mockk.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -3839,6 +3840,33 @@ class BandwidthRTCSessionRecoveryTest {
         coVerify(exactly = 0) { sig.connect(any(), any(), null) }
     }
 
+    /**
+     * The terminal error is marked (terminal, its code) before a connect() waiting on the recovery
+     * can see it. That connect() resumes as soon as the recovery is settled; on an unconfined
+     * dispatcher, as on any thread of the application's, that is before the session's end has run.
+     */
+    @Test
+    fun `a connect() during a recovery that ends for good is given its error already marked terminal, however soon it resumes`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        coEvery { sig.connect(any(), any(), any()) } throws BandwidthRTCError.ConnectionFailed("offline")
+        handlers["close"]?.invoke("1006")
+        runCurrent()
+
+        var seen: Pair<Boolean, BandwidthRTCErrorCode?>? = null
+        launch(Dispatchers.Unconfined) {
+            try {
+                brtc.connect(authParams)
+            } catch (e: BandwidthRTCError) {
+                // Read at once, where the application's code would first see the error
+                seen = e.terminal to e.errorCode
+            }
+        }
+        advanceUntilIdle()
+
+        assertEquals(true to BandwidthRTCErrorCode.CONNECTION_LOST, seen)
+    }
+
 
     // -------------------------------------------------------------------------
     // More loss triggers
@@ -4598,6 +4626,44 @@ class BandwidthRTCSessionRecoveryTest {
         assertTrue(connecting.isCompleted)
         connecting.await()
         brtc.disconnect()
+    }
+
+    /**
+     * A publish() made while connect() waits for ready, whose written offer is lost with a reserved
+     * close code: the session ends, and publish() fails with the session's terminal error, already
+     * marked (terminal, CONNECTION_CLOSED) when publish() throws it, before connect() has resumed
+     * to end the session.
+     */
+    @Test
+    fun `a publish() whose offer is lost with a reserved close while connect() waits for ready gets its error already marked terminal`() = runTest {
+        autoReady = false
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        val brtc = buildBrtc(this)
+        var reported: Throwable? = null
+        brtc.onError = { reported = it }
+        val connecting = async { runCatching { brtc.connect(authParams) } }
+        advanceUntilIdle()
+        val answer = CompletableDeferred<OfferSdpResult>()
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers { answer.await() }
+
+        var thrown: BandwidthRTCError? = null
+        var seen: Pair<Boolean, BandwidthRTCErrorCode?>? = null
+        launch {
+            try {
+                brtc.publish(audio = true)
+            } catch (e: BandwidthRTCError) {
+                // Read at once, where the application's code would first see the error
+                thrown = e
+                seen = e.terminal to e.errorCode
+            }
+        }
+        runCurrent()
+        answer.completeExceptionally(BandwidthRTCError.WebSocketDisconnected(4401))
+        advanceUntilIdle()
+
+        assertEquals(true to BandwidthRTCErrorCode.CONNECTION_CLOSED, seen)
+        assertSame("the session's terminal error", reported, thrown)
+        assertSame("connect() throws the same error", thrown, connecting.await().exceptionOrNull())
     }
 
     /**

@@ -1768,7 +1768,10 @@ class BandwidthRTC(
                 if (duringSetup) {
                     setupLoss = SetupLoss(
                         recovery = null,
-                        terminalError = BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                        terminalError = markTerminal(
+                            BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                            BandwidthRTCErrorCode.CONNECTION_CLOSED
+                        ),
                         session = session
                     )
                 }
@@ -2526,7 +2529,7 @@ class BandwidthRTC(
 
     /** The recovery ends with the session: a waiting connect() gets [cause]. */
     private fun failRecovery(r: Recovery, cause: Throwable, code: BandwidthRTCErrorCode) {
-        val error = asBandwidthError(cause)
+        val error = markTerminal(asBandwidthError(cause), code)
         r.terminalError = error
         finishRecovery(r, RecoveryOutcome.FAILED)
         endSession(error, code, r.session)
@@ -2565,6 +2568,18 @@ class BandwidthRTC(
     }
 
     /**
+     * Adopts [error] as the one the session ends with: marks it terminal, with [code], and returns
+     * it. Every terminal error is marked here before it is stored where another thread reads it (a
+     * recovery's terminalError, a setup loss, the session's endError): a connect() or publish() that
+     * resumes as soon as it is stored, before [endSession] has run, already sees it marked.
+     */
+    private fun markTerminal(error: BandwidthRTCError, code: BandwidthRTCErrorCode): BandwidthRTCError {
+        error.terminal = true
+        error.errorCode = code
+        return error
+    }
+
+    /**
      * Ends the session for good after a failure, and tells the application once: each call stream
      * it still held is reported ended, then [error], marked terminal with [code]. Nothing is said
      * once the application has left [session], before this or from one of these handlers: the
@@ -2578,9 +2593,7 @@ class BandwidthRTC(
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CLOSED
         }
-        error.terminal = true
-        error.errorCode = code
-        session.endError = error
+        session.endError = markTerminal(error, code)
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
         diagnosticsBatcher.stop()
