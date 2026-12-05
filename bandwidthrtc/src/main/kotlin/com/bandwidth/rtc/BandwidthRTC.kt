@@ -2750,7 +2750,8 @@ class BandwidthRTC(
             val answerSdp = pcManager.handleSubscribeSdpOffer(
                 sdpOffer = notification.sdpOffer,
                 sdpRevision = notification.sdpRevision,
-                metadata = notification.trackMetadata
+                metadata = notification.trackMetadata,
+                streamMetadata = notification.streamMetadata
             )
 
             sig.answerSdp(sdpAnswer = answerSdp, peerType = "subscribe")

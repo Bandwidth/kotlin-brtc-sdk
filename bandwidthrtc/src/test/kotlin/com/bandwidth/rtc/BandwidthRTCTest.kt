@@ -706,6 +706,29 @@ class BandwidthRTCTest {
         coVerify(exactly = 0) { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) }
     }
 
+    /** R-112: the offer's streamMetadata reaches the peer manager beside trackMetadata. */
+    @Test
+    fun `R-112 sdpOffer streamMetadata is passed to the subscribing peer with trackMetadata`() = runTest {
+        val eventHandlers = captureEventHandlers()
+        coEvery { mockPCManager.handleSubscribeSdpOffer(any(), any(), any(), any()) } returns "subscribe-answer-sdp"
+
+        eventHandlers["sdpOffer"]?.invoke(
+            """{"sdpOffer":"v=0...","peerType":"subscribe","sdpRevision":3,""" +
+                """"trackMetadata":{"ep-1-c-t3-audio":{"from":"+15550003333"}},""" +
+                """"streamMetadata":{"ep-1-c-t3-stream":{"from":"+15550003333","fromType":"PHONE_NUMBER"}}}"""
+        )
+        Thread.sleep(200)
+
+        coVerify(exactly = 1) {
+            mockPCManager.handleSubscribeSdpOffer(
+                "v=0...",
+                3L,
+                mapOf("ep-1-c-t3-audio" to TrackMetadata(from = "+15550003333")),
+                mapOf("ep-1-c-t3-stream" to TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER"))
+            )
+        }
+    }
+
     @Test
     fun `sdpOffer with missing peerType still routes to subscribe`() = runTest {
         val eventHandlers = captureEventHandlers()
