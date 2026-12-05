@@ -669,4 +669,116 @@ class BandwidthRTCRecoveryConnectPublishTest : BandwidthRTCSessionRecoveryTestBa
         assertTrue("$error", error is BandwidthRTCError.PublishFailed)
         assertFalse(brtc.isConnected)
     }
+
+    // -------------------------------------------------------------------------
+    // R-138: a publish() in progress when the application calls disconnect(). These pin what
+    // publish() throws today at each step; nothing here changes behaviour. Each case is forced
+    // through the mocked manager or signaling client, at the step where disconnect() lands: no
+    // sleep and no timing luck.
+    // -------------------------------------------------------------------------
+
+    /**
+     * R-138 (a): disconnect() while publish() waits for publish ICE. disconnect() cleans the manager
+     * up, and the wait throws PublishFailed (PeerConnectionManagerTest pins that throw on the real
+     * manager; the mock throws the same). publish() fails with it, before any track is added or
+     * any offer is made.
+     */
+    @Test
+    fun `R-138 (a) disconnect() during the publish ICE wait - publish() fails with PublishFailed and adds nothing`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val cleanedUp = CompletableDeferred<Unit>()
+        every { pcm.cleanup() } answers { cleanedUp.complete(Unit) }
+        coEvery { pcm.waitForPublishIceConnected() } coAnswers {
+            cleanedUp.await()
+            throw BandwidthRTCError.PublishFailed("Peer connection manager was cleaned up while waiting for publish ICE")
+        }
+
+        val publishing = async { runCatching { brtc.publish(audio = true) } }
+        runCurrent()
+        assertFalse("publish() waits for publish ICE", publishing.isCompleted)
+        brtc.disconnect()
+        advanceUntilIdle()
+
+        val error = publishing.await().exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.PublishFailed)
+        assertEquals("Publish failed: Peer connection manager was cleaned up while waiting for publish ICE", error?.message)
+        verify(exactly = 0) { pcm.addLocalTracks(any()) }
+        coVerify(exactly = 0) { sig.offerSdp(any(), "publish") }
+    }
+
+    /**
+     * R-138 (b): the publish ICE wait returns (ICE connected) and disconnect() runs before publish()
+     * takes the publish lock. Under the lock, publish() sees that the session's signaling client is
+     * no longer the one it started on and fails with NotConnected, before any track is added.
+     */
+    @Test
+    fun `R-138 (b) disconnect() after the ICE wait and before the publish lock - publish() fails with NotConnected and adds nothing`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        val iceConnected = CompletableDeferred<Unit>()
+        coEvery { pcm.waitForPublishIceConnected() } coAnswers { iceConnected.await() }
+
+        val publishing = async { runCatching { brtc.publish(audio = true) } }
+        runCurrent()
+        brtc.disconnect()
+        iceConnected.complete(Unit)
+        advanceUntilIdle()
+
+        val error = publishing.await().exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.NotConnected)
+        verify(exactly = 0) { pcm.addLocalTracks(any()) }
+        coVerify(exactly = 0) { sig.offerSdp(any(), "publish") }
+    }
+
+    /**
+     * R-138 (c): disconnect() while publish() makes its offer, after its tracks were added. The
+     * cleaned-up manager refuses the media step with PublishFailed (as createPublishOffer does once
+     * the manager is cleaned up). publish() fails with it, takes its tracks back, and sends no offer.
+     */
+    @Test
+    fun `R-138 (c) disconnect() during the media step - publish() fails with PublishFailed and takes its tracks back`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        coEvery { pcm.createPublishOffer() } coAnswers {
+            brtc.disconnect()
+            throw BandwidthRTCError.PublishFailed("Peer connection manager has been cleaned up")
+        }
+
+        val result = runCatching { brtc.publish(audio = true) }
+        advanceUntilIdle()
+
+        val error = result.exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.PublishFailed)
+        assertEquals("Publish failed: Peer connection manager has been cleaned up", error?.message)
+        verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+        coVerify(exactly = 0) { sig.offerSdp(any(), "publish") }
+        assertFalse(brtc.isConnected)
+    }
+
+    /**
+     * R-138 (d): disconnect() after publish() wrote its offer and before the answer. disconnect()
+     * closes the socket, which fails the pending request with WebSocketDisconnected and no close
+     * code (the SDK closed it). The session was left, so publish() fails with NotConnected (not
+     * kept as in R-135) and its tracks are taken back.
+     */
+    @Test
+    fun `R-138 (d) disconnect() while the offer waits for its answer - publish() fails with NotConnected and takes its tracks back`() = runTest {
+        val brtc = buildBrtc(this)
+        brtc.connect(authParams)
+        every { pcm.addLocalTracks(any()) } returns mockStream("local-1")
+        coEvery { sig.offerSdp(any(), "publish") } coAnswers {
+            brtc.disconnect()
+            throw BandwidthRTCError.WebSocketDisconnected()
+        }
+
+        val result = runCatching { brtc.publish(audio = true) }
+        advanceUntilIdle()
+
+        val error = result.exceptionOrNull()
+        assertTrue("$error", error is BandwidthRTCError.NotConnected)
+        verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
+        assertFalse(brtc.isConnected)
+    }
 }

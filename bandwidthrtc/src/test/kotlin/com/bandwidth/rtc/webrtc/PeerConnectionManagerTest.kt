@@ -4,6 +4,7 @@ import android.content.Context
 import com.bandwidth.rtc.types.*
 import io.mockk.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -103,6 +104,32 @@ class PeerConnectionManagerTest {
 
         // Should complete without looping
         manager.waitForPublishIceConnected()
+    }
+
+    /**
+     * R-138 (a), the manager's side: a publish() waiting for publish ICE when disconnect() releases
+     * the media. cleanup() marks the manager disposed, and the wait's next poll throws PublishFailed
+     * instead of waiting out its timeout. Driven on virtual time: one poll interval after cleanup().
+     */
+    @Test
+    fun `R-138 (a) the publish ICE wait throws PublishFailed once the manager is cleaned up`() = runTest {
+        manager.setupPublishingPeerConnection()
+        var error: Throwable? = null
+        val waiting = launch {
+            error = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        }
+        runCurrent()
+        assertTrue("the wait polls while publish ICE is not connected", waiting.isActive)
+
+        manager.cleanup()
+        advanceTimeBy(51)
+        runCurrent()
+
+        assertTrue("$error", error is BandwidthRTCError.PublishFailed)
+        assertEquals(
+            "Publish failed: Peer connection manager was cleaned up while waiting for publish ICE",
+            error?.message
+        )
     }
 
     // -------------------------------------------------------------------------
