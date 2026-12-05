@@ -552,8 +552,8 @@ class PeerConnectionManagerTest {
      * R-100 and R-101 at the manager: the order is the recovery's own (BandwidthRTC.runAttempt).
      * The old connections are retired, new ones built and the recoverSession offers answered; the
      * gateway's next offer then arrives before the retired subscribing connection has been closed.
-     * It must be applied to the new connection, never the old one. The session-level tests in
-     * BandwidthRTCSessionRecoveryTest mock this manager, so they cannot see which peer it used.
+     * It must be applied to the new connection, never the old one. The session-level recovery tests
+     * (the BandwidthRTCRecovery*Test classes) mock this manager, so they cannot see which peer it used.
      */
     private fun rebuildAsARecovery(): Pair<PeerConnection, PeerConnection> = run {
         manager.closePeerConnections(retainSubscribing = true)
