@@ -265,7 +265,7 @@ class BandwidthRTCRecoveryConnectPublishTest : BandwidthRTCSessionRecoveryTestBa
     }
 
     @Test
-    fun `R-135 (e) disconnect() while it is pending - publish() fails with the not-connected error and its media is released`() = runTest {
+    fun `R-138 (f) R-135 (e) disconnect() while it is pending - publish() fails with the not-connected error and its media is released`() = runTest {
         val brtc = buildBrtc(this)
         brtc.connect(authParams)
         val recoverAnswer = CompletableDeferred<Unit>()
@@ -646,7 +646,7 @@ class BandwidthRTCRecoveryConnectPublishTest : BandwidthRTCSessionRecoveryTestBa
      * Forced here: disconnect() runs, and the stream object is disposed, just as the answer is applied.
      */
     @Test
-    fun `R-134 (b) a publish() whose media disconnect() releases as it finishes fails with PublishFailed, not a raw IllegalStateException`() = runTest {
+    fun `R-138 (e) a publish() whose media disconnect() releases as it finishes fails with PublishFailed, not a raw IllegalStateException`() = runTest {
         val brtc = buildBrtc(this)
         brtc.connect(authParams)
         val stream = mockStream("local-1")
