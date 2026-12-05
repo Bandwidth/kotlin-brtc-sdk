@@ -98,7 +98,14 @@ class PeerConnectionManager(
     private val publishedAudioTracks = ConcurrentHashMap<String, AudioTrack>()
     private val subscribedTrackMetadata = ConcurrentHashMap<String, TrackMetadata>()
 
-    /** Caller details the gateway lists by stream id, an offer's `streamMetadata`. */
+    /**
+     * Stream id to the gateway's track id, from the `a=msid` lines of the subscribe offer being
+     * applied (VAPI-4677). onAddTrack can report a reused receiver's old track id; this finds the
+     * track id the gateway keyed the call's details by.
+     */
+    private val offeredTrackIdByStream = ConcurrentHashMap<String, String>()
+
+    /** Caller details the gateway lists by stream id, the offer's `streamMetadata`. */
     private val subscribedStreamMetadata = ConcurrentHashMap<String, TrackMetadata>()
     var subscribeSdpRevision: Long = 0
         private set
@@ -296,6 +303,8 @@ class PeerConnectionManager(
             // Metadata belongs to the offers of the connection being closed
             subscribedTrackMetadata.clear()
             subscribedStreamMetadata.clear()
+            // So do the offered track ids per stream, read from the same offers
+            offeredTrackIdByStream.clear()
             if (retiredSubscribingPC != null) {
                 log.info("Peer connections closed; the old subscribing connection plays on until it is replaced")
             } else {
@@ -394,6 +403,7 @@ class PeerConnectionManager(
             // looked up as its tracks arrive, during setRemoteDescription below
             metadata?.let { subscribedTrackMetadata.putAll(it) }
             streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
+            recordOfferedTracks(sdpOffer)
         }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
@@ -583,7 +593,8 @@ class PeerConnectionManager(
     override suspend fun handleSubscribeSdpOffer(
         sdpOffer: String,
         sdpRevision: Long?,
-        metadata: Map<String, TrackMetadata>?
+        metadata: Map<String, TrackMetadata>?,
+        streamMetadata: Map<String, TrackMetadata>?
     ): String {
         if (disposed) throw BandwidthRTCError.SdpNegotiationFailed("Peer connection manager has been cleaned up")
         val effectiveRevision = sdpRevision ?: (subscribeSdpRevision + 1)
@@ -603,6 +614,8 @@ class PeerConnectionManager(
         log.debug("[subscribe] Handling offer (revision=$effectiveRevision)")
 
         metadata?.let { subscribedTrackMetadata.putAll(it) }
+        streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
+        recordOfferedTracks(sdpOffer)
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
@@ -1110,7 +1123,7 @@ class PeerConnectionManager(
                 if (stream.audioTracks.isEmpty()) {
                     return
                 }
-                val metadata = takeSubscribeMetadata(stream.id, stream.audioTracks.first().id())
+                val metadata = callerDetailsFor(stream.id, stream.audioTracks.first().id())
                 deliver("onAddStream") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
                 return
             }
@@ -1192,23 +1205,8 @@ class PeerConnectionManager(
             val stream = streams?.firstOrNull() ?: return
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
-            val metadata = takeSubscribeMetadata(stream.id, track.id())
+            val metadata = callerDetailsFor(stream.id, track.id())
             deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
-        }
-
-        /**
-         * The caller details the offer being applied carries for a subscribe stream: by stream id
-         * first, then by track id. Both keys go, so nothing is left behind, and a second report of
-         * the same stream (onAddStream and onAddTrack both fire for a new call) finds none.
-         */
-        private fun takeSubscribeMetadata(streamId: String, trackId: String): TrackMetadata? {
-            val byStream = subscribedStreamMetadata.remove(streamId)
-            val byTrack = subscribedTrackMetadata.remove(trackId)
-            val metadata = byStream ?: byTrack
-            if (metadata != null) {
-                log.debug("Passing metadata for stream $streamId from track $trackId")
-            }
-            return metadata
         }
 
         /**
@@ -1222,6 +1220,44 @@ class PeerConnectionManager(
                 log.error("$callback handler threw: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Records the track id each stream of subscribe offer [sdpOffer] is sent on, for
+     * [callerDetailsFor]. Called for every subscribe offer, the first one included, before
+     * setRemoteDescription, because onAddTrack runs while the offer is applied. Each subscribe offer
+     * lists every stream the gateway is sending, so it replaces the previous offer's entries: a
+     * stream it no longer lists has ended, and the map stays as small as the call.
+     */
+    private fun recordOfferedTracks(sdpOffer: String) {
+        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
+        offeredTrackIdByStream.keys.retainAll(offered.keys)
+        offeredTrackIdByStream.putAll(offered)
+    }
+
+    /**
+     * A call's caller details (VAPI-4677), found in this order:
+     * 1. the offer's `streamMetadata` entry for [streamId] (newer gateways);
+     * 2. its `trackMetadata` entry under the track id the offer's own SDP gives for [streamId] (how
+     *    every gateway keys them);
+     * 3. its `trackMetadata` entry under the receiver's [receiverTrackId], which is the offered one
+     *    unless the receiver was reused for a later call.
+     * Every key that named this call is removed, so nothing is left behind for a later one, and a
+     * second report of the same stream (onAddStream and onAddTrack both fire for a new call) finds
+     * none. Both callbacks use this one lookup, so a call the gateway moves onto another call's
+     * media section (reported only by onAddStream, on a receiver that keeps the old call's track
+     * id) still gets its details.
+     */
+    private fun callerDetailsFor(streamId: String, receiverTrackId: String): TrackMetadata? {
+        val byStream = subscribedStreamMetadata.remove(streamId)
+        val offeredTrackId = offeredTrackIdByStream.remove(streamId)
+        val byOffer = offeredTrackId?.let { subscribedTrackMetadata.remove(it) }
+        val byReceiver = subscribedTrackMetadata.remove(receiverTrackId)
+        val details = byStream ?: byOffer ?: byReceiver
+        if (details != null) {
+            log.debug("Passing metadata for stream $streamId")
+        }
+        return details
     }
 
     /**
@@ -1264,20 +1300,13 @@ class PeerConnectionManager(
  */
 internal fun parseRemoteStreamRefs(sdp: String): List<SubscribeStreamRef> {
     val refs = mutableListOf<SubscribeStreamRef>()
-    val sections = sdp.split(Regex("\r?\n(?=m=)")).drop(1)
-    for (section in sections) {
-        val lines = section.lines().map { it.trim() }
-        val mLine = lines.first()
-        if (mLine.split(" ").getOrNull(1) == "0") {
+    for (section in SdpMediaSection.parse(sdp)) {
+        if (section.rejected || !section.writerSends) {
             continue
         }
-        if (lines.any { it == "a=inactive" || it == "a=recvonly" }) {
-            continue
-        }
-        val mid = lines.firstOrNull { it.startsWith("a=mid:") }?.removePrefix("a=mid:") ?: continue
-        val streamId = lines.firstOrNull { it.startsWith("a=msid:") }
-            ?.removePrefix("a=msid:")?.split(" ")?.firstOrNull()
-            ?: continue
+        val mid = section.mid ?: continue
+        // The stream of the section's first a=msid line (the ssrc form is not read here)
+        val streamId = section.msids.firstOrNull { !it.fromSsrcLine }?.streamId ?: continue
         if (streamId == "-") {
             continue
         }
