@@ -164,7 +164,7 @@ class PeerConnectionManager(
      * proxy calls (dispose, insertDtmf, createPeerConnection) block on its signaling thread, and
      * that same thread delivers the observer callbacks that reach application code - an
      * application handler calling back into the SDK while a lock was held across one of those
-     * would deadlock.
+     * would deadlock. The SDK-wide lock rule and lock order are written at the top of BandwidthRTC.
      */
     private inline fun <T> useNative(block: () -> T): T? {
         synchronized(nativeLock) {
@@ -403,6 +403,7 @@ class PeerConnectionManager(
             // looked up as its tracks arrive, during setRemoteDescription below
             metadata?.let { subscribedTrackMetadata.putAll(it) }
             streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
+            recordOfferedTracks(sdpOffer)
         }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
@@ -614,12 +615,7 @@ class PeerConnectionManager(
 
         metadata?.let { subscribedTrackMetadata.putAll(it) }
         streamMetadata?.let { subscribedStreamMetadata.putAll(it) }
-        // Before setRemoteDescription: onAddTrack runs while the offer is applied. Each subscribe
-        // offer lists every stream the gateway is sending, so it replaces the previous offer's
-        // entries: a stream it no longer lists has ended, and the map stays as small as the call.
-        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
-        offeredTrackIdByStream.keys.retainAll(offered.keys)
-        offeredTrackIdByStream.putAll(offered)
+        recordOfferedTracks(sdpOffer)
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, sdpOffer)
 
@@ -1127,7 +1123,7 @@ class PeerConnectionManager(
                 if (stream.audioTracks.isEmpty()) {
                     return
                 }
-                val metadata = takeSubscribeMetadata(stream.id, stream.audioTracks.first().id())
+                val metadata = callerDetailsFor(stream.id, stream.audioTracks.first().id())
                 deliver("onAddStream") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
                 return
             }
@@ -1209,24 +1205,8 @@ class PeerConnectionManager(
             val stream = streams?.firstOrNull() ?: return
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
-            val metadata = takeSubscribeMetadata(stream.id, track.id())
+            val metadata = callerDetailsFor(stream.id, track.id())
             deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
-        }
-
-        /**
-         * The caller details the offer being applied carries for a subscribe stream, through
-         * [callerDetailsFor] (by stream id, then the offer's own track id for it, then the
-         * receiver's). Every key goes, so a second report of the same stream (onAddStream and
-         * onAddTrack both fire for a new call) finds none. Both callbacks use this, so a call the
-         * gateway moves onto another call's media section (reported only by onAddStream, on a
-         * receiver that keeps the old call's track id) still gets its details.
-         */
-        private fun takeSubscribeMetadata(streamId: String, trackId: String): TrackMetadata? {
-            val metadata = callerDetailsFor(streamId, trackId)
-            if (metadata != null) {
-                log.debug("Passing metadata for stream $streamId")
-            }
-            return metadata
         }
 
         /**
@@ -1243,20 +1223,41 @@ class PeerConnectionManager(
     }
 
     /**
+     * Records the track id each stream of subscribe offer [sdpOffer] is sent on, for
+     * [callerDetailsFor]. Called for every subscribe offer, the first one included, before
+     * setRemoteDescription, because onAddTrack runs while the offer is applied. Each subscribe offer
+     * lists every stream the gateway is sending, so it replaces the previous offer's entries: a
+     * stream it no longer lists has ended, and the map stays as small as the call.
+     */
+    private fun recordOfferedTracks(sdpOffer: String) {
+        val offered = OfferedStreams.trackIdsByStreamId(sdpOffer)
+        offeredTrackIdByStream.keys.retainAll(offered.keys)
+        offeredTrackIdByStream.putAll(offered)
+    }
+
+    /**
      * A call's caller details (VAPI-4677), found in this order:
      * 1. the offer's `streamMetadata` entry for [streamId] (newer gateways);
      * 2. its `trackMetadata` entry under the track id the offer's own SDP gives for [streamId] (how
      *    every gateway keys them);
      * 3. its `trackMetadata` entry under the receiver's [receiverTrackId], which is the offered one
      *    unless the receiver was reused for a later call.
-     * Every key that named this call is removed, so nothing is left behind for a later one.
+     * Every key that named this call is removed, so nothing is left behind for a later one, and a
+     * second report of the same stream (onAddStream and onAddTrack both fire for a new call) finds
+     * none. Both callbacks use this one lookup, so a call the gateway moves onto another call's
+     * media section (reported only by onAddStream, on a receiver that keeps the old call's track
+     * id) still gets its details.
      */
     private fun callerDetailsFor(streamId: String, receiverTrackId: String): TrackMetadata? {
         val byStream = subscribedStreamMetadata.remove(streamId)
         val offeredTrackId = offeredTrackIdByStream.remove(streamId)
         val byOffer = offeredTrackId?.let { subscribedTrackMetadata.remove(it) }
         val byReceiver = subscribedTrackMetadata.remove(receiverTrackId)
-        return byStream ?: byOffer ?: byReceiver
+        val details = byStream ?: byOffer ?: byReceiver
+        if (details != null) {
+            log.debug("Passing metadata for stream $streamId")
+        }
+        return details
     }
 
     /**
@@ -1299,20 +1300,13 @@ class PeerConnectionManager(
  */
 internal fun parseRemoteStreamRefs(sdp: String): List<SubscribeStreamRef> {
     val refs = mutableListOf<SubscribeStreamRef>()
-    val sections = sdp.split(Regex("\r?\n(?=m=)")).drop(1)
-    for (section in sections) {
-        val lines = section.lines().map { it.trim() }
-        val mLine = lines.first()
-        if (mLine.split(" ").getOrNull(1) == "0") {
+    for (section in SdpMediaSection.parse(sdp)) {
+        if (section.rejected || !section.writerSends) {
             continue
         }
-        if (lines.any { it == "a=inactive" || it == "a=recvonly" }) {
-            continue
-        }
-        val mid = lines.firstOrNull { it.startsWith("a=mid:") }?.removePrefix("a=mid:") ?: continue
-        val streamId = lines.firstOrNull { it.startsWith("a=msid:") }
-            ?.removePrefix("a=msid:")?.split(" ")?.firstOrNull()
-            ?: continue
+        val mid = section.mid ?: continue
+        // The stream of the section's first a=msid line (the ssrc form is not read here)
+        val streamId = section.msids.firstOrNull { !it.fromSsrcLine }?.streamId ?: continue
         if (streamId == "-") {
             continue
         }

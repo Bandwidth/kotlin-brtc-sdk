@@ -4,6 +4,7 @@ import android.content.Context
 import com.bandwidth.rtc.types.*
 import io.mockk.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -103,6 +104,32 @@ class PeerConnectionManagerTest {
 
         // Should complete without looping
         manager.waitForPublishIceConnected()
+    }
+
+    /**
+     * R-138 (a), the manager's side: a publish() waiting for publish ICE when disconnect() releases
+     * the media. cleanup() marks the manager disposed, and the wait's next poll throws PublishFailed
+     * instead of waiting out its timeout. Driven on virtual time: one poll interval after cleanup().
+     */
+    @Test
+    fun `R-138 (a) the publish ICE wait throws PublishFailed once the manager is cleaned up`() = runTest {
+        manager.setupPublishingPeerConnection()
+        var error: Throwable? = null
+        val waiting = launch {
+            error = runCatching { manager.waitForPublishIceConnected() }.exceptionOrNull()
+        }
+        runCurrent()
+        assertTrue("the wait polls while publish ICE is not connected", waiting.isActive)
+
+        manager.cleanup()
+        advanceTimeBy(51)
+        runCurrent()
+
+        assertTrue("$error", error is BandwidthRTCError.PublishFailed)
+        assertEquals(
+            "Publish failed: Peer connection manager was cleaned up while waiting for publish ICE",
+            error?.message
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -525,8 +552,8 @@ class PeerConnectionManagerTest {
      * R-100 and R-101 at the manager: the order is the recovery's own (BandwidthRTC.runAttempt).
      * The old connections are retired, new ones built and the recoverSession offers answered; the
      * gateway's next offer then arrives before the retired subscribing connection has been closed.
-     * It must be applied to the new connection, never the old one. The session-level tests in
-     * BandwidthRTCSessionRecoveryTest mock this manager, so they cannot see which peer it used.
+     * It must be applied to the new connection, never the old one. The session-level recovery tests
+     * (the BandwidthRTCRecovery*Test classes) mock this manager, so they cannot see which peer it used.
      */
     private fun rebuildAsARecovery(): Pair<PeerConnection, PeerConnection> = run {
         manager.closePeerConnections(retainSubscribing = true)
@@ -1627,6 +1654,32 @@ class PeerConnectionManagerTest {
 
         assertEquals(TrackMetadata(from = "+15550003333", fromType = "PHONE_NUMBER", autoAccepted = true, tags = "c"), delivered["call-c-stream"])
         assertEquals(TrackMetadata(from = "ep-4", fromType = "ENDPOINT", autoAccepted = false, tags = "d"), delivered["call-d-stream"])
+    }
+
+    /**
+     * The first subscribe offer (a setup's or a recovery's, applied by answerInitialOffer) finds a
+     * call's caller details through its own `a=msid` lines, as every later offer does: the details
+     * are keyed by the track id the offer names, and the receiver reports another one.
+     */
+    @Test
+    fun `the first subscribe offer finds caller details through its own msid like later offers`() = runTest {
+        val (observer, receiver) = subscribeWithReusedReceiver("ep-1-call-a-t1-audio")
+        val delivered = mutableListOf<kotlin.Pair<String, TrackMetadata?>>()
+        manager.onStreamAvailable = { stream, _, metadata -> delivered.add(stream.id to metadata) }
+        every { mockSubscribePc.setRemoteDescription(any(), any()) } answers {
+            observer.onAddTrack(receiver, arrayOf(remoteStream("call-b-stream")))
+            firstArg<SdpObserver>().onSetSuccess()
+        }
+
+        manager.answerInitialOffer(
+            offerFor("call-b-stream", "ep-1-call-b-t2-audio"),
+            PeerConnectionType.SUBSCRIBE,
+            mapOf("ep-1-call-b-t2-audio" to TrackMetadata(from = "+15550002222", autoAccepted = true)),
+            null
+        )
+
+        assertEquals("call-b-stream", delivered.single().first)
+        assertEquals("+15550002222", delivered.single().second?.from)
     }
 
     /** Sets up both peers with the subscribing peer's one receiver holding [receiverTrackId]. */

@@ -12,48 +12,22 @@ package com.bandwidth.rtc.webrtc
 internal object OfferedStreams {
     /**
      * Stream id to track id, for every media section of [sdp] that sends media to us (not
-     * `inactive` or `recvonly` from the offerer's side). A section with no msid is skipped.
+     * `inactive` or `recvonly` from the offerer's side). Each section gives its first msid entry,
+     * of either form, that names both a stream and a track. A section with none is skipped, and so
+     * is a track in no stream (`-`): there is nothing to match it by.
      */
     fun trackIdsByStreamId(sdp: String): Map<String, String> {
         val result = mutableMapOf<String, String>()
-        for (section in mediaSections(sdp)) {
-            if (section.any { it == "a=inactive" || it == "a=recvonly" }) {
+        for (section in SdpMediaSection.parse(sdp)) {
+            if (!section.writerSends) {
                 continue
             }
-            val msid = section.firstNotNullOfOrNull { msidOf(it) } ?: continue
-            result[msid.first] = msid.second
+            val msid = section.msids.firstOrNull {
+                it.streamId.isNotEmpty() && it.streamId != "-" && it.trackId != null
+            } ?: continue
+            val trackId = msid.trackId ?: continue
+            result[msid.streamId] = trackId
         }
         return result
-    }
-
-    /** The lines of each `m=` section, without the session-level lines before the first one. */
-    private fun mediaSections(sdp: String): List<List<String>> {
-        val sections = mutableListOf<MutableList<String>>()
-        for (raw in sdp.split('\n')) {
-            val line = raw.trimEnd('\r').trim()
-            if (line.startsWith("m=")) {
-                sections.add(mutableListOf(line))
-            } else if (sections.isNotEmpty() && line.isNotEmpty()) {
-                sections.last().add(line)
-            }
-        }
-        return sections
-    }
-
-    /**
-     * `a=msid:<stream> <track>` (Unified Plan), or the older `a=ssrc:<n> msid:<stream> <track>`.
-     * A stream id of `-` means the track is in no stream, so there is nothing to match it by.
-     */
-    private fun msidOf(line: String): Pair<String, String>? {
-        val value = when {
-            line.startsWith("a=msid:") -> line.removePrefix("a=msid:")
-            line.startsWith("a=ssrc:") && line.contains(" msid:") -> line.substringAfter(" msid:")
-            else -> return null
-        }
-        val parts = value.trim().split(Regex("\\s+"))
-        if (parts.size < 2 || parts[0].isEmpty() || parts[0] == "-") {
-            return null
-        }
-        return parts[0] to parts[1]
     }
 }

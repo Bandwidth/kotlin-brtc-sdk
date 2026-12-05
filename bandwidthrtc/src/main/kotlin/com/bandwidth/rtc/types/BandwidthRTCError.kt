@@ -3,17 +3,19 @@ package com.bandwidth.rtc.types
 /**
  * What an error delivered to `onError` means for the session.
  *
- * PROVISIONAL: the names follow the JavaScript SDK's `BandwidthRtcErrorCode`, which are the same
- * strings on all three SDKs. They are public API and may still change.
+ * The names follow the JavaScript SDK's `BandwidthRtcErrorCode`: the same strings on all three SDKs.
  */
 enum class BandwidthRTCErrorCode {
-    /** Terminal. The connection was lost, and neither a recovery nor the one fresh connection got it back. */
+    /** Terminal. The connection was lost, and the session could not be recovered within the recovery window. */
     CONNECTION_LOST,
 
     /** Terminal. The gateway closed the connection with a reserved code (4401 or 4409). */
     CONNECTION_CLOSED,
 
-    /** Terminal. connect() could not set the session up. */
+    /**
+     * Terminal. connect() could not set the session up. Not delivered today: a connect() that fails
+     * throws its error to its caller, with no [BandwidthRTCError.errorCode], and does not call `onError`.
+     */
     CONNECT_FAILED,
 
     /** Not terminal. A published stream could not be offered again after the session came back; the session stays up. */
@@ -25,9 +27,7 @@ sealed class BandwidthRTCError(message: String) : Exception(message) {
     /**
      * True when the session has ended with this error: nothing more happens until [connect][com.bandwidth.rtc.BandwidthRTC.connect]
      * is called again. False for an error that leaves the session up. Set on every error delivered
-     * to `onError`.
-     *
-     * PROVISIONAL: the name follows the JavaScript SDK and may still change.
+     * to `onError`. The name follows the JavaScript SDK.
      */
     var terminal: Boolean = false
         internal set
@@ -36,8 +36,8 @@ sealed class BandwidthRTCError(message: String) : Exception(message) {
      * What the error means for the session, on every error delivered to `onError`; see
      * [BandwidthRTCErrorCode]. Null on an error thrown straight to the caller of an SDK method.
      *
-     * PROVISIONAL: the JavaScript SDK calls this `code`. Kotlin cannot, because [RpcError] already
-     * has a public `code` (the JSON-RPC error number). The name may still change.
+     * The JavaScript SDK calls this `code`. Kotlin cannot, because [RpcError] already has a public
+     * `code` (the JSON-RPC error number).
      */
     var errorCode: BandwidthRTCErrorCode? = null
         internal set

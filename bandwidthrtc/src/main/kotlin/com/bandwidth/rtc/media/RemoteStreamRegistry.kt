@@ -27,7 +27,9 @@ import org.webrtc.MediaStream
  * Threads: WebRTC reports remote streams on its own thread, and other SDK threads change the
  * streams at the same time (a recovery, disconnect(), the end of a session), so every method is
  * safe to call from any thread. No call that waits for WebRTC's thread is ever made while this
- * object's lock is held: a WebRTC callback waiting for that lock would never let it go. A device
+ * object's lock is held: a WebRTC callback waiting for that lock would never let it go. This is
+ * the SDK's lock rule, and this lock's place in the lock order, both written at the top of
+ * BandwidthRTC. A device
  * probe shows which calls wait: a stream object's removeTrack does, a track's id() does not
  * (RemoteStreamFacadeInstrumentedTest). So the lock only guards the bookkeeping and the containers'
  * track lists; containers are made and disposed outside it.

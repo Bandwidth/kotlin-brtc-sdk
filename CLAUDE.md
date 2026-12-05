@@ -23,6 +23,8 @@ kotlin-brtc-sdk/
 │       ├── BandwidthRTC.kt             # Public API entry point
 │       ├── media/
 │       │   └── MixingAudioDevice.kt    # JavaAudioDeviceModule wrapper; audio routing + PCM tap
+│       ├── recovery/
+│       │   └── Recovery.kt             # Session recovery's state types; BandwidthRTC runs the recovery
 │       ├── signaling/
 │       │   ├── SignalingClient.kt      # JSON-RPC 2.0 over WebSocket
 │       │   ├── SignalingClientInterface.kt
