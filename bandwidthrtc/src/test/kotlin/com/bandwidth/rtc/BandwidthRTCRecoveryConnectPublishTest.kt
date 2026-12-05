@@ -537,7 +537,8 @@ class BandwidthRTCRecoveryConnectPublishTest : BandwidthRTCSessionRecoveryTestBa
         assertTrue(result.exceptionOrNull() is BandwidthRTCError.WebSocketDisconnected)
         assertFalse(brtc.isConnected)
         coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
-        assertEquals(emptyList<String>(), events)
+        // No recovery: the one event is the failed connect()'s CONNECT_FAILED error (R-139 (g))
+        assertEquals(listOf("error"), events)
     }
 
     /**
@@ -781,4 +782,5 @@ class BandwidthRTCRecoveryConnectPublishTest : BandwidthRTCSessionRecoveryTestBa
         verify(exactly = 1) { pcm.removeLocalTracks("local-1") }
         assertFalse(brtc.isConnected)
     }
+
 }
