@@ -128,8 +128,8 @@ class BandwidthRTC(
     // The order, outermost first. A lock is only ever taken while holding the ones above it:
     // 1. publishMutex (a coroutine Mutex, held across suspensions; never taken with a monitor held)
     // 2. lifecycleLock: the session's state, the recovery in progress, the setup-loss hand-over
-    // 3. a recovery's completion state (Recovery's newStreams lock, see the "Session recovery"
-    //    region below), and inside it that recovery's recoveredEvents lock
+    // 3. a recovery's completion state (Recovery.completionLock: its phase and its new streams,
+    //    see RecoveryPhase below), and inside it that recovery's recoveredEvents lock
     // 4. inCallTraceLock (taken inside lifecycleLock when a recovery's returned calls start the
     //    in-call trace)
     // 5. the stream registry's own lock (RemoteStreamRegistry; taken inside lifecycleLock to read
@@ -288,6 +288,38 @@ class BandwidthRTC(
     private var setupLoss: SetupLoss? = null
 
     /**
+     * Where a recovery's completion is. It moves forward only, through these values in order;
+     * [discardAttempt] is the one step back, from [SUBSCRIBING_TAKEN_OVER] to [ATTEMPTING]. Read and
+     * written under the recovery's [Recovery.completionLock], which also guards
+     * [Recovery.newStreams]; a recovery's recoveredEvents lock is only ever taken inside it (lock
+     * order at the top of the class).
+     */
+    private enum class RecoveryPhase {
+        /** An attempt is running, or the next one is waiting to start. */
+        ATTEMPTING,
+
+        /**
+         * The current attempt's subscribing peer connection has received the stream objects from
+         * the old one, which is then closed. Before that, the old connection keeps playing through
+         * them and a failed attempt leaves them alone.
+         */
+        SUBSCRIBING_TAKEN_OVER,
+
+        /**
+         * The completed recovery has taken its batch of ended and recovered streams. Until then, a
+         * stream held at the loss that an offer removes is ended in that batch, never reported
+         * recovered (R-100); after it, the removal is the live session's.
+         */
+        BATCH_TAKEN,
+
+        /**
+         * The completed recovery has taken its new streams to announce them; a stream that becomes
+         * new after that is the live session's.
+         */
+        NEW_STREAMS_TAKEN
+    }
+
+    /**
      * Everything one recovery needs, captured when the connection was lost: the stream ids the
      * gateway rebuilds the peer connections from, and the remote streams the application holds.
      */
@@ -341,13 +373,11 @@ class BandwidthRTC(
         /** Remote streams the current attempt's subscribing peer connection brought back. */
         val returnedStreams: MutableSet<String> = ConcurrentHashMap.newKeySet()
 
-        /**
-         * Whether the current attempt's subscribing peer connection has received the stream
-         * objects from the old one, which is then closed. Until it has, the old connection keeps
-         * playing through them and a failed attempt leaves them alone.
-         */
-        @Volatile
-        var subscribingTakenOver = false
+        /** Guards [phase] and [newStreams]; see [RecoveryPhase]. */
+        val completionLock = Any()
+
+        /** Where this recovery's completion is. Guarded by [completionLock]. */
+        var phase = RecoveryPhase.ATTEMPTING
 
         /**
          * Recovered-stream events of the current attempt, in arrival order, sent only once the
@@ -362,23 +392,9 @@ class BandwidthRTC(
         /**
          * Streams new to the application that the current attempt's subscribing peer connection
          * delivered, in arrival order. Announced only once the recovery succeeds; an attempt that
-         * fails takes them away unannounced. Guarded by itself.
+         * fails takes them away unannounced. Guarded by [completionLock].
          */
         val newStreams = LinkedHashMap<String, RtcStream>()
-
-        /**
-         * Set, under the [newStreams] lock, when the completed recovery takes [newStreams] to
-         * announce them; a stream that becomes new after that is the live session's.
-         */
-        var newStreamsTaken = false
-
-        /**
-         * Set, under the [newStreams] lock, when the completed recovery takes its batch of ended
-         * and recovered streams. Until then, a stream held at the loss that an offer removes is
-         * ended in that batch, never reported recovered (R-100); after it, the removal is the live
-         * session's.
-         */
-        var batchTaken = false
 
         /** The completed attempt's republish error that leaves the session up (R-28), if any. */
         @Volatile
@@ -815,8 +831,8 @@ class BandwidthRTC(
             // recovery's batch is taken (one the recovery brought back included) is ended in that
             // batch, before onReconnected, and never reported recovered (R-100). Its object stays
             // until then, so the batch can report it.
-            val endedInBatch = r != null && synchronized(r.newStreams) {
-                if (r.batchTaken || streamId !in r.streamsAtLoss) {
+            val endedInBatch = r != null && synchronized(r.completionLock) {
+                if (r.phase >= RecoveryPhase.BATCH_TAKEN || streamId !in r.streamsAtLoss) {
                     false
                 } else {
                     r.returnedStreams.remove(streamId)
@@ -830,7 +846,7 @@ class BandwidthRTC(
             // that ends before then was never shown: it gets neither onStreamAvailable nor
             // onStreamUnavailable (R-124)
             val unannounced = !endedInBatch && r != null &&
-                synchronized(r.newStreams) { r.newStreams.remove(streamId) != null }
+                synchronized(r.completionLock) { r.newStreams.remove(streamId) != null }
             if (endedInBatch) {
                 Logger.info("Stream $streamId removed during the recovery - reported ended once it completes")
             } else if (unannounced) {
@@ -2150,7 +2166,11 @@ class BandwidthRTC(
                         // connection was not brought back; it is emptied, then the old connection is closed.
                         remoteStreams.detachAllExcept(r.returnedStreams)
                         mediaCall("close the retired subscribing connection") { pcMgr.closeRetiredSubscribing() }
-                        r.subscribingTakenOver = true
+                        synchronized(r.completionLock) {
+                            if (r.phase == RecoveryPhase.ATTEMPTING) {
+                                r.phase = RecoveryPhase.SUBSCRIBING_TAKEN_OVER
+                            }
+                        }
                     }
                     // The recovery is complete when both new peer connections are connected. The local
                     // streams are offered again after that, outside the attempt.
@@ -2192,18 +2212,26 @@ class BandwidthRTC(
         signaling?.closeWithoutLeave()
         signaling = null
         val r = recovery
+        var takenOver = r == null
         if (r != null) {
-            // Streams this attempt brought that the application never heard of go with it
-            val unannounced = synchronized(r.newStreams) { r.newStreams.keys.toList().also { r.newStreams.clear() } }
+            // Streams this attempt brought that the application never heard of go with it. The
+            // phase goes back to ATTEMPTING: the next attempt's subscribing connection takes over
+            // again (the one step back RecoveryPhase allows)
+            val unannounced = synchronized(r.completionLock) {
+                if (r.phase == RecoveryPhase.SUBSCRIBING_TAKEN_OVER) {
+                    takenOver = true
+                    r.phase = RecoveryPhase.ATTEMPTING
+                }
+                r.newStreams.keys.toList().also { r.newStreams.clear() }
+            }
             for (streamId in unannounced) {
                 remoteStreams.remove(streamId)
             }
         }
-        if (r == null || r.subscribingTakenOver) {
+        if (takenOver) {
             // The stream objects hold this attempt's tracks: out before its connections close
             remoteStreams.detachAll()
         }
-        r?.subscribingTakenOver = false
         // A subscribing connection still retired from the loss is kept for the next attempt.
         // Guarded like everything here: this runs in the attempt loop's error handling, and an
         // exception would leave the loop with no further attempt and no outcome
@@ -2237,8 +2265,8 @@ class BandwidthRTC(
                 // Held until then also once the session is marked up again while the recovery's
                 // round of offers is still being applied (R-102, R-124)
                 val holder = r ?: recovery
-                val held = holder != null && synchronized(holder.newStreams) {
-                    if (holder.newStreamsTaken) {
+                val held = holder != null && synchronized(holder.completionLock) {
+                    if (holder.phase == RecoveryPhase.NEW_STREAMS_TAKEN) {
                         false
                     } else {
                         holder.newStreams[stream.streamId] = stream
@@ -2373,8 +2401,8 @@ class BandwidthRTC(
         // the recovery in progress: a stream an offer of the round removed, one this recovery
         // brought back included, is in it as ended and not as recovered (R-100). A removal after
         // this is the live session's. Under the lock such a removal takes.
-        val (ended, recoveredEvents) = synchronized(r.newStreams) {
-            r.batchTaken = true
+        val (ended, recoveredEvents) = synchronized(r.completionLock) {
+            r.phase = RecoveryPhase.BATCH_TAKEN
             // A stream whose call ended during the outage did not come back
             Pair(
                 r.streamsAtLoss - r.returnedStreams,
@@ -2406,8 +2434,8 @@ class BandwidthRTC(
             return
         }
         safeCallback("onReconnected") { onReconnected?.invoke() }
-        val newStreams = synchronized(r.newStreams) {
-            r.newStreamsTaken = true
+        val newStreams = synchronized(r.completionLock) {
+            r.phase = RecoveryPhase.NEW_STREAMS_TAKEN
             r.newStreams.values.toList()
         }
         for (stream in newStreams) {
