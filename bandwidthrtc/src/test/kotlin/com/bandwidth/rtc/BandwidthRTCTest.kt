@@ -3,6 +3,7 @@ package com.bandwidth.rtc
 import android.content.Context
 import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.signaling.rpc.OfferSdpResult
+import com.bandwidth.rtc.signaling.rpc.RecoverSessionResult
 import com.bandwidth.rtc.signaling.rpc.SdpOffer
 import com.bandwidth.rtc.media.MixingAudioDevice
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
@@ -10,7 +11,11 @@ import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.webrtc.PeerConnectionManagerInterface
 import io.mockk.*
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
@@ -33,6 +38,12 @@ class BandwidthRTCTest {
         context = mockk(relaxed = true)
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
+        // connect() completes at the gateway's first ready (R-136): the mocked gateway sends it
+        mockSignaling.sendsReadyOnConnect()
+        // A gateway that recovers the session with no call to bring back (R-105): this suite is
+        // not about recovery outcomes, and without this the relaxed mock refuses every attempt
+        coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
         brtc = BandwidthRTC(
             context = context,
             signaling = mockSignaling,
@@ -81,21 +92,69 @@ class BandwidthRTCTest {
         coVerify { mockSignaling.setMediaPreferences() }
     }
 
+    /**
+     * R-113: onReady comes once per session, when the gateway's ready arrives,
+     * with what that ready carries; not when setMediaPreferences is answered, not when connect()
+     * returns.
+     */
     @Test
-    fun `connect invokes onReady with metadata from setMediaPreferences`() = runTest {
+    fun `R-113 onReady comes with the gateway's ready, not with the setMediaPreferences answer`() = runTest {
+        val handlers = mutableMapOf<String, (String) -> Unit>()
+        mockSignaling.sendsReadyOnConnect(handlers) { false }
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult(
             endpointId = "ep-123",
             deviceId = "dev-456"
         )
+        val received = mutableListOf<ReadyMetadata>()
+        brtc.onReady = { received.add(it) }
 
-        var receivedMetadata: ReadyMetadata? = null
-        brtc.onReady = { receivedMetadata = it }
+        // connect() waits for the gateway's ready (R-136)
+        val connecting = async { brtc.connect(authParams) }
+        runCurrent()
+        assertEquals("nothing when the setup is answered", 0, received.size)
 
-        brtc.connect(authParams)
+        handlers["ready"]?.invoke("""{"endpointId":"ep-gw","deviceId":"dev-gw"}""")
+        connecting.await()
 
-        assertNotNull(receivedMetadata)
-        assertEquals("ep-123", receivedMetadata?.endpointId)
-        assertEquals("dev-456", receivedMetadata?.deviceId)
+        assertEquals(1, received.size)
+        assertEquals("ep-gw", received.single().endpointId)
+        assertEquals("dev-gw", received.single().deviceId)
+    }
+
+    /** R-108: a second gateway ready on the same session does not call onReady again. */
+    @Test
+    fun `R-108 a repeated gateway ready on the same session does not call onReady again`() = runTest {
+        var ready = 0
+        brtc.onReady = { ready++ }
+        val (handlers, connecting) = connectAwaitingReady()
+
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+        connecting.await()
+        handlers["ready"]?.invoke("""{"endpointId":"ep-1","deviceId":"dev-1"}""")
+
+        assertEquals(1, ready)
+        assertTrue(brtc.isConnected)
+    }
+
+    /**
+     * R-109: the gateway's hangup notification, once or twice, changes nothing. A call's end
+     * reaches the app through the offer that removes its stream, never through hangup.
+     */
+    @Test
+    fun `R-109 the gateway's hangup notification, once or twice, changes nothing`() = runTest {
+        val handlers = captureEventHandlers()
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = { events.add("available") }
+        brtc.onStreamUnavailable = { events.add("unavailable") }
+        brtc.onError = { events.add("error") }
+        brtc.onReady = { events.add("ready") }
+
+        handlers["hangup"]?.invoke("""{"endpointId":"ep-1"}""")
+        handlers["hangup"]?.invoke("""{"endpointId":"ep-1"}""")
+
+        assertEquals(emptyList<String>(), events)
+        assertTrue(brtc.isConnected)
+        coVerify(exactly = 0) { mockSignaling.hangupConnection(any(), any()) }
     }
 
     @Test(expected = BandwidthRTCError.AlreadyConnected::class)
@@ -406,6 +465,28 @@ class BandwidthRTCTest {
         assertEquals(5000, result!!.bytesSent)
     }
 
+    /**
+     * The app's completion runs on the thread that delivers the stats (WebRTC's stats callback on a
+     * device). One that throws is caught and logged like every other app callback: nothing escapes
+     * to the thread that delivered the snapshot.
+     */
+    @Test
+    fun `a getCallStats completion that throws is caught and logged, not thrown into the stats thread`() {
+        val delivered = slot<(CallStatsSnapshot) -> Unit>()
+        every { mockPCManager.getCallStats(any(), any(), any(), capture(delivered)) } just Runs
+        var ran = false
+        brtc.getCallStats(null) {
+            ran = true
+            throw IllegalStateException("app bug in its completion")
+        }
+
+        // As the stats thread delivers the snapshot
+        val escaped = runCatching { delivered.captured.invoke(CallStatsSnapshot()) }.exceptionOrNull()
+
+        assertTrue("the completion ran", ran)
+        assertNull("nothing escapes to the stats thread", escaped)
+    }
+
     @Test
     fun `getCallStats fires onRemoteAudioLevel with samples derived from audioLevel`() {
         val snapshot = CallStatsSnapshot(audioLevel = 0.75)
@@ -513,20 +594,24 @@ class BandwidthRTCTest {
         assertTrue(brtc.hasActiveCall)
     }
 
+    /**
+     * VAPI-4678, replacing "sdpOffer ignored after hangup": an offer after the app's
+     * hang-up is applied and answered although hasActiveCall reads false, as it always has there.
+     */
     @Test
-    fun `sdpOffer ignored after hangup`() = runTest {
+    fun `sdpOffer after hangup is applied and answered while hasActiveCall reads false`() = runTest {
         val eventHandlers = captureEventHandlers()
         coEvery { mockSignaling.hangupConnection(any(), any()) } returns HangupResult(result = "bye")
+        coEvery { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) } returns "answer-after-hangup"
 
         brtc.hangupConnection("+15551234567", EndpointType.PHONE_NUMBER)
+        assertFalse(brtc.hasActiveCall)
 
-        // Simulate late SDP offer (e.g. voicemail answering)
         eventHandlers["sdpOffer"]?.invoke("""{"sdpOffer":"v=0...","peerType":"subscribe","sdpRevision":1}""")
 
-        // Give coroutine a tick
-        kotlinx.coroutines.delay(50)
-
-        coVerify(exactly = 0) { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) }
+        // The handler runs on the SDK's own dispatcher: wait for it, up to a bound
+        coVerify(timeout = 2_000, exactly = 1) { mockSignaling.answerSdp("answer-after-hangup", "subscribe") }
+        coVerify(exactly = 1) { mockPCManager.handleSubscribeSdpOffer(any(), any(), any()) }
     }
 
     @Test
@@ -556,23 +641,41 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `ICE DISCONNECTED clears hasActiveCall`() = runTest {
+    fun `a transient ICE DISCONNECTED does not clear hasActiveCall`() = runTest {
         val iceHandler = captureIceHandler()
         assertTrue(brtc.hasActiveCall)
 
+        // ICE often recovers from DISCONNECTED on its own; the call is still there
         iceHandler?.invoke(PeerConnection.IceConnectionState.DISCONNECTED)
 
-        assertFalse(brtc.hasActiveCall)
+        assertTrue(brtc.hasActiveCall)
+        assertTrue(brtc.isConnected)
     }
 
     @Test
-    fun `ICE FAILED clears hasActiveCall`() = runTest {
+    fun `subscribe ICE FAILED is handled as a lost connection and recovered`() = runTest {
         val iceHandler = captureIceHandler()
         assertTrue(brtc.hasActiveCall)
 
         iceHandler?.invoke(PeerConnection.IceConnectionState.FAILED)
 
-        assertFalse(brtc.hasActiveCall)
+        // The recovery starts at once on this test's eager scope
+        coVerify(exactly = 1) { mockSignaling.connect(authParams, null, 1) }
+        verify(atLeast = 1) { mockSignaling.closeWithoutLeave() }
+        assertTrue(brtc.isConnected)
+    }
+
+    @Test
+    fun `publish ICE FAILED is handled as a lost connection and recovered`() = runTest {
+        var publishIce: ((PeerConnection.IceConnectionState) -> Unit)? = null
+        every { mockPCManager.onPublishingIceConnectionStateChange = any() } answers { publishIce = firstArg() }
+        coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        brtc.connect(authParams)
+
+        publishIce?.invoke(PeerConnection.IceConnectionState.FAILED)
+
+        coVerify(exactly = 1) { mockSignaling.connect(authParams, null, 1) }
+        assertTrue(brtc.isConnected)
     }
 
     @Test
@@ -586,11 +689,12 @@ class BandwidthRTCTest {
     }
 
     @Test
-    fun `close event clears hasActiveCall`() = runTest {
+    fun `a close that ends the session clears hasActiveCall`() = runTest {
         val eventHandlers = captureEventHandlers()
         assertTrue(brtc.hasActiveCall)
 
-        eventHandlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        eventHandlers["close"]?.invoke("4409")
 
         assertFalse(brtc.hasActiveCall)
     }
@@ -637,17 +741,19 @@ class BandwidthRTCTest {
         coVerify(exactly = 0) { mockPCManager.handlePublishSdpOffer(any(), any()) }
     }
 
+    /** VAPI-4678, replacing "publish sdpOffer ignored after hangup". */
     @Test
-    fun `publish sdpOffer ignored after hangup`() = runTest {
+    fun `publish sdpOffer after hangup is applied and answered`() = runTest {
         val eventHandlers = captureEventHandlers()
         coEvery { mockSignaling.hangupConnection(any(), any()) } returns HangupResult(result = "bye")
+        coEvery { mockPCManager.handlePublishSdpOffer(any(), any()) } returns "publish-answer-after-hangup"
 
         brtc.hangupConnection("+15551234567", EndpointType.PHONE_NUMBER)
 
         eventHandlers["sdpOffer"]?.invoke("""{"sdpOffer":"v=0...","peerType":"publish","sdpRevision":1}""")
-        kotlinx.coroutines.delay(50)
 
-        coVerify(exactly = 0) { mockPCManager.handlePublishSdpOffer(any(), any()) }
+        coVerify(timeout = 2_000, exactly = 1) { mockSignaling.answerSdp("publish-answer-after-hangup", "publish") }
+        coVerify(exactly = 1) { mockPCManager.handlePublishSdpOffer(any(), any()) }
     }
 
     @Test
@@ -691,12 +797,12 @@ class BandwidthRTCTest {
 
     @Test
     fun `ready event fires onReady callback with parsed metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var received: ReadyMetadata? = null
         brtc.onReady = { received = it }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("""{"endpointId":"ep-evt","deviceId":"dev-evt"}""")
+        connecting.await()
 
         assertNotNull(received)
         assertEquals("ep-evt", received?.endpointId)
@@ -705,41 +811,42 @@ class BandwidthRTCTest {
 
     @Test
     fun `ready event with empty data fires onReady with default metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var called = false
         brtc.onReady = { called = true }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("")
+        connecting.await()
 
         assertTrue(called)
     }
 
     @Test
     fun `ready event with malformed JSON fires onReady with default metadata`() = runTest {
-        val eventHandlers = captureEventHandlers()
-
         var called = false
         brtc.onReady = { called = true }
+        val (eventHandlers, connecting) = connectAwaitingReady()
 
         eventHandlers["ready"]?.invoke("not-json")
+        connecting.await()
 
         assertTrue(called)
     }
 
     @Test
-    fun `close event sets isConnected to false`() = runTest {
+    fun `a close that ends the session sets isConnected to false`() = runTest {
         val eventHandlers = captureEventHandlers()
 
         assertTrue(brtc.isConnected)
 
-        eventHandlers["close"]?.invoke("")
+        // 4409 is reserved for a session that cannot continue; every other close is recovered
+        eventHandlers["close"]?.invoke("4409")
 
         assertFalse(brtc.isConnected)
     }
 
     @Test
-    fun `subscribe ICE DISCONNECTED state fires onRemoteDisconnected`() = runTest {
+    fun `subscribe ICE DISCONNECTED does not fire onRemoteDisconnected`() = runTest {
         val iceHandler = captureIceHandler()
 
         var disconnected = false
@@ -747,19 +854,20 @@ class BandwidthRTCTest {
 
         iceHandler?.invoke(PeerConnection.IceConnectionState.DISCONNECTED)
 
-        assertTrue(disconnected)
+        assertFalse(disconnected)
     }
 
     @Test
-    fun `subscribe ICE FAILED state fires onRemoteDisconnected`() = runTest {
+    fun `subscribe ICE FAILED does not fire onRemoteDisconnected`() = runTest {
         val iceHandler = captureIceHandler()
 
         var disconnected = false
         brtc.onRemoteDisconnected = { disconnected = true }
 
+        // A failed peer is recovered, not reported as the far end hanging up
         iceHandler?.invoke(PeerConnection.IceConnectionState.FAILED)
 
-        assertTrue(disconnected)
+        assertFalse(disconnected)
     }
 
     @Test
@@ -823,21 +931,28 @@ class BandwidthRTCTest {
         brtc.connect(authParams)
     }
 
-    private fun buildMockMediaStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun buildMockMediaStream(id: String): MediaStream = mockMediaStream(id)
 
     /** Connects brtc and captures all event handlers registered with the signaling mock. */
     private suspend fun captureEventHandlers(): MutableMap<String, (String) -> Unit> {
         val handlers = mutableMapOf<String, (String) -> Unit>()
-        every { mockSignaling.onEvent(any(), any()) } answers {
-            handlers[firstArg()] = secondArg()
-        }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
         brtc.connect(authParams)
         return handlers
+    }
+
+    /**
+     * Starts connect() on a gateway that has not sent its ready yet, and captures the handlers the
+     * SDK registered. connect() returns at the ready (R-136), which the test sends.
+     */
+    private fun TestScope.connectAwaitingReady(): Pair<MutableMap<String, (String) -> Unit>, Deferred<Unit>> {
+        val handlers = mutableMapOf<String, (String) -> Unit>()
+        mockSignaling.sendsReadyOnConnect(handlers) { false }
+        coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        val connecting = async { brtc.connect(authParams) }
+        runCurrent()
+        return handlers to connecting
     }
 
     private suspend fun captureIceHandler(): ((PeerConnection.IceConnectionState) -> Unit)? {
