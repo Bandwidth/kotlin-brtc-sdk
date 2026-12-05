@@ -1123,7 +1123,7 @@ class PeerConnectionManager(
                 if (stream.audioTracks.isEmpty()) {
                     return
                 }
-                val metadata = takeSubscribeMetadata(stream.id, stream.audioTracks.first().id())
+                val metadata = callerDetailsFor(stream.id, stream.audioTracks.first().id())
                 deliver("onAddStream") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
                 return
             }
@@ -1205,24 +1205,8 @@ class PeerConnectionManager(
             val stream = streams?.firstOrNull() ?: return
             log.info("Track added on SUBSCRIBE PC: trackId=${track.id()}, streamId=${stream.id}, enabled=${track.enabled()}")
 
-            val metadata = takeSubscribeMetadata(stream.id, track.id())
+            val metadata = callerDetailsFor(stream.id, track.id())
             deliver("onAddTrack") { onStreamAvailable?.invoke(stream, listOf(MediaType.AUDIO), metadata) }
-        }
-
-        /**
-         * The caller details the offer being applied carries for a subscribe stream, through
-         * [callerDetailsFor] (by stream id, then the offer's own track id for it, then the
-         * receiver's). Every key goes, so a second report of the same stream (onAddStream and
-         * onAddTrack both fire for a new call) finds none. Both callbacks use this, so a call the
-         * gateway moves onto another call's media section (reported only by onAddStream, on a
-         * receiver that keeps the old call's track id) still gets its details.
-         */
-        private fun takeSubscribeMetadata(streamId: String, trackId: String): TrackMetadata? {
-            val metadata = callerDetailsFor(streamId, trackId)
-            if (metadata != null) {
-                log.debug("Passing metadata for stream $streamId")
-            }
-            return metadata
         }
 
         /**
@@ -1258,14 +1242,22 @@ class PeerConnectionManager(
      *    every gateway keys them);
      * 3. its `trackMetadata` entry under the receiver's [receiverTrackId], which is the offered one
      *    unless the receiver was reused for a later call.
-     * Every key that named this call is removed, so nothing is left behind for a later one.
+     * Every key that named this call is removed, so nothing is left behind for a later one, and a
+     * second report of the same stream (onAddStream and onAddTrack both fire for a new call) finds
+     * none. Both callbacks use this one lookup, so a call the gateway moves onto another call's
+     * media section (reported only by onAddStream, on a receiver that keeps the old call's track
+     * id) still gets its details.
      */
     private fun callerDetailsFor(streamId: String, receiverTrackId: String): TrackMetadata? {
         val byStream = subscribedStreamMetadata.remove(streamId)
         val offeredTrackId = offeredTrackIdByStream.remove(streamId)
         val byOffer = offeredTrackId?.let { subscribedTrackMetadata.remove(it) }
         val byReceiver = subscribedTrackMetadata.remove(receiverTrackId)
-        return byStream ?: byOffer ?: byReceiver
+        val details = byStream ?: byOffer ?: byReceiver
+        if (details != null) {
+            log.debug("Passing metadata for stream $streamId")
+        }
+        return details
     }
 
     /**
