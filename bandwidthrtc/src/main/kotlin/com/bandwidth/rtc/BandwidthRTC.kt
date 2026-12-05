@@ -7,6 +7,14 @@ import com.bandwidth.rtc.media.RemoteStreamRegistry
 import com.bandwidth.rtc.media.mediaCall
 import com.bandwidth.rtc.net.AndroidNetworkChangeMonitor
 import com.bandwidth.rtc.net.NetworkChangeMonitor
+import com.bandwidth.rtc.recovery.AppSession
+import com.bandwidth.rtc.recovery.AttemptLostException
+import com.bandwidth.rtc.recovery.CannotRecoverException
+import com.bandwidth.rtc.recovery.Recovery
+import com.bandwidth.rtc.recovery.RecoveryOutcome
+import com.bandwidth.rtc.recovery.RecoveryPhase
+import com.bandwidth.rtc.recovery.RecoveryRefusedException
+import com.bandwidth.rtc.recovery.SetupLoss
 import com.bandwidth.rtc.signaling.DiagnosticsBatcher
 import com.bandwidth.rtc.signaling.SignalingClient
 import com.bandwidth.rtc.signaling.SignalingClientInterface
@@ -112,6 +120,34 @@ class BandwidthRTC(
     logLevel: LogLevel = LogLevel.WARN
 ) {
 
+    // ---------------------------------------------------------------------------------------------
+    // Locks: the order, and the one rule
+    //
+    // The rule: no call that waits for WebRTC's own thread is made while one of the SDK's locks is
+    // held, because WebRTC's thread takes those same locks in its callbacks (a failed peer
+    // connection reaches onConnectionLost; a stream added or removed reaches the stream registry,
+    // the in-call trace and the recovery's completion state). Such a call waits for good. Calls
+    // that wait for WebRTC's thread include a peer connection's remoteDescription, getStats,
+    // addTrack, removeTrack and dispose(), a stream object's addTrack/removeTrack, and a data
+    // channel's unregisterObserver() (the device probe in RecoveryDeviceProofInstrumentedTest).
+    // A track's id() and a stream's id do not. What the media layer is asked under a lock is
+    // therefore limited to reads that do not wait; the rest is done once the lock is released.
+    //
+    // The order, outermost first. A lock is only ever taken while holding the ones above it:
+    // 1. publishMutex (a coroutine Mutex, held across suspensions; never taken with a monitor held)
+    // 2. lifecycleLock: the session's state, the recovery in progress, the setup-loss hand-over
+    // 3. a recovery's completion state (Recovery.completionLock: its phase and its new streams,
+    //    see RecoveryPhase in recovery/Recovery.kt), and inside it that recovery's recoveredEvents
+    //    lock
+    // 4. inCallTraceLock (taken inside lifecycleLock when a recovery's returned calls start the
+    //    in-call trace)
+    // 5. the stream registry's own lock (RemoteStreamRegistry; taken inside lifecycleLock to read
+    //    the streams held at a loss)
+    // heartbeatLock and mediaLock are leaves: nothing is taken while holding them, and they are
+    // not taken while holding another lock. PeerConnectionManager's nativeLock is held only to
+    // register a native user, never across a native call (see useNative there).
+    // ---------------------------------------------------------------------------------------------
+
     /** Called when a new remote stream becomes available. */
     var onStreamAvailable: ((RtcStream) -> Unit)? = null
 
@@ -211,35 +247,7 @@ class BandwidthRTC(
     @Volatile
     private var recovery: Recovery? = null
 
-    /**
-     * The application's own session, from its connect() to its disconnect(). Its recoveries belong
-     * to it; only the application's next connect() starts a new one. Once
-     * [left], nothing more is said about it: no stream callback and no terminal error, wherever
-     * disconnect() was called from, a handler of that session's own callbacks included.
-     */
-    private class AppSession {
-        @Volatile
-        var left = false
-
-        /** Set by the one onReady this session gets (R-108, R-113). */
-        val readyDelivered = java.util.concurrent.atomic.AtomicBoolean(false)
-
-        /**
-         * What the session's connect() waits for once the setup is answered (R-136): the gateway's
-         * first ready, a connection lost before it (connect() then settles with what that loss
-         * started), or disconnect(). There is no time limit, as in the JavaScript SDK.
-         */
-        val connectSettles = CompletableDeferred<Unit>()
-
-        /**
-         * The terminal error this session ended with, set as it ends (endSession). A publish()
-         * whose offer was written and whose answer was lost with a final close fails with it
-         * (R-135 (d)).
-         */
-        @Volatile
-        var endError: BandwidthRTCError? = null
-    }
-
+    /** The application's own session, from its connect() to its disconnect(); see [AppSession]. */
     @Volatile
     private var appSession = AppSession()
 
@@ -251,124 +259,8 @@ class BandwidthRTC(
      */
     private var setupReplyReceived = false
 
-    /**
-     * A connection lost inside connect() after the setup reply: either the recovery it started or,
-     * for a reserved close code, the terminal error the session ends with. connect() hands the
-     * session over to it once it has stopped setting it up. Guarded by [lifecycleLock].
-     */
-    private class SetupLoss(val recovery: Recovery?, val terminalError: BandwidthRTCError?, val session: AppSession)
-
+    /** A connection lost inside connect() after the setup reply; see [SetupLoss]. Guarded by [lifecycleLock]. */
     private var setupLoss: SetupLoss? = null
-
-    /**
-     * Everything one recovery needs, captured when the connection was lost: the stream ids the
-     * gateway rebuilds the peer connections from, and the remote streams the application holds.
-     */
-    private class Recovery(
-        /** The application's session this recovery belongs to. */
-        val session: AppSession,
-        val streamsAtLoss: Set<String>,
-        /**
-         * The remote track ids each stream's object held when the connection was lost: the tracks
-         * the application last saw, which a recovered event maps from whichever attempt succeeds.
-         */
-        val trackIdsAtLoss: Map<String, List<String>>,
-        /** When new attempts stop starting, on [clock]: the window measured from the loss. */
-        val windowDeadline: Long,
-        /**
-         * Set when the connection was lost inside the application's connect(), after the reply to
-         * setMediaPreferences (R-14): the recovery starts only once connect() has stopped setting
-         * the session up and handed it over, then connect() settles with its outcome.
-         */
-        val handOver: CompletableDeferred<Unit>? = null
-    ) {
-        lateinit var job: Job
-
-        /**
-         * The streams of the lost subscribing peer connection, by mid, that recoverSession asks the
-         * gateway for. Read once the loss has been decided, with no lock held (see
-         * [onConnectionLost]), and set before [job] starts, which is the only reader.
-         */
-        var subscribeStreams: List<SubscribeStreamRef> = emptyList()
-
-        /** Completed when the window for starting new attempts has ended. */
-        val windowEnded = CompletableDeferred<Unit>()
-
-        /** How the recovery ended; actions the application issued meanwhile are settled by it. */
-        val outcome = CompletableDeferred<RecoveryOutcome>()
-
-        /** The error the session ended with, when [outcome] is FAILED because the session is over. */
-        @Volatile
-        var terminalError: BandwidthRTCError? = null
-
-        /**
-         * Completed when the current attempt's connection is lost: its socket closed or failed, or
-         * one of its new peer connections failed. Replaced for each attempt.
-         */
-        @Volatile
-        var attemptLost = CompletableDeferred<String>()
-
-        /** Completed when the application calls disconnect() while this recovery runs. */
-        val leaveRequested = CompletableDeferred<Unit>()
-
-        /** Remote streams the current attempt's subscribing peer connection brought back. */
-        val returnedStreams: MutableSet<String> = ConcurrentHashMap.newKeySet()
-
-        /**
-         * Whether the current attempt's subscribing peer connection has received the stream
-         * objects from the old one, which is then closed. Until it has, the old connection keeps
-         * playing through them and a failed attempt leaves them alone.
-         */
-        @Volatile
-        var subscribingTakenOver = false
-
-        /**
-         * Recovered-stream events of the current attempt, in arrival order, sent only once the
-         * recovery succeeds. Guarded by itself.
-         */
-        val recoveredEvents = LinkedHashMap<String, StreamRecoveredEvent>()
-
-        /** A reserved close code (4401, 4409) seen on an attempt's socket: the session is over. */
-        @Volatile
-        var terminalCloseCode: Int? = null
-
-        /**
-         * Streams new to the application that the current attempt's subscribing peer connection
-         * delivered, in arrival order. Announced only once the recovery succeeds; an attempt that
-         * fails takes them away unannounced. Guarded by itself.
-         */
-        val newStreams = LinkedHashMap<String, RtcStream>()
-
-        /**
-         * Set, under the [newStreams] lock, when the completed recovery takes [newStreams] to
-         * announce them; a stream that becomes new after that is the live session's.
-         */
-        var newStreamsTaken = false
-
-        /**
-         * Set, under the [newStreams] lock, when the completed recovery takes its batch of ended
-         * and recovered streams. Until then, a stream held at the loss that an offer removes is
-         * ended in that batch, never reported recovered (R-100); after it, the removal is the live
-         * session's.
-         */
-        var batchTaken = false
-
-        /** The completed attempt's republish error that leaves the session up (R-28), if any. */
-        @Volatile
-        var republishError: BandwidthRTCError? = null
-
-        /** Signalled by a network change, so the next attempt starts without waiting out the pause. */
-        val networkChanged = Channel<Unit>(Channel.CONFLATED)
-    }
-
-    /**
-     * A recovery attempt that ends the recovery at once: the window ended before the attempt's
-     * socket opened, or a gateway without recoverSession answered after disconnect() (R-66).
-     */
-    private class CannotRecoverException(reason: String) : Exception(reason)
-
-    /** The gateway refused to recover the session on this attempt: see [recoveryRefused]. */
-    private class RecoveryRefusedException(reason: String) : Exception(reason)
 
     /**
      * What a refused `recoverSession` does: `{recovered: false}`, or an error reply other than
@@ -377,15 +269,6 @@ class BandwidthRTC(
      * lasts (R-42). The one place that decides it.
      */
     private fun recoveryRefused(reason: String): Exception = RecoveryRefusedException(reason)
-
-    /** The current attempt's connection was lost: a failed attempt, like any other. */
-    private class AttemptLostException(reason: String) : Exception(reason)
-
-    /**
-     * How a recovery ended. A connect() made during it waits for this: it returns after RECOVERED
-     * and throws after FAILED (R-71). Nothing else waits: app actions fail at once.
-     */
-    private enum class RecoveryOutcome { RECOVERED, FAILED }
 
     /**
      * Counts recovery connects across the whole session: `recover=N` and `recoverSession.attempt`
@@ -519,10 +402,10 @@ class BandwidthRTC(
 
     /**
      * Set by connect() and requestOutboundConnection(); cleared by a successful hangupConnection()
-     * and when the session ends, as on main. Unlike main, a subscribe ICE disconnect or failure does
-     * not clear it (that starts a recovery instead), and a recovery leaves it as it was before the
-     * loss (R-130). It no longer gates anything and does not say whether a call is up: every gateway offer is applied and
-     * answered, and every new stream is shown (VAPI-4678).
+     * and when the session ends. A subscribe ICE disconnect or failure does not clear it (that starts
+     * a recovery instead), and a recovery leaves it as it was before the loss (R-130). It gates
+     * nothing and does not say whether a call is up: every gateway offer is applied and answered,
+     * and every new stream is shown (VAPI-4678).
      * onStreamAvailable can fire at any time, including just after hangupConnection(): present or
      * hang up every stream. Kept so apps that read it still compile; not deprecated, so an app that
      * treats warnings as errors still builds.
@@ -654,9 +537,8 @@ class BandwidthRTC(
                 // reuses that dead client, which immediately throws AlreadyConnected.
                 Logger.error("connect() failed, tearing down partial session: ${e.message}")
                 cleanupSession()
-                // Thrown to the caller only. Whether a thrown error carries `terminal`/`errorCode`, and
-                // whether a failed connect() also reaches onError as in the JavaScript SDK, are open
-                // questions, so CONNECT_FAILED is not used yet.
+                // Thrown to the caller only, with no `terminal`/`errorCode`, and not to onError:
+                // CONNECT_FAILED is not delivered (see its KDoc).
                 throw e
             }
             Logger.info("connect() stopped by a connection lost after the setup reply: ${e.message}")
@@ -789,8 +671,8 @@ class BandwidthRTC(
             // recovery's batch is taken (one the recovery brought back included) is ended in that
             // batch, before onReconnected, and never reported recovered (R-100). Its object stays
             // until then, so the batch can report it.
-            val endedInBatch = r != null && synchronized(r.newStreams) {
-                if (r.batchTaken || streamId !in r.streamsAtLoss) {
+            val endedInBatch = r != null && synchronized(r.completionLock) {
+                if (r.phase >= RecoveryPhase.BATCH_TAKEN || streamId !in r.streamsAtLoss) {
                     false
                 } else {
                     r.returnedStreams.remove(streamId)
@@ -804,7 +686,7 @@ class BandwidthRTC(
             // that ends before then was never shown: it gets neither onStreamAvailable nor
             // onStreamUnavailable (R-124)
             val unannounced = !endedInBatch && r != null &&
-                synchronized(r.newStreams) { r.newStreams.remove(streamId) != null }
+                synchronized(r.completionLock) { r.newStreams.remove(streamId) != null }
             if (endedInBatch) {
                 Logger.info("Stream $streamId removed during the recovery - reported ended once it completes")
             } else if (unannounced) {
@@ -1068,7 +950,8 @@ class BandwidthRTC(
      * Stops the in-call trace; called with [inCallTraceLock] held. Returns the final read for the
      * caller to start once it has released every lock, or null when there is none to make. The read
      * calls into WebRTC, which waits for WebRTC's own thread, and that thread takes this lock when
-     * a call starts or ends: a read started under the lock could wait for it for good.
+     * a call starts or ends: a read started under the lock could wait for it for good (the lock
+     * rule at the top of the class).
      */
     private fun stopInCallStatsTraceLocked(reason: String, useStashedStats: Boolean): (() -> Unit)? {
         activeCallStreamIds.clear()
@@ -1741,7 +1624,10 @@ class BandwidthRTC(
                 if (duringSetup) {
                     setupLoss = SetupLoss(
                         recovery = null,
-                        terminalError = BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                        terminalError = markTerminal(
+                            BandwidthRTCError.ConnectionFailed("WebSocket closed with code $closeCode"),
+                            BandwidthRTCErrorCode.CONNECTION_CLOSED
+                        ),
                         session = session
                     )
                 }
@@ -1768,8 +1654,9 @@ class BandwidthRTC(
             session.connectSettles.complete(Unit)
         }
         if (r != null) {
-            // Read with no lock held: reading the remote description waits for WebRTC's signaling
-            // thread, which takes the lifecycle lock above when it reports a failed peer connection.
+            // Read with no lock held (the lock rule at the top of the class): reading the remote
+            // description waits for WebRTC's signaling thread, which takes the lifecycle lock above
+            // when it reports a failed peer connection.
             // A socket close and a failed peer connection arriving together would otherwise wait
             // for each other for good, and connect() and disconnect() behind them. Reading it here
             // rather than under the lock changes nothing: the lock never kept the description from
@@ -2119,7 +2006,11 @@ class BandwidthRTC(
                         // connection was not brought back; it is emptied, then the old connection is closed.
                         remoteStreams.detachAllExcept(r.returnedStreams)
                         mediaCall("close the retired subscribing connection") { pcMgr.closeRetiredSubscribing() }
-                        r.subscribingTakenOver = true
+                        synchronized(r.completionLock) {
+                            if (r.phase == RecoveryPhase.ATTEMPTING) {
+                                r.phase = RecoveryPhase.SUBSCRIBING_TAKEN_OVER
+                            }
+                        }
                     }
                     // The recovery is complete when both new peer connections are connected. The local
                     // streams are offered again after that, outside the attempt.
@@ -2161,18 +2052,26 @@ class BandwidthRTC(
         signaling?.closeWithoutLeave()
         signaling = null
         val r = recovery
+        var takenOver = r == null
         if (r != null) {
-            // Streams this attempt brought that the application never heard of go with it
-            val unannounced = synchronized(r.newStreams) { r.newStreams.keys.toList().also { r.newStreams.clear() } }
+            // Streams this attempt brought that the application never heard of go with it. The
+            // phase goes back to ATTEMPTING: the next attempt's subscribing connection takes over
+            // again (the one step back RecoveryPhase allows)
+            val unannounced = synchronized(r.completionLock) {
+                if (r.phase == RecoveryPhase.SUBSCRIBING_TAKEN_OVER) {
+                    takenOver = true
+                    r.phase = RecoveryPhase.ATTEMPTING
+                }
+                r.newStreams.keys.toList().also { r.newStreams.clear() }
+            }
             for (streamId in unannounced) {
                 remoteStreams.remove(streamId)
             }
         }
-        if (r == null || r.subscribingTakenOver) {
+        if (takenOver) {
             // The stream objects hold this attempt's tracks: out before its connections close
             remoteStreams.detachAll()
         }
-        r?.subscribingTakenOver = false
         // A subscribing connection still retired from the loss is kept for the next attempt.
         // Guarded like everything here: this runs in the attempt loop's error handling, and an
         // exception would leave the loop with no further attempt and no outcome
@@ -2206,8 +2105,8 @@ class BandwidthRTC(
                 // Held until then also once the session is marked up again while the recovery's
                 // round of offers is still being applied (R-102, R-124)
                 val holder = r ?: recovery
-                val held = holder != null && synchronized(holder.newStreams) {
-                    if (holder.newStreamsTaken) {
+                val held = holder != null && synchronized(holder.completionLock) {
+                    if (holder.phase == RecoveryPhase.NEW_STREAMS_TAKEN) {
                         false
                     } else {
                         holder.newStreams[stream.streamId] = stream
@@ -2342,8 +2241,8 @@ class BandwidthRTC(
         // the recovery in progress: a stream an offer of the round removed, one this recovery
         // brought back included, is in it as ended and not as recovered (R-100). A removal after
         // this is the live session's. Under the lock such a removal takes.
-        val (ended, recoveredEvents) = synchronized(r.newStreams) {
-            r.batchTaken = true
+        val (ended, recoveredEvents) = synchronized(r.completionLock) {
+            r.phase = RecoveryPhase.BATCH_TAKEN
             // A stream whose call ended during the outage did not come back
             Pair(
                 r.streamsAtLoss - r.returnedStreams,
@@ -2375,8 +2274,8 @@ class BandwidthRTC(
             return
         }
         safeCallback("onReconnected") { onReconnected?.invoke() }
-        val newStreams = synchronized(r.newStreams) {
-            r.newStreamsTaken = true
+        val newStreams = synchronized(r.completionLock) {
+            r.phase = RecoveryPhase.NEW_STREAMS_TAKEN
             r.newStreams.values.toList()
         }
         for (stream in newStreams) {
@@ -2498,7 +2397,7 @@ class BandwidthRTC(
 
     /** The recovery ends with the session: a waiting connect() gets [cause]. */
     private fun failRecovery(r: Recovery, cause: Throwable, code: BandwidthRTCErrorCode) {
-        val error = asBandwidthError(cause)
+        val error = markTerminal(asBandwidthError(cause), code)
         r.terminalError = error
         finishRecovery(r, RecoveryOutcome.FAILED)
         endSession(error, code, r.session)
@@ -2537,6 +2436,18 @@ class BandwidthRTC(
     }
 
     /**
+     * Adopts [error] as the one the session ends with: marks it terminal, with [code], and returns
+     * it. Every terminal error is marked here before it is stored where another thread reads it (a
+     * recovery's terminalError, a setup loss, the session's endError): a connect() or publish() that
+     * resumes as soon as it is stored, before [endSession] has run, already sees it marked.
+     */
+    private fun markTerminal(error: BandwidthRTCError, code: BandwidthRTCErrorCode): BandwidthRTCError {
+        error.terminal = true
+        error.errorCode = code
+        return error
+    }
+
+    /**
      * Ends the session for good after a failure, and tells the application once: each call stream
      * it still held is reported ended, then [error], marked terminal with [code]. Nothing is said
      * once the application has left [session], before this or from one of these handlers: the
@@ -2550,9 +2461,7 @@ class BandwidthRTC(
         synchronized(lifecycleLock) {
             sessionState.value = SessionState.CLOSED
         }
-        error.terminal = true
-        error.errorCode = code
-        session.endError = error
+        session.endError = markTerminal(error, code)
         stopNetworkMonitor()
         stopHeartbeatWatchdog()
         diagnosticsBatcher.stop()
@@ -2710,10 +2619,9 @@ class BandwidthRTC(
      */
     private suspend fun handleSdpOffer(data: String, via: SignalingClientInterface) {
         Logger.debug("SDP offer received (${data.length} chars)")
-        // Every offer is applied and answered, whatever the app did before (VAPI-4678).
-        // The session-wide hasActiveCall gate that stood here dropped the next inbound call after a
-        // hang-up, and the gateway sends no further offer while one is left unanswered. The same
-        // removal is on VAPI-4678.
+        // Every offer is applied and answered, whatever the app did before (VAPI-4678), and nothing
+        // about a hang-up gates it: the gateway sends no further offer while one is left unanswered,
+        // so a dropped offer would stall every later inbound call.
 
         val notification = try {
             json.decodeFromString(SDPOfferNotification.serializer(), data)
