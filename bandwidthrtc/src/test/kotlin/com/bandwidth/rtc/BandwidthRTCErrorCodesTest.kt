@@ -237,8 +237,13 @@ class BandwidthRTCErrorCodesTest : BandwidthRTCSessionRecoveryTestBase() {
         coVerify(exactly = 0) { sig.connect(any(), any(), 1) }
     }
 
+    /**
+     * R-140, also R-139's error of the app's own doing: connect() called while connected throws
+     * AlreadyConnected at once, with no code and nothing to onError, and the live session is
+     * untouched (no new socket, no leave, no media torn down).
+     */
     @Test
-    fun `R-139 an error of the app's own doing - connect() while connected - is not reported and carries no code`() = runTest {
+    fun `R-140 connect() while connected throws AlreadyConnected at once, unreported, and the live session is untouched`() = runTest {
         val brtc = buildBrtc(this)
         val reported = mutableListOf<Throwable>()
         brtc.onError = { reported.add(it) }
@@ -249,7 +254,12 @@ class BandwidthRTCErrorCodesTest : BandwidthRTCSessionRecoveryTestBase() {
 
         assertTrue("$thrown", thrown is BandwidthRTCError.AlreadyConnected)
         assertNull((thrown as BandwidthRTCError).errorCode)
+        assertFalse(thrown.terminal)
         assertEquals(emptyList<Throwable>(), reported)
+        assertTrue("the live session is untouched", brtc.isConnected)
+        coVerify(exactly = 1) { sig.connect(any(), any(), any()) }
+        coVerify(exactly = 0) { sig.disconnect() }
+        verify(exactly = 0) { pcm.cleanup() }
         brtc.disconnect()
     }
 
