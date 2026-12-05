@@ -176,7 +176,7 @@ class BandwidthRTC(
 
     /**
      * Called with a [BandwidthRTCError] whose [BandwidthRTCError.terminal] says whether the session
-     * is over and whose [BandwidthRTCError.errorCode] says why (both provisional).
+     * is over and whose [BandwidthRTCError.errorCode] says why.
      *
      * Terminal: the session could not be recovered within the recovery window, or the gateway
      * closed it with a reserved code. Each call stream is reported to [onStreamUnavailable]

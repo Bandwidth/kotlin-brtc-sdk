@@ -98,7 +98,7 @@ BandwidthRTC (public API)
 | `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from mic |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | PCM level samples from remote audio |
-| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (`connect()` could not set it up, it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which (`CONNECT_FAILED`, `CONNECTION_LOST`, `CONNECTION_CLOSED`, `REPUBLISH_FAILED`) |
 | `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
 | `onReconnecting` | `(() -> Unit)?` | A lost connection started a recovery (once per loss); calls stay up, actions fail with `NotConnected` until `onReconnected` |
 | `onReconnected` | `(() -> Unit)?` | The recovery completed (also when no call came back); after its `onStreamUnavailable`/`onStreamRecovered` calls. A failed recovery ends with `onError` instead |
