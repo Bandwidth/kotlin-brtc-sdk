@@ -123,7 +123,7 @@ val brtc = BandwidthRTC(context: Context, logLevel: LogLevel = LogLevel.WARN)
 | `onRemoteDisconnected` | `(() -> Unit)?` | Deprecated, no longer called: ICE loss is recovered. Use `onStreamUnavailable` and `onError` |
 | `onLocalAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 mic samples (for visualization) |
 | `onRemoteAudioLevel` | `((FloatArray) -> Unit)?` | Per-chunk Float32 remote playout samples (for visualization) |
-| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which. Both fields are provisional |
+| `onError` | `((Throwable) -> Unit)?` | A `BandwidthRTCError` whose `terminal` says whether the session is over (`connect()` could not set it up, it could not be recovered within the recovery window, or a reserved close code 4401/4409 was received) or still up (published streams could not be offered again after a recovery); `errorCode` says which (`CONNECT_FAILED`, `CONNECTION_LOST`, `CONNECTION_CLOSED`, `REPUBLISH_FAILED`) |
 | `onStreamRecovered` | `((StreamRecoveredEvent) -> Unit)?` | A remote stream survived a session recovery; its new tracks are in the same `RtcStream` object |
 | `onReconnecting` | `(() -> Unit)?` | A lost connection started a recovery (once per loss); calls stay up, actions fail with `NotConnected` until `onReconnected` |
 | `onReconnected` | `(() -> Unit)?` | The recovery completed (also when no call came back); after its `onStreamUnavailable`/`onStreamRecovered` calls. A failed recovery ends with `onError` instead |
@@ -140,6 +140,11 @@ a new default network becoming available) starts a recovery instead of ending th
   answered. The session is up from that answer: `isConnected` reads true and actions work while
   `connect()` waits for the `ready`, with no time limit. `disconnect()` before `connect()` has
   returned makes it throw `NotConnected`.
+- A `connect()` that cannot set the session up (the socket refused or lost before the gateway's
+  reply to the setup request, or the setup answered with an error) throws its error with
+  `errorCode = CONNECT_FAILED` and `terminal = true`, and the app gets the same error in `onError`.
+  Not when `connect()` is called while connected (`AlreadyConnected`), or abandoned with
+  `disconnect()`.
 - Inside `connect()`: a loss before the gateway's reply to the setup request fails `connect()` once,
   with no recovery. A loss after that reply and before the `ready` is a recovery like any other:
   `connect()` returns once it has completed and throws if it fails (the same error the app gets in

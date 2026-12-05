@@ -13,8 +13,8 @@ enum class BandwidthRTCErrorCode {
     CONNECTION_CLOSED,
 
     /**
-     * Terminal. connect() could not set the session up. Not delivered today: a connect() that fails
-     * throws its error to its caller, with no [BandwidthRTCError.errorCode], and does not call `onError`.
+     * Terminal. connect() could not set the session up: the error connect() throws carries it, and
+     * the same error is given to `onError`.
      */
     CONNECT_FAILED,
 
