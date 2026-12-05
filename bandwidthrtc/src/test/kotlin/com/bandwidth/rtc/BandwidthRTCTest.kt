@@ -465,6 +465,28 @@ class BandwidthRTCTest {
         assertEquals(5000, result!!.bytesSent)
     }
 
+    /**
+     * The app's completion runs on the thread that delivers the stats (WebRTC's stats callback on a
+     * device). One that throws is caught and logged like every other app callback: nothing escapes
+     * to the thread that delivered the snapshot.
+     */
+    @Test
+    fun `a getCallStats completion that throws is caught and logged, not thrown into the stats thread`() {
+        val delivered = slot<(CallStatsSnapshot) -> Unit>()
+        every { mockPCManager.getCallStats(any(), any(), any(), capture(delivered)) } just Runs
+        var ran = false
+        brtc.getCallStats(null) {
+            ran = true
+            throw IllegalStateException("app bug in its completion")
+        }
+
+        // As the stats thread delivers the snapshot
+        val escaped = runCatching { delivered.captured.invoke(CallStatsSnapshot()) }.exceptionOrNull()
+
+        assertTrue("the completion ran", ran)
+        assertNull("nothing escapes to the stats thread", escaped)
+    }
+
     @Test
     fun `getCallStats fires onRemoteAudioLevel with samples derived from audioLevel`() {
         val snapshot = CallStatsSnapshot(audioLevel = 0.75)

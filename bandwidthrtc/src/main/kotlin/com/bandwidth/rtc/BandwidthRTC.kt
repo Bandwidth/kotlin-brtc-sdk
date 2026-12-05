@@ -1424,14 +1424,17 @@ class BandwidthRTC(
         peerConnectionManager?.sendDtmf(tone, duration, interToneGap)
     }
 
-    /** Get a snapshot of current call statistics. */
+    /**
+     * Get a snapshot of current call statistics. [completion] runs on the thread that delivers the
+     * stats (WebRTC's own on a device); like every app callback, one that throws is caught and logged.
+     */
     fun getCallStats(
         previousSnapshot: CallStatsSnapshot?,
         completion: (CallStatsSnapshot) -> Unit
     ) {
         val pcManager = peerConnectionManager
         if (pcManager == null) {
-            completion(CallStatsSnapshot())
+            safeCallback("getCallStats completion") { completion(CallStatsSnapshot()) }
             return
         }
 
@@ -1443,7 +1446,7 @@ class BandwidthRTC(
             val level = snapshot.audioLevel.toFloat()
             val samples = FloatArray(9600) { level }
             safeCallback("onRemoteAudioLevel") { onRemoteAudioLevel?.invoke(samples) }
-            completion(snapshot)
+            safeCallback("getCallStats completion") { completion(snapshot) }
         }
     }
 
