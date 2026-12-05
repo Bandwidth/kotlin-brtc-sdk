@@ -1022,4 +1022,112 @@ class BandwidthRTCRecoveryCallbacksTest : BandwidthRTCSessionRecoveryTestBase() 
         coVerify(exactly = 1) { sig.connect(any(), any(), 2) }
         assertEquals(listOf("reconnecting", "reconnected"), events)
     }
+
+    // -------------------------------------------------------------------------
+    // R-132 (f) to (i): every other app callback, at any time. A callback that throws is caught and
+    // logged; the SDK finishes the work in hand and its state is as if the callback had returned.
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `R-132 (f) an ordinary stream callback that throws does not stop the other stream of the same offer, and the offer is answered`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamAvailable = {
+            events.add("available ${it.streamId}")
+            throw IllegalStateException("app bug in onStreamAvailable")
+        }
+        brtc.onStreamUnavailable = {
+            events.add("unavailable $it")
+            throw IllegalStateException("app bug in onStreamUnavailable")
+        }
+        val errors = mutableListOf<Throwable>()
+        brtc.onError = { errors.add(it) }
+        brtc.connect(authParams)
+
+        gatewayOffer(5, "answer-two", Triple("call-1", "t1", null), Triple("call-2", "u1", null))
+        advanceUntilIdle()
+        streamUnavailableSlot.captured("call-1")
+        streamUnavailableSlot.captured("call-2")
+
+        assertEquals(listOf("available call-1", "available call-2", "unavailable call-1", "unavailable call-2"), events)
+        coVerify(exactly = 1) { sig.answerSdp("answer-two", "subscribe") }
+        assertEquals("not sent to onError", emptyList<Throwable>(), errors)
+        assertTrue(brtc.isConnected)
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-132 (g) an onReady that throws does not stop connect() from completing`() = runTest {
+        val brtc = buildBrtc(this)
+        var readyCount = 0
+        brtc.onReady = {
+            readyCount++
+            throw IllegalStateException("app bug in onReady")
+        }
+        val errors = mutableListOf<Throwable>()
+        brtc.onError = { errors.add(it) }
+
+        brtc.connect(authParams)
+        advanceUntilIdle()
+
+        assertEquals(1, readyCount)
+        assertTrue(brtc.isConnected)
+        assertEquals("not sent to onError", emptyList<Throwable>(), errors)
+        brtc.disconnect()
+    }
+
+    @Test
+    fun `R-132 (h) an onError that throws raises no second error, and the session's end is torn down`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = mutableListOf<String>()
+        brtc.onStreamUnavailable = { events.add("unavailable $it") }
+        brtc.onError = {
+            events.add("error")
+            throw IllegalStateException("app bug in onError")
+        }
+        brtc.connect(authParams)
+        streamAvailable.captured(mockStream("call-1"), listOf(MediaType.AUDIO), null)
+
+        handlers["close"]?.invoke("4401")
+        advanceUntilIdle()
+
+        assertEquals(listOf("unavailable call-1", "error"), events)
+        assertFalse(brtc.isConnected)
+        verify(exactly = 1) { pcm.cleanup() }
+    }
+
+    /**
+     * (i) The DTMF-sent and the remote audio-level callbacks. The local audio-level callback is
+     * wired through the same guard where the SDK makes its own audio device (BandwidthRTC's
+     * establishSession); a test with an injected peer connection manager does not make one, so it
+     * is not driven here.
+     */
+    @Test
+    fun `R-132 (i) an onDtmfSent or onRemoteAudioLevel that throws is caught, and the work goes on`() = runTest {
+        val dtmfSent = slot<(DtmfSentEvent) -> Unit>()
+        every { pcm.onDtmfSent = capture(dtmfSent) } just Runs
+        every { pcm.getCallStats(any(), any(), any(), any()) } answers {
+            lastArg<(CallStatsSnapshot) -> Unit>().invoke(CallStatsSnapshot(audioLevel = 0.5))
+        }
+        val brtc = buildBrtc(this)
+        var dtmfCount = 0
+        brtc.onDtmfSent = {
+            dtmfCount++
+            throw IllegalStateException("app bug in onDtmfSent")
+        }
+        brtc.onRemoteAudioLevel = { throw IllegalStateException("app bug in onRemoteAudioLevel") }
+        val errors = mutableListOf<Throwable>()
+        brtc.onError = { errors.add(it) }
+        brtc.connect(authParams)
+
+        val fromWebRtc = runCatching { dtmfSent.captured(DtmfSentEvent(tone = "5", streamId = "local-1")) }.exceptionOrNull()
+        var stats: CallStatsSnapshot? = null
+        brtc.getCallStats(null) { stats = it }
+
+        assertNull("nothing escapes to WebRTC's thread", fromWebRtc)
+        assertEquals(1, dtmfCount)
+        assertNotNull("the completion still gets its snapshot", stats)
+        assertEquals("not sent to onError", emptyList<Throwable>(), errors)
+        brtc.disconnect()
+    }
 }
