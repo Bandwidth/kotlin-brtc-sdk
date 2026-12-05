@@ -457,7 +457,12 @@ class BandwidthRTC(
      * (R-136).
      *
      * A connection lost before the gateway replies to the setup request fails this call, with no
-     * recovery. One lost after that reply and before the ready starts a recovery: this call returns
+     * recovery. A call that cannot set the session up (the socket refused or lost before the setup
+     * answer, the setup answered with an error) throws its error with
+     * [BandwidthRTCErrorCode.CONNECT_FAILED] and [BandwidthRTCError.terminal] set, and the same
+     * error is given to [onError]. Not when it was called while connected, or abandoned with
+     * [disconnect]. An exception that is not a [BandwidthRTCError] (a malformed reply, or the audio
+     * device or peer connections failing to build) is thrown as it is, with no code and no [onError]. One lost after that reply and before the ready starts a recovery: this call returns
      * once it has completed and throws if it fails. A close with 4401 or 4409 there ends the
      * session (one terminal [onError]) and this call throws that error (R-14, R-136).
      *
@@ -537,8 +542,14 @@ class BandwidthRTC(
                 // reuses that dead client, which immediately throws AlreadyConnected.
                 Logger.error("connect() failed, tearing down partial session: ${e.message}")
                 cleanupSession()
-                // Thrown to the caller only, with no `terminal`/`errorCode`, and not to onError:
-                // CONNECT_FAILED is not delivered (see its KDoc).
+                // The session could not be set up: the error is marked CONNECT_FAILED, terminal, and
+                // the same object goes to onError before it is thrown, as in the JavaScript SDK. Not
+                // for a connect() the application abandoned with disconnect(): that is no failure
+                // to report. An error that is not a BandwidthRTCError is thrown as it is, unreported.
+                if (e is BandwidthRTCError && !session.left) {
+                    markTerminal(e, BandwidthRTCErrorCode.CONNECT_FAILED)
+                    safeCallback("onError") { onError?.invoke(e) }
+                }
                 throw e
             }
             Logger.info("connect() stopped by a connection lost after the setup reply: ${e.message}")
