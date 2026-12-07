@@ -695,9 +695,13 @@ class BandwidthRTC(
             }
             // A call offered during a recovery is announced only once the recovery completes. One
             // that ends before then was never shown: it gets neither onStreamAvailable nor
-            // onStreamUnavailable (R-124)
+            // onStreamUnavailable (R-124). Once the completing recovery has taken the calls it holds
+            // back for announcing, it announces this one too, so the end is reported as usual: the
+            // application is never left with an announced stream that does not end
             val unannounced = !endedInBatch && r != null &&
-                synchronized(r.completionLock) { r.newStreams.remove(streamId) != null }
+                synchronized(r.completionLock) {
+                    r.phase < RecoveryPhase.NEW_STREAMS_TAKEN && r.newStreams.remove(streamId) != null
+                }
             if (endedInBatch) {
                 Logger.info("Stream $streamId removed during the recovery - reported ended once it completes")
             } else if (unannounced) {
