@@ -3,6 +3,7 @@ package com.bandwidth.rtc
 import android.content.Context
 import com.bandwidth.rtc.media.MixingAudioDevice
 import com.bandwidth.rtc.net.NetworkChangeMonitor
+import com.bandwidth.rtc.recovery.Recovery
 import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.signaling.rpc.OfferSdpResult
 import com.bandwidth.rtc.signaling.rpc.RecoverSessionParams
@@ -415,6 +416,61 @@ class BandwidthRTCRecoveryCallbacksTest : BandwidthRTCSessionRecoveryTestBase() 
 
         assertTrue(brtc.isConnected)
         assertEquals(listOf("reconnecting", "recovered call-1", "reconnected"), events)
+    }
+
+    /**
+     * R-124: a call offered during the rebuild whose stream ends on WebRTC's thread just as the
+     * recovery completes. That thread has already seen the recovery in progress, but its removal
+     * lands only once the calls held back have been taken for announcing. The call is announced
+     * then, so it must also be ended: the application gets onStreamAvailable and then
+     * onStreamUnavailable, and is never left holding an announced stream that never ends.
+     *
+     * Forced without a sleep: the test holds the recovery's completion lock while WebRTC's thread
+     * delivers the end, so that thread stops at the lock after it has read the recovery. The
+     * recovery runs on the test's own thread, which can take the lock again, and completes while
+     * that thread waits.
+     */
+    @Test
+    fun `R-124 a call offered during the rebuild that ends as the recovery completes is announced and then ended`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-9", "n1"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        val peersConnected = CompletableDeferred<Unit>()
+        coEvery { pcm.waitForIceConnected() } coAnswers { peersConnected.await() }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+        // The rebuild is waiting for the peers, with call-9 held back
+        assertEquals(listOf("reconnecting"), events)
+        val recovery = BandwidthRTC::class.java.getDeclaredField("recovery")
+            .also { it.isAccessible = true }
+            .get(brtc) as Recovery
+        // WebRTC's thread, delivering the end of call-9
+        val webRtcThread = Thread({ streamUnavailableSlot.captured("call-9") }, "fake-webrtc-thread")
+        synchronized(recovery.completionLock) {
+            webRtcThread.start()
+            // Waits for a state, not for a time: the thread has read the recovery and stopped at
+            // the lock this test holds
+            while (webRtcThread.state != Thread.State.BLOCKED) {
+                Thread.yield()
+            }
+            peersConnected.complete(Unit)
+            advanceUntilIdle()
+        }
+        webRtcThread.join(10_000)
+
+        assertFalse("WebRTC's thread got out", webRtcThread.isAlive)
+        assertEquals(
+            listOf("reconnecting", "recovered call-1", "reconnected", "available call-9", "unavailable call-9"),
+            events
+        )
     }
 
     /** R-124: an action made from inside onReconnected or the held onStreamAvailable is sent. */
