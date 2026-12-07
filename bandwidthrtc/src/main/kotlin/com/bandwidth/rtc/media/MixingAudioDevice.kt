@@ -175,13 +175,30 @@ class MixingAudioDevice(context: Context, audioProcessing: AudioProcessingOption
 
     @Suppress("DEPRECATION")
     fun release() {
+        restoreAudioRouting()
+        audioDeviceModule.release()
+        log.debug("MixingAudioDevice released")
+    }
+
+    @Volatile
+    private var routingRestored = false
+
+    /**
+     * Puts back the process-wide audio state this device changed (audio mode, communication device,
+     * speakerphone), without releasing the audio device module. Lets a session that ended put the
+     * phone back before the application is told, so a new session started from that callback reads
+     * and sets the audio state on its own. Done once; [release] does it if it was not done yet.
+     */
+    internal fun restoreAudioRouting() {
+        if (routingRestored) {
+            return
+        }
+        routingRestored = true
         audioManager.mode = previousAudioMode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             audioManager.clearCommunicationDevice()
         } else {
             audioManager.isSpeakerphoneOn = false
         }
-        audioDeviceModule.release()
-        log.debug("MixingAudioDevice released")
     }
 }
