@@ -2283,6 +2283,12 @@ class BandwidthRTC(
             if (r.session.left) {
                 return
             }
+            // A stream whose call ended since the batch was taken has had its onStreamUnavailable
+            // from the live session, and its object is released: it is not reported recovered too.
+            // One whose onStreamUnavailable is still running on WebRTC's thread is still held here
+            if (!remoteStreams.holds(event.stream)) {
+                continue
+            }
             safeCallback("onStreamRecovered") { onStreamRecovered?.invoke(event) }
         }
         // The session is back: after the batch above and before any call offered during the
