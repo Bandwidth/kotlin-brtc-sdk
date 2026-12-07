@@ -3,6 +3,8 @@ package com.bandwidth.rtc
 import android.content.Context
 import com.bandwidth.rtc.signaling.SignalingClientInterface
 import com.bandwidth.rtc.signaling.rpc.OfferSdpResult
+import com.bandwidth.rtc.signaling.rpc.RecoverSessionResult
+import com.bandwidth.rtc.signaling.rpc.SdpOffer
 import com.bandwidth.rtc.signaling.rpc.SetMediaPreferencesResult
 import com.bandwidth.rtc.types.*
 import com.bandwidth.rtc.util.LogSink
@@ -47,6 +49,7 @@ class BandwidthRTCInCallStatsTraceTest {
     fun setUp() {
         mockSignaling = mockk(relaxed = true)
         mockPCManager = mockk(relaxed = true)
+        mockPCManager.stubStreamContainers()
         scheduler = TestCoroutineScheduler()
         brtc = BandwidthRTC(
             context = mockk<Context>(relaxed = true),
@@ -54,8 +57,11 @@ class BandwidthRTCInCallStatsTraceTest {
             peerConnectionManager = mockPCManager,
             scope = CoroutineScope(StandardTestDispatcher(scheduler))
         )
-        every { mockSignaling.onEvent(any(), any()) } answers { handlers[firstArg()] = secondArg() }
+        mockSignaling.sendsReadyOnConnect(handlers)
         coEvery { mockSignaling.setMediaPreferences() } returns SetMediaPreferencesResult()
+        // A gateway that recovers the session with no call to bring back (R-105): this suite is
+        // not about recovery outcomes, and without this the relaxed mock refuses every attempt
+        coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(endpointId = "ep-1", recovered = true)
         coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer")
         coEvery { mockPCManager.createPublishOffer() } returns "offer"
         every { mockPCManager.onStreamAvailable = any() } answers { streamAvailable = firstArg() }
@@ -81,11 +87,7 @@ class BandwidthRTCInCallStatsTraceTest {
         streamAvailable(mockStream(id), listOf(MediaType.AUDIO), null)
     }
 
-    private fun mockStream(id: String): MediaStream {
-        val stream = mockk<MediaStream>(relaxed = true)
-        every { stream.id } returns id
-        return stream
-    }
+    private fun mockStream(id: String): MediaStream = mockMediaStream(id)
 
     private fun logCount(prefix: String) = logged.count { it.startsWith(prefix) }
 
@@ -123,6 +125,32 @@ class BandwidthRTCInCallStatsTraceTest {
 
         verify(exactly = 1) { mockPCManager.getCallStats(0, 0, 0.0, any()) }
         verify(exactly = 1) { mockPCManager.getCallStats(100, 0, 1.0, any()) }
+    }
+
+    /**
+     * The final in-call read at disconnect() is started with no lock held. The read calls into
+     * WebRTC, which waits for WebRTC's own thread, and that thread takes the in-call trace's lock
+     * when a call ends. Here the read, on the thread ending the session, lets a call end reported
+     * from another thread (as WebRTC's thread would) run to completion; before, that call end
+     * waited for the lock the read was started under.
+     */
+    @Test
+    fun `R-66 R-128 the final in-call read at disconnect() does not hold up a call ending at the same moment`() = runTest {
+        brtc.connect(authParams)
+        callStreamStarts("call-1")
+        callStreamStarts("call-2")
+        var callEndWaited: Boolean? = null
+        every { mockPCManager.getCallStats(any(), any(), any(), any()) } answers {
+            val callEnd = Thread { streamUnavailable("call-2") }
+            callEnd.start()
+            callEnd.join(1_000)
+            callEndWaited = callEnd.isAlive
+            arg<(CallStatsSnapshot) -> Unit>(3).invoke(CallStatsSnapshot(bytesReceived = 100, timestamp = 1.0))
+        }
+
+        brtc.disconnect()
+
+        assertEquals("the call end reported meanwhile did not wait for the final read", false, callEndWaited)
     }
 
     @Test
@@ -239,9 +267,9 @@ class BandwidthRTCInCallStatsTraceTest {
 
         verifyOrder {
             mockPCManager.getCallStats(any(), any(), any(), any())
-            mockPCManager.cleanup()
+            mockPCManager.closePeerConnections(retainSubscribing = true)
         }
-        assertEquals(1, logCount("Final in-call stats (socket closed):"))
+        assertEquals(1, logCount("Final in-call stats (connection lost):"))
     }
 
     @Test
@@ -250,51 +278,31 @@ class BandwidthRTCInCallStatsTraceTest {
         callStreamStarts("call-1")
 
         handlers["close"]?.invoke("1011")
+        // disconnect() waits for a recovery in progress, so let it finish on the SDK's scheduler
+        advance(0)
         brtc.disconnect()
 
         assertEquals(1, logCount("Final in-call stats"))
     }
 
     @Test
-    fun `a reconnect attempt that fails after a call stream appeared ends the trace as reconnect`() = runTest {
-        every { mockPCManager.addLocalTracks(any()) } returns mockStream("local-1")
-        every { mockPCManager.republishLocalStream(any(), any()) } returns mockStream("local-1")
-        // The first reconnect attempt sees the call's track arrive, then fails while republishing
-        var setupCalls = 0
-        coEvery { mockSignaling.setMediaPreferences() } coAnswers {
-            if (++setupCalls == 2) {
-                callStreamStarts("call-1")
-            }
-            SetMediaPreferencesResult()
-        }
-        coEvery { mockSignaling.offerSdp(any(), any()) } returns OfferSdpResult("answer") andThenThrows
-            RuntimeException("offer failed") andThen OfferSdpResult("answer")
-        brtc.connect(authParams)
-        brtc.publish(audio = true)
-
-        handlers["close"]?.invoke("1001")
-        advance(10_000)
-
-        assertEquals(1, logCount("Final in-call stats (reconnect):"))
-        // The reconnect that follows the failed attempt succeeds, with no call in it
-        assertEquals(true, brtc.isConnected)
-        advance(inCallIntervalMs * 3)
-        assertEquals(0, logCount("In-call stats:"))
-    }
-
-    @Test
-    fun `a call stream reported before the reconnect rebuilds the peer connections ends as reconnect`() = runTest {
+    fun `R-26 a call stream reported during a recovery that does not succeed is never announced or traced`() = runTest {
+        var announced = 0
+        brtc.onStreamAvailable = { announced++ }
+        coEvery { mockSignaling.recoverSession(any()) } returns RecoverSessionResult(recovered = false, reason = "cannotRecover")
         brtc.connect(authParams)
         handlers["close"]?.invoke("1001")
 
-        // A late callback from the closed session, before the reconnect attempt runs. The old peer
-        // connections are already gone, so the trace ends without a final read.
-        callStreamStarts("stale-call")
+        // Reported while the session is down. A stream new to the application is announced only
+        // once a recovery succeeds; here every attempt is refused, so each failed attempt takes
+        // it away.
+        callStreamStarts("call-during-recovery")
         advance(10_000)
-
-        assertEquals(1, logCount("Final in-call stats (reconnect)"))
         advance(inCallIntervalMs * 3)
+
+        assertEquals(0, announced)
         assertEquals(0, logCount("In-call stats:"))
+        assertEquals(0, logCount("Final in-call stats"))
     }
 
     @Test
@@ -304,7 +312,7 @@ class BandwidthRTCInCallStatsTraceTest {
         handlers["close"]?.invoke("1001")
         advance(10_000)
         assertEquals(true, brtc.isConnected)
-        assertEquals(1, logCount("Final in-call stats (socket closed):"))
+        assertEquals(1, logCount("Final in-call stats (connection lost):"))
         logged.clear()
 
         callStreamStarts("call-1")
