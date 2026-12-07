@@ -419,6 +419,46 @@ class BandwidthRTCRecoveryCallbacksTest : BandwidthRTCSessionRecoveryTestBase() 
     }
 
     /**
+     * R-100 (c): a stream held at the loss and brought back by the recovery ends after the
+     * recovery has decided its batch and before its onStreamRecovered is delivered. The end is the
+     * live session's: the application gets onStreamUnavailable once for it and no
+     * onStreamRecovered, never one after the other on a stream object already released.
+     *
+     * The end is delivered from inside the application's onStreamRecovered for the other stream,
+     * which runs after the batch was taken and before that stream's turn.
+     */
+    @Test
+    fun `R-100 (c) a stream brought back that ends after the batch is decided gets onStreamUnavailable once and no onStreamRecovered`() = runTest {
+        val brtc = buildBrtc(this)
+        val events = recordEvents(brtc)
+        brtc.connect(authParams)
+        streamAvailable.captured(liveStream("call-1", "t1"), listOf(MediaType.AUDIO), null)
+        streamAvailable.captured(liveStream("call-2", "u1"), listOf(MediaType.AUDIO), null)
+        events.clear()
+        coEvery { pcm.answerInitialOffer(any(), PeerConnectionType.SUBSCRIBE) } answers {
+            streamAvailable.captured(liveStream("call-1", "t2"), listOf(MediaType.AUDIO), null)
+            streamAvailable.captured(liveStream("call-2", "u2"), listOf(MediaType.AUDIO), null)
+            "answer"
+        }
+        brtc.onStreamRecovered = { event ->
+            events.add("recovered ${event.streamId}")
+            if (event.streamId == "call-1") {
+                // call-2's call ends now: WebRTC reports its stream removed
+                streamUnavailableSlot.captured("call-2")
+            }
+        }
+
+        handlers["close"]?.invoke("1006")
+        advanceUntilIdle()
+
+        assertTrue(brtc.isConnected)
+        assertEquals(
+            listOf("reconnecting", "recovered call-1", "unavailable call-2", "reconnected"),
+            events
+        )
+    }
+
+    /**
      * R-124: a call offered during the rebuild whose stream ends on WebRTC's thread just as the
      * recovery completes. That thread has already seen the recovery in progress, but its removal
      * lands only once the calls held back have been taken for announcing. The call is announced

@@ -203,6 +203,9 @@ internal class RemoteStreamRegistry {
         return entry.stream
     }
 
+    /** Whether this very stream object is still held: false once its call ended and it was removed. */
+    fun holds(stream: RtcStream): Boolean = synchronized(lock) { entries[stream.streamId]?.stream === stream }
+
     fun streamIds(): Set<String> = synchronized(lock) { entries.keys.toSet() }
 
     /**
