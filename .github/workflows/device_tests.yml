@@ -1,0 +1,72 @@
+name: Device Tests
+
+# Runs the instrumented tests in bandwidthrtc/src/androidTest on an Android emulator. These are
+# the only tests that exercise the real WebRTC native library; the unit tests in build.yml mock it.
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+# One run per PR: a new push cancels the previous emulator run for the same branch only.
+concurrency:
+  group: device-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  device-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same JDK as build.yml and release_publish.yml; the module compiles to Java 17 bytecode.
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          java-version: "21"
+          distribution: "temurin"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # GitHub's Linux runners expose /dev/kvm but not to the runner user; the x86_64 emulator
+      # needs it for hardware acceleration.
+      - name: Enable KVM for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      # Build the app-under-test and test APKs before the emulator boots, so the emulator step
+      # only installs and runs them.
+      - name: Build test APKs
+        run: ./gradlew :bandwidthrtc:assembleDebugAndroidTest
+
+      # The runner's `script` input runs each line as its own shell command and does not honour
+      # backslash continuation, so the Gradle call stays on one line. The SDK logs to logcat
+      # (tag BRTC), which lives inside the emulator; it is dumped after Gradle and the step then
+      # exits with Gradle's status so a failed test still fails the job.
+      - name: Run device tests on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          profile: pixel_6
+          disable-animations: true
+          script: ./gradlew :bandwidthrtc:connectedDebugAndroidTest; STATUS=$?; adb logcat -d -s BRTC:V > bandwidthrtc/build/brtc-logcat.txt || true; exit $STATUS
+
+      - name: Upload device test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-test-reports-${{ github.run_id }}
+          path: |
+            bandwidthrtc/build/reports/androidTests/
+            bandwidthrtc/build/outputs/androidTest-results/
+            bandwidthrtc/build/brtc-logcat.txt
+          if-no-files-found: ignore
+          retention-days: 7
